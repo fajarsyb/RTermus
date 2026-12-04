@@ -12,15 +12,19 @@ export interface Folder {
 
 export interface SessionConfig {
   id: string;
-  folderId: string;
+  folderId: string | null;
   name: string;
   protocol: Protocol;
   host?: string;
   port?: number;
   username?: string;
-  jumpHost?: string;
+  jumpHostId?: string | null;
   authType: AuthType;
   keyPath?: string;
+  /** Transient in-memory password passed only during session creation / immediate connect. */
+  password?: string;
+  hasSecret?: boolean;
+  legacyCompat?: boolean;
   serialDevice?: string;
   baudRate?: number;
   profile: "cisco" | "linux" | "local";
@@ -38,12 +42,6 @@ export interface TerminalTab {
   status: ConnectionStatus;
   cwd: string;
   logFile: string;
-  latencyMs: number;
-  cpuPct: number;
-  ramUsedGb: number;
-  ramTotalGb: number;
-  netDownMbps: number;
-  netUpKbps: number;
 }
 
 export interface SftpEntry {
@@ -60,20 +58,21 @@ export interface TunnelRule {
   mode: "L" | "R" | "D";
   localBind: string;
   remoteTarget: string;
-  sshServer: string;
+  sessionId?: string | null;
   active: boolean;
 }
 
 export interface CommandSnippet {
   id: string;
   name: string;
-  category: "Cisco IOS" | "Linux" | "Network Debug";
+  category: string;
   command: string;
 }
 
 export interface LocalDaemon {
   id: string;
-  name: "TFTP Server" | "HTTP Server" | "Syslog Receiver" | "FTP / SFTP Server";
+  kind: "tftp" | "http" | "syslog" | "ftp";
+  name: string;
   protocol: "UDP" | "TCP";
   port: number;
   rootDir: string;
@@ -85,15 +84,14 @@ export type HostKeyModalState =
   | null
   | {
       kind: "tofu";
-      tabId?: string;
-      session?: SessionConfig;
+      tabId: string;
       hostPort: string;
       keyType: string;
       fingerprint: string;
     }
   | {
       kind: "mitm";
-      tabId?: string;
+      tabId: string;
       hostPort: string;
       expected: string;
       actual: string;

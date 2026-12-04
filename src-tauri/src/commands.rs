@@ -1350,6 +1350,31 @@ pub fn stop_tunnel(state: State<'_, AppState>, tunnel_id: String) -> Result<bool
 }
 
 #[tauri::command]
+pub fn upsert_tunnel(state: State<'_, AppState>, tunnel: StoredTunnel) -> Result<(), String> {
+    state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .upsert_tunnel(&tunnel)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_tunnel(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let _ = state
+        .running_tunnels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&id);
+    state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .delete_tunnel(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn list_snippets(state: State<'_, AppState>) -> Result<Vec<StoredSnippet>, String> {
     state
         .store
@@ -1369,6 +1394,16 @@ pub fn upsert_snippet(
         .lock()
         .map_err(|e| e.to_string())?
         .upsert_snippet(&snippet)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_snippet(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .delete_snippet(&id)
         .map_err(|e| e.to_string())
 }
 

@@ -66,10 +66,13 @@ pub fn run() {
             commands::open_serial_tab,
             commands::open_telnet_tab,
             commands::list_tunnels,
+            commands::upsert_tunnel,
+            commands::delete_tunnel,
             commands::start_tunnel,
             commands::stop_tunnel,
             commands::list_snippets,
             commands::upsert_snippet,
+            commands::delete_snippet,
             // Phase 4: Daemons, KeyGen, Subnet/Scanner, Diff, X11, Packages, Customizer
             commands::start_daemon,
             commands::stop_daemon,

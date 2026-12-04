@@ -20,33 +20,72 @@ import {
 } from "./components/Modals";
 import { SettingsModal, ToolsSuiteModal } from "./components/SettingsAndToolsModals";
 import { TerminalView } from "./components/TerminalView";
-import {
-  INITIAL_DAEMONS,
-  INITIAL_FOLDERS,
-  INITIAL_SESSIONS,
-  INITIAL_SNIPPETS,
-  INITIAL_TUNNELS,
-} from "./data/mockWorkspace";
 import { isTauriRuntime, rusttermIpc, type SessionSummaryDto } from "./lib/ipc";
 import type {
   AuthType,
+  CommandSnippet,
   Folder,
   HostKeyModalState,
+  LocalDaemon,
   Protocol,
   SessionConfig,
   SftpEntry,
   SidebarMode,
   SplitMode,
   TerminalTab,
+  TunnelRule,
 } from "./types/rustterm";
+
+const BUILTIN_DAEMONS: LocalDaemon[] = [
+  {
+    id: "d-tftp",
+    kind: "tftp",
+    name: "TFTP Server",
+    protocol: "UDP",
+    port: 1069,
+    rootDir: "~/rustterm/tftp-root",
+    running: false,
+    logs: [],
+  },
+  {
+    id: "d-http",
+    kind: "http",
+    name: "HTTP Server",
+    protocol: "TCP",
+    port: 8080,
+    rootDir: "~/rustterm/http-share",
+    running: false,
+    logs: [],
+  },
+  {
+    id: "d-syslog",
+    kind: "syslog",
+    name: "Syslog Receiver",
+    protocol: "UDP",
+    port: 1514,
+    rootDir: "~/rustterm/logs",
+    running: false,
+    logs: [],
+  },
+  {
+    id: "d-ftp",
+    kind: "ftp",
+    name: "FTP Server",
+    protocol: "TCP",
+    port: 2121,
+    rootDir: "~/rustterm/ftp-root",
+    running: false,
+    logs: [],
+  },
+];
 
 function makeTabFromSession(s: SessionConfig): TerminalTab {
   const hostLabel =
     s.protocol === "ssh" || s.protocol === "telnet"
-      ? `${s.host}:${s.port}`
+      ? `${s.host ?? ""}:${s.port ?? (s.protocol === "telnet" ? 23 : 22)}`
       : s.protocol === "serial"
-        ? s.serialDevice ?? "/dev/tty.usbserial"
-        : "/bin/zsh";
+        ? s.serialDevice ?? "Serial"
+        : "Local Shell";
   return {
     id: `tab-${s.id}-${Date.now()}`,
     sessionId: s.id,
@@ -54,15 +93,9 @@ function makeTabFromSession(s: SessionConfig): TerminalTab {
     protocol: s.protocol,
     profile: s.profile,
     hostLabel,
-    status: "connected",
-    cwd: s.profile === "linux" ? "/etc/nginx/sites-enabled" : "~",
+    status: "connecting",
+    cwd: ".",
     logFile: `${s.name.replace(/[^a-zA-Z0-9_-]/g, "_")}.log`,
-    latencyMs: s.protocol === "local" ? 1 : s.profile === "linux" ? 9 : 12,
-    cpuPct: s.profile === "linux" ? 14 : 6,
-    ramUsedGb: s.profile === "linux" ? 3.2 : 1.1,
-    ramTotalGb: s.profile === "linux" ? 8.0 : 4.0,
-    netDownMbps: s.profile === "linux" ? 1.4 : 0.3,
-    netUpKbps: s.profile === "linux" ? 320 : 85,
   };
 }
 
@@ -77,16 +110,32 @@ function mapSummaryToConfig(dto: SessionSummaryDto): SessionConfig {
     dto.auth_type === "password" || dto.auth_type === "private_key" || dto.auth_type === "agent"
       ? dto.auth_type
       : "none";
+  let keyPath: string | undefined;
+  let serialDevice: string | undefined;
+  let baudRate: number | undefined;
+  try {
+    const opts = JSON.parse(dto.options_json || "{}");
+    keyPath = opts.keyPath ?? opts.key_path;
+    serialDevice = opts.serialDevice;
+    baudRate = opts.baudRate;
+  } catch {
+    // ignore invalid json
+  }
   return {
     id: dto.id,
-    folderId: dto.folder_id ?? "f-net",
+    folderId: dto.folder_id,
     name: dto.name,
     protocol: proto,
     host: dto.host ?? undefined,
     port: dto.port ?? undefined,
     username: dto.username ?? undefined,
-    jumpHost: dto.jump_host_id ?? undefined,
+    jumpHostId: dto.jump_host_id,
     authType: auth,
+    keyPath,
+    hasSecret: dto.has_secret,
+    legacyCompat: dto.legacy_compat,
+    serialDevice,
+    baudRate,
     profile: proto === "local" ? "local" : dto.legacy_compat ? "cisco" : "linux",
     syntaxHighlight: true,
     loggingEnabled: true,
@@ -96,32 +145,24 @@ function mapSummaryToConfig(dto: SessionSummaryDto): SessionConfig {
 export function App() {
   const native = isTauriRuntime();
 
-  const [folders, setFolders] = useState<Folder[]>(() => (native ? [] : INITIAL_FOLDERS));
-  const [sessions, setSessions] = useState<SessionConfig[]>(() => (native ? [] : INITIAL_SESSIONS));
-  const [tabs, setTabs] = useState<TerminalTab[]>(() =>
-    native
-      ? []
-      : [
-          makeTabFromSession(INITIAL_SESSIONS[3]),
-          makeTabFromSession(INITIAL_SESSIONS[0]),
-          makeTabFromSession(INITIAL_SESSIONS[5]),
-        ]
-  );
-  const [activeTabId, setActiveTabId] = useState<string>(() => (native ? "" : tabs[0]?.id ?? ""));
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [sessions, setSessions] = useState<SessionConfig[]>([]);
+  const [tabs, setTabs] = useState<TerminalTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string>("");
 
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>("sessions");
-  const [splitMode, setSplitMode] = useState<SplitMode>(native ? "1" : "2v");
+  const [splitMode, setSplitMode] = useState<SplitMode>("1");
   const [multiExec, setMultiExec] = useState(false);
   const [syntaxHighlight, setSyntaxHighlight] = useState(true);
   const [loggingEnabled, setLoggingEnabled] = useState(true);
   const [followFolder, setFollowFolder] = useState(true);
-  const [vaultUnlocked, setVaultUnlocked] = useState<boolean>(() => !native);
-  const [vaultModalDismissed, setVaultModalDismissed] = useState<boolean>(() => !native);
+  const [vaultUnlocked, setVaultUnlocked] = useState(false);
+  const [vaultModalDismissed, setVaultModalDismissed] = useState(!native);
   const [vaultInitialized, setVaultInitialized] = useState(false);
 
-  const [tunnels, setTunnels] = useState(INITIAL_TUNNELS);
-  const [snippets] = useState(INITIAL_SNIPPETS);
-  const [daemons, setDaemons] = useState(INITIAL_DAEMONS);
+  const [tunnels, setTunnels] = useState<TunnelRule[]>([]);
+  const [snippets, setSnippets] = useState<CommandSnippet[]>([]);
+  const [daemons, setDaemons] = useState<LocalDaemon[]>(BUILTIN_DAEMONS);
 
   const [showNewSession, setShowNewSession] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -141,10 +182,10 @@ export function App() {
 
   const showToast = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
   };
 
-  // Hydrate native Tauri v2 state & register event listeners with strict unmount guards (I8)
+  // Hydrate all real persisted state from SQLite + subscribe to Tauri events
   useEffect(() => {
     if (!native) return;
     let cancelled = false;
@@ -176,10 +217,36 @@ export function App() {
       })
       .catch(() => {});
 
-    // Queue one real backing local PTY tab on desktop startup (spawns once TerminalView listener is live)
+    rusttermIpc
+      .listTunnels()
+      .then((rows) => {
+        if (cancelled) return;
+        setTunnels(
+          rows.map((t) => ({
+            id: t.id,
+            name: t.name,
+            mode: (t.mode === "R" || t.mode === "D" ? t.mode : "L") as "L" | "R" | "D",
+            localBind: t.local_bind,
+            remoteTarget: t.remote_target,
+            sessionId: t.session_id,
+            active: false,
+          }))
+        );
+      })
+      .catch(() => {});
+
+    rusttermIpc
+      .listSnippets()
+      .then((rows) => {
+        if (cancelled) return;
+        setSnippets(rows);
+      })
+      .catch(() => {});
+
+    // Open one real local shell PTY tab on startup
     const bootSession: SessionConfig = {
       id: "local-boot",
-      folderId: "root",
+      folderId: null,
       name: "Local Shell",
       protocol: "local",
       authType: "none",
@@ -199,10 +266,7 @@ export function App() {
         setVaultModalDismissed(false);
         showToast("Vault auto-locked · active sessions continue in background");
       })
-      .then((u) => {
-        if (cancelled) u();
-        else cleanups.push(u);
-      })
+      .then((u) => (cancelled ? u() : cleanups.push(u)))
       .catch(() => {});
 
     rusttermIpc
@@ -219,10 +283,7 @@ export function App() {
           },
         ]);
       })
-      .then((u) => {
-        if (cancelled) u();
-        else cleanups.push(u);
-      })
+      .then((u) => (cancelled ? u() : cleanups.push(u)))
       .catch(() => {});
 
     rusttermIpc
@@ -239,10 +300,22 @@ export function App() {
           },
         ]);
       })
-      .then((u) => {
-        if (cancelled) u();
-        else cleanups.push(u);
+      .then((u) => (cancelled ? u() : cleanups.push(u)))
+      .catch(() => {});
+
+    rusttermIpc
+      .onDaemonLog((ev) => {
+        if (cancelled) return;
+        const kind = ev.daemon.toLowerCase();
+        setDaemons((prev) =>
+          prev.map((d) =>
+            d.kind === kind
+              ? { ...d, logs: [...d.logs.slice(-49), `[${ev.severity}] ${ev.message}`] }
+              : d
+          )
+        );
       })
+      .then((u) => (cancelled ? u() : cleanups.push(u)))
       .catch(() => {});
 
     return () => {
@@ -256,18 +329,20 @@ export function App() {
     [tabs, activeTabId]
   );
 
+  const markTabStatus = (tabId: string, status: TerminalTab["status"]) => {
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, status } : t)));
+  };
+
   const spawnBackendForTab = (tabId: string, sess: SessionConfig, cols: number, rows: number) => {
     if (!native) return;
     if (sess.protocol === "local") {
       rusttermIpc
-        .openLocalTab({
-          tabId,
-          cols,
-          rows,
-          syntaxHighlight,
-          loggingEnabled,
-        })
-        .catch((e) => showToast(`Local PTY error: ${String(e)}`));
+        .openLocalTab({ tabId, cols, rows, syntaxHighlight, loggingEnabled })
+        .then(() => markTabStatus(tabId, "connected"))
+        .catch((e) => {
+          markTabStatus(tabId, "disconnected");
+          showToast(`Local PTY error: ${String(e)}`);
+        });
     } else if (sess.protocol === "serial" && sess.serialDevice) {
       rusttermIpc
         .openSerialTab({
@@ -282,16 +357,19 @@ export function App() {
           },
           syntaxHighlight,
         })
-        .catch((e) => showToast(`Serial error: ${String(e)}`));
+        .then(() => markTabStatus(tabId, "connected"))
+        .catch((e) => {
+          markTabStatus(tabId, "disconnected");
+          showToast(`Serial error: ${String(e)}`);
+        });
     } else if (sess.protocol === "telnet" && sess.host) {
       rusttermIpc
-        .openTelnetTab({
-          tabId,
-          host: sess.host,
-          port: sess.port ?? 23,
-          syntaxHighlight,
-        })
-        .catch((e) => showToast(`Telnet error: ${String(e)}`));
+        .openTelnetTab({ tabId, host: sess.host, port: sess.port ?? 23, syntaxHighlight })
+        .then(() => markTabStatus(tabId, "connected"))
+        .catch((e) => {
+          markTabStatus(tabId, "disconnected");
+          showToast(`Telnet error: ${String(e)}`);
+        });
     } else if (sess.protocol === "ssh" && sess.host) {
       rusttermIpc
         .openSshTab({
@@ -299,24 +377,31 @@ export function App() {
           host: sess.host,
           port: sess.port ?? 22,
           username: sess.username ?? "root",
-          private_key_path: sess.keyPath,
+          password: sess.password,
+          private_key_path: sess.authType === "private_key" ? sess.keyPath : undefined,
           use_agent: sess.authType === "agent",
           saved_session_id: sess.id,
           cols,
           rows,
-          legacy_compat: sess.profile === "cisco",
+          legacy_compat: sess.legacyCompat ?? sess.profile === "cisco",
           syntax_highlight: syntaxHighlight,
           logging_enabled: loggingEnabled,
         })
-        .catch((e) => showToast(`SSH error: ${String(e)}`));
+        .then(() => {
+          markTabStatus(tabId, "connected");
+          showToast(`Connected to ${sess.name}`);
+        })
+        .catch((e) => {
+          markTabStatus(tabId, "disconnected");
+          showToast(`SSH error: ${String(e)}`);
+        });
     }
   };
 
   const openSession = (sess: SessionConfig) => {
-    const existing = tabs.find((t) => t.sessionId === sess.id);
+    const existing = tabs.find((t) => t.sessionId === sess.id && t.status !== "disconnected");
     if (existing) {
       setActiveTabId(existing.id);
-      if (sess.protocol === "ssh") setSidebarMode("sftp");
       return;
     }
     const newTab = makeTabFromSession(sess);
@@ -325,13 +410,6 @@ export function App() {
     }
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(newTab.id);
-
-    if (sess.protocol === "ssh") {
-      setSidebarMode("sftp");
-      showToast(`Connecting to ${sess.name} · SFTP sidepane ready`);
-    } else {
-      showToast(`Opened ${newTab.title}`);
-    }
   };
 
   const closeTab = (id: string) => {
@@ -409,26 +487,31 @@ export function App() {
         vaultUnlocked={vaultUnlocked}
         onNewSession={() => setShowNewSession(true)}
         onQuickLocal={() => {
-          const local = sessions.find((s) => s.protocol === "local") ?? INITIAL_SESSIONS[5];
-          openSession({ ...local, id: `local-${Date.now()}` });
+          openSession({
+            id: `local-${Date.now()}`,
+            folderId: null,
+            name: "Local Shell",
+            protocol: "local",
+            authType: "none",
+            profile: "local",
+            syntaxHighlight,
+            loggingEnabled,
+          });
         }}
         onSelectSidebar={setSidebarMode}
         onToggleMultiExec={() => {
           setMultiExec((m) => !m);
-          showToast(!multiExec ? "Multi-Execution ON: commands broadcast to all open tabs" : "Multi-Execution OFF");
+          showToast(!multiExec ? "Multi-Execution ON: input broadcasts to all open tabs" : "Multi-Execution OFF");
         }}
         onChangeSplit={setSplitMode}
         onToggleHighlight={() => setSyntaxHighlight((v) => !v)}
         onToggleLogging={() => setLoggingEnabled((v) => !v)}
         onToggleVault={() => {
           if (vaultUnlocked) {
-            if (native) {
-              rusttermIpc.vaultLock().catch(() => {});
-            }
+            if (native) rusttermIpc.vaultLock().catch(() => {});
             setVaultUnlocked(false);
             setVaultModalDismissed(false);
           } else {
-            // Require real authentication via modal instead of flipping unlocked directly (C7)
             setVaultModalDismissed(false);
           }
         }}
@@ -440,7 +523,7 @@ export function App() {
         <div className="multiexec-banner">
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             <Layers size={14} />
-            <strong>Multi-Execution Active:</strong> Input is broadcast to all {tabs.length} open tabs simultaneously.
+            <strong>Multi-Execution Active:</strong> Input broadcasts to all {tabs.length} open tabs simultaneously.
           </span>
           <button className="btn btn-secondary" style={{ padding: "3px 10px", fontSize: 11 }} onClick={() => setMultiExec(false)}>
             Exit MultiExec
@@ -484,6 +567,24 @@ export function App() {
             snippets={snippets}
             daemons={daemons}
             onOpenSession={openSession}
+            onDeleteSession={async (id) => {
+              if (native) {
+                await rusttermIpc.deleteSession(id).catch((e) => showToast(String(e)));
+              }
+              setSessions((prev) => prev.filter((s) => s.id !== id));
+              showToast("Session deleted");
+            }}
+            onCreateFolder={async (name) => {
+              if (native) {
+                try {
+                  const created = await rusttermIpc.createFolder(name);
+                  setFolders((prev) => [...prev, { id: created.id, name: created.name }]);
+                  showToast(`Created folder "${created.name}"`);
+                } catch (e) {
+                  showToast(`Folder error: ${String(e)}`);
+                }
+              }
+            }}
             onNewSession={() => setShowNewSession(true)}
             onToggleFollowFolder={() => setFollowFolder((f) => !f)}
             onEditRemoteFile={(entry, path) => setEditingFile({ entry, path })}
@@ -492,35 +593,77 @@ export function App() {
               if (!activeTab) return;
               setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, cwd: newPath } : t)));
             }}
-            onToggleTunnel={async (id) => {
-              const target = tunnels.find((t) => t.id === id);
-              if (!target) return;
+            onCreateTunnel={async (t) => {
+              const id = `tnl-${Date.now()}`;
               if (native) {
                 try {
-                  if (target.active) {
-                    await rusttermIpc.stopTunnel(id);
-                  } else {
-                    const sshTab = tabs.find((t) => t.protocol === "ssh");
-                    if (!sshTab) {
-                      showToast("Open an SSH tab first to bind this tunnel");
-                      return;
-                    }
-                    const [rHost, rPortStr] = target.remoteTarget.split(":");
-                    await rusttermIpc.startTunnel({
-                      tunnelId: id,
-                      sshTabId: sshTab.id,
-                      mode: target.mode === "L" ? "local" : target.mode === "R" ? "remote" : "dynamic",
-                      localBind: target.localBind,
-                      remoteHost: rHost || undefined,
-                      remotePort: rPortStr ? Number(rPortStr) : undefined,
-                    });
-                  }
-                } catch (err) {
-                  showToast(`Tunnel error: ${String(err)}`);
+                  await rusttermIpc.upsertTunnel({
+                    id,
+                    name: t.name,
+                    mode: t.mode,
+                    local_bind: t.localBind,
+                    remote_target: t.remoteTarget,
+                    session_id: t.sessionId ?? null,
+                  });
+                } catch (e) {
+                  showToast(`Tunnel save error: ${String(e)}`);
                   return;
                 }
               }
-              setTunnels((prev) => prev.map((t) => (t.id === id ? { ...t, active: !t.active } : t)));
+              setTunnels((prev) => [...prev, { ...t, id, active: false }]);
+              showToast(`Saved tunnel "${t.name}"`);
+            }}
+            onDeleteTunnel={async (id) => {
+              if (native) {
+                await rusttermIpc.deleteTunnel(id).catch((e) => showToast(String(e)));
+              }
+              setTunnels((prev) => prev.filter((t) => t.id !== id));
+            }}
+            onToggleTunnel={async (id) => {
+              const target = tunnels.find((t) => t.id === id);
+              if (!target || !native) return;
+              try {
+                if (target.active) {
+                  await rusttermIpc.stopTunnel(id);
+                } else {
+                  const sshTab = tabs.find((t) => t.protocol === "ssh" && t.status === "connected");
+                  if (!sshTab) {
+                    showToast("Connect to an SSH session first to start this tunnel");
+                    return;
+                  }
+                  const [rHost, rPortStr] = target.remoteTarget.split(":");
+                  await rusttermIpc.startTunnel({
+                    tunnelId: id,
+                    sshTabId: sshTab.id,
+                    mode: target.mode === "L" ? "local" : target.mode === "R" ? "remote" : "dynamic",
+                    localBind: target.localBind,
+                    remoteHost: rHost || undefined,
+                    remotePort: rPortStr ? Number(rPortStr) : undefined,
+                  });
+                }
+                setTunnels((prev) => prev.map((t) => (t.id === id ? { ...t, active: !t.active } : t)));
+              } catch (err) {
+                showToast(`Tunnel error: ${String(err)}`);
+              }
+            }}
+            onCreateSnippet={async (sn) => {
+              const id = `sn-${Date.now()}`;
+              if (native) {
+                try {
+                  await rusttermIpc.upsertSnippet({ id, ...sn });
+                } catch (e) {
+                  showToast(`Snippet error: ${String(e)}`);
+                  return;
+                }
+              }
+              setSnippets((prev) => [...prev, { id, ...sn }]);
+              showToast(`Saved snippet "${sn.name}"`);
+            }}
+            onDeleteSnippet={async (id) => {
+              if (native) {
+                await rusttermIpc.deleteSnippet(id).catch((e) => showToast(String(e)));
+              }
+              setSnippets((prev) => prev.filter((s) => s.id !== id));
             }}
             onRunSnippet={(cmd) => {
               if (multiExec) {
@@ -532,72 +675,31 @@ export function App() {
             }}
             onToggleDaemon={async (id) => {
               const target = daemons.find((d) => d.id === id);
-              if (!target) return;
-              const nameLower = target.name.toLowerCase();
-              const kind = nameLower.includes("tftp")
-                ? "tftp"
-                : nameLower.includes("http")
-                  ? "http"
-                  : nameLower.includes("ftp")
-                    ? "ftp"
-                    : "syslog";
-
-              if (native) {
-                try {
-                  if (target.running) {
-                    await rusttermIpc.stopDaemon(kind);
-                  } else {
-                    await rusttermIpc.startDaemon(kind, `127.0.0.1:${target.port}`, target.rootDir);
-                  }
-                } catch (err) {
-                  showToast(`Daemon error: ${String(err)}`);
-                  return;
+              if (!target || !native) return;
+              try {
+                if (target.running) {
+                  await rusttermIpc.stopDaemon(target.kind);
+                } else {
+                  await rusttermIpc.startDaemon(target.kind, `127.0.0.1:${target.port}`, target.rootDir);
                 }
-              }
-
-              setDaemons((prev) =>
-                prev.map((d) =>
-                  d.id === id
-                    ? {
-                        ...d,
-                        running: !d.running,
-                        logs: [
-                          ...d.logs,
-                          !d.running
-                            ? `[Now] ${d.name} started on ${d.protocol} :${d.port}`
-                            : `[Now] ${d.name} stopped`,
-                        ],
-                      }
-                    : d
-                )
-              );
-            }}
-            onTriggerDemoHostKey={(kind) => {
-              if (native) {
-                showToast("Host key verification runs automatically on live SSH connections");
-                return;
-              }
-              if (kind === "tofu") {
-                setHostKeyQueue((prev) => [
-                  ...prev,
-                  {
-                    kind: "tofu",
-                    session: sessions[0],
-                    hostPort: "10.0.0.1:22",
-                    keyType: "ssh-ed25519",
-                    fingerprint: "SHA256:9xK4mP2vL8qR7tN3wB6yH1jD5fC0aE8uI4oZ2sV1cX",
-                  },
-                ]);
-              } else {
-                setHostKeyQueue((prev) => [
-                  ...prev,
-                  {
-                    kind: "mitm",
-                    hostPort: "10.0.0.1:22",
-                    expected: "SHA256:9xK4mP2vL8qR7tN3wB6yH1jD5fC0aE8uI4oZ2sV1cX",
-                    actual: "SHA256:FF92aB7cE1kM0pQ8xZ4vL3nR9tY2wK5mP1dH8jC4xQ",
-                  },
-                ]);
+                setDaemons((prev) =>
+                  prev.map((d) =>
+                    d.id === id
+                      ? {
+                          ...d,
+                          running: !d.running,
+                          logs: [
+                            ...d.logs,
+                            !d.running
+                              ? `[started] Listening on 127.0.0.1:${d.port}`
+                              : "[stopped] Daemon stopped",
+                          ],
+                        }
+                      : d
+                  )
+                );
+              } catch (err) {
+                showToast(`Daemon error: ${String(err)}`);
               }
             }}
             onCopyText={(label, value) => {
@@ -616,7 +718,15 @@ export function App() {
                   className={`term-tab ${t.id === activeTab?.id ? "active" : ""} ${multiExec ? "multi-selected" : ""}`}
                   onClick={() => setActiveTabId(t.id)}
                 >
-                  <span className={`dot ${t.protocol === "local" ? "cyan" : "green"}`} />
+                  <span
+                    className={`dot ${
+                      t.status === "disconnected"
+                        ? "red"
+                        : t.protocol === "local"
+                          ? "cyan"
+                          : "green"
+                    }`}
+                  />
                   <span>{t.title}</span>
                   <button
                     className="tab-close"
@@ -640,7 +750,6 @@ export function App() {
             </div>
           )}
 
-          {/* Keep all open tabs mounted (hide inactive panes with CSS) so scrollback is never destroyed (I8) */}
           <div className={`split-grid mode-${splitMode}`}>
             {tabs.map((paneTab) => {
               const isVisible = visiblePaneIds.has(paneTab.id);
@@ -656,7 +765,15 @@ export function App() {
                       <div
                         className={`term-tab ${paneTab.id === activeTab?.id ? "active" : ""} ${multiExec ? "multi-selected" : ""}`}
                       >
-                        <span className={`dot ${paneTab.protocol === "local" ? "cyan" : "green"}`} />
+                        <span
+                          className={`dot ${
+                            paneTab.status === "disconnected"
+                              ? "red"
+                              : paneTab.protocol === "local"
+                                ? "cyan"
+                                : "green"
+                          }`}
+                        />
                         <span>{paneTab.title}</span>
                         <button
                           className="tab-close"
@@ -673,7 +790,6 @@ export function App() {
 
                   <TerminalView
                     tab={paneTab}
-                    syntaxHighlight={syntaxHighlight}
                     multiExec={multiExec}
                     multiExecTargetIds={allTabIds}
                     externalCommand={injectedByTab[paneTab.id] ?? null}
@@ -688,11 +804,6 @@ export function App() {
                       if (!followFolder) return;
                       setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
                     }}
-                    onCommandSubmitted={(sourceTabId, command) => {
-                      if (!multiExec || native) return;
-                      const others = tabs.filter((t) => t.id !== sourceTabId).map((t) => t.id);
-                      if (others.length > 0) injectCommand(others, command);
-                    }}
                   />
                 </div>
               );
@@ -704,23 +815,9 @@ export function App() {
       <footer className="monitoring-bar">
         <div className="mon-group">
           {activeTab ? (
-            activeTab.profile === "linux" ? (
-              <>
-                <span style={{ color: "var(--status-green)" }}>
-                  {activeTab.title.replace(/\s*\(.*\)$/, "")} · CPU: {activeTab.cpuPct}%
-                </span>
-                <span style={{ color: "var(--status-cyan)" }}>
-                  RAM: {activeTab.ramUsedGb} / {activeTab.ramTotalGb} GB
-                </span>
-                <span style={{ color: "var(--text-secondary)" }}>
-                  NET: ↓ {activeTab.netDownMbps} MB/s ↑ {activeTab.netUpKbps} KB/s
-                </span>
-              </>
-            ) : (
-              <span style={{ color: "var(--status-green)" }}>
-                {activeTab.title} · {activeTab.status}
-              </span>
-            )
+            <span style={{ color: activeTab.status === "connected" ? "var(--status-green)" : "var(--status-yellow)" }}>
+              {activeTab.title} · {activeTab.status}
+            </span>
           ) : (
             <span style={{ color: "var(--text-muted)" }}>No active session</span>
           )}
@@ -728,13 +825,13 @@ export function App() {
 
         <div className="mon-group">
           <span style={{ color: "var(--accent-rust)" }}>
-            Split: {splitMode.toUpperCase()} {activeTab?.protocol === "ssh" ? "· SFTP Synced" : ""}
+            Split: {splitMode.toUpperCase()}
           </span>
           {loggingEnabled && activeTab && (
             <span style={{ color: "var(--text-secondary)" }}>Log: {activeTab.logFile}</span>
           )}
           <span style={{ color: "var(--text-muted)" }}>
-            {activeTab ? `${activeTab.hostLabel} · ${activeTab.latencyMs} ms` : "Idle"}
+            {activeTab ? activeTab.hostLabel : "Idle"}
           </span>
         </div>
       </footer>
@@ -742,29 +839,37 @@ export function App() {
       {showNewSession && (
         <NewSessionModal
           folders={folders}
+          savedSessions={sessions}
           onClose={() => setShowNewSession(false)}
           onSave={async (newSess) => {
             if (native) {
               try {
                 await rusttermIpc.upsertSession({
                   id: newSess.id,
-                  folder_id: folders.some((f) => f.id === newSess.folderId) ? newSess.folderId : null,
+                  folder_id: newSess.folderId,
                   name: newSess.name,
                   protocol: newSess.protocol === "local" ? "local_shell" : newSess.protocol,
                   host: newSess.host,
                   port: newSess.port,
                   username: newSess.username,
+                  jump_host_id: newSess.jumpHostId ?? null,
                   auth_type: newSess.authType,
-                  legacy_compat: newSess.profile === "cisco",
-                  options_json: JSON.stringify({ keyPath: newSess.keyPath }),
+                  plaintext_secret: vaultUnlocked ? newSess.password : undefined,
+                  legacy_compat: newSess.legacyCompat ?? false,
+                  options_json: JSON.stringify({
+                    keyPath: newSess.keyPath,
+                    serialDevice: newSess.serialDevice,
+                    baudRate: newSess.baudRate,
+                  }),
                 });
               } catch (e) {
-                showToast(`Save session error: ${String(e)}`);
+                showToast(`Save session warning: ${String(e)}`);
               }
             }
-            setSessions((prev) => [...prev, newSess]);
+            // Strip transient plaintext password from React sessions list state after queuing connect
+            const storedMeta: SessionConfig = { ...newSess, password: undefined, hasSecret: vaultUnlocked && !!newSess.password };
+            setSessions((prev) => [...prev, storedMeta]);
             setShowNewSession(false);
-            // Never fabricate a fake TOFU fingerprint in Tauri runtime — let real backend handshake prompt!
             openSession(newSess);
           }}
         />
@@ -772,31 +877,25 @@ export function App() {
 
       {!vaultUnlocked && !vaultModalDismissed && (
         <VaultUnlockModal
+          initialized={vaultInitialized}
           onUnlock={async (pw) => {
-            if (native) {
-              try {
-                if (vaultInitialized) {
-                  await rusttermIpc.vaultUnlock(pw);
-                } else {
-                  await rusttermIpc.vaultInit(pw);
-                  setVaultInitialized(true);
-                }
-                setVaultUnlocked(true);
-                setVaultModalDismissed(true);
-                showToast("Vault unlocked (Argon2id + AES-256-GCM)");
-              } catch (err) {
-                showToast(`Vault error: ${String(err)}`);
+            try {
+              if (vaultInitialized) {
+                await rusttermIpc.vaultUnlock(pw);
+              } else {
+                await rusttermIpc.vaultInit(pw);
+                setVaultInitialized(true);
               }
-            } else {
               setVaultUnlocked(true);
               setVaultModalDismissed(true);
-              showToast("Vault unlocked (AES-256-GCM)");
+              showToast("Vault unlocked (Argon2id + AES-256-GCM)");
+            } catch (err) {
+              showToast(`Vault error: ${String(err)}`);
             }
           }}
           onLocalOnly={() => {
-            // Dismiss overlay WITHOUT falsely setting vaultUnlocked = true (C7)
             setVaultModalDismissed(true);
-            showToast("Running in Local-Only mode (Vault remains locked)");
+            showToast("Local-Only mode active (Vault remains locked)");
           }}
         />
       )}
@@ -805,17 +904,13 @@ export function App() {
         state={hostKeyModal}
         onTrust={() => {
           if (hostKeyModal?.kind === "tofu") {
-            if (native && hostKeyModal.tabId) {
-              rusttermIpc.respondHostKey(hostKeyModal.tabId, true).catch(() => {});
-            } else if (hostKeyModal.session) {
-              openSession(hostKeyModal.session);
-            }
+            rusttermIpc.respondHostKey(hostKeyModal.tabId, true).catch(() => {});
             showToast(`Trusted ${hostKeyModal.hostPort} and saved to known_hosts`);
           }
           popHostKeyModal();
         }}
         onClose={() => {
-          if (native && hostKeyModal?.kind === "tofu" && hostKeyModal.tabId) {
+          if (hostKeyModal?.kind === "tofu") {
             rusttermIpc.respondHostKey(hostKeyModal.tabId, false).catch(() => {});
           }
           popHostKeyModal();
@@ -828,7 +923,7 @@ export function App() {
         onSaveUpload={async (path, filename, content) => {
           if (native && activeTab?.protocol === "ssh") {
             try {
-              const fullPath = `${path.replace(/\/$/, "")}/${filename}`;
+              const fullPath = path === "." ? filename : `${path.replace(/\/$/, "")}/${filename}`;
               await rusttermIpc.sftpWriteText(activeTab.id, fullPath, content);
             } catch (e) {
               showToast(`SFTP upload error: ${String(e)}`);
@@ -836,7 +931,7 @@ export function App() {
             }
           }
           setEditingFile(null);
-          showToast(`Saved & uploaded ${path}/${filename} via SFTP`);
+          showToast(`Saved & uploaded ${filename} via SFTP`);
         }}
       />
 
@@ -854,22 +949,36 @@ export function App() {
       {showToolsSuite && (
         <ToolsSuiteModal
           onClose={() => setShowToolsSuite(false)}
-          onAddDiscoveredHost={(ip, hostname) => {
+          onAddDiscoveredHost={async (ip, hostname) => {
             const added: SessionConfig = {
               id: `s-scan-${Date.now()}`,
-              folderId: folders[0]?.id ?? "f-net",
+              folderId: null,
               name: hostname,
               protocol: "ssh",
               host: ip,
               port: 22,
-              username: "netadmin",
-              authType: "private_key",
+              username: "",
+              authType: "password",
+              legacyCompat: true,
               profile: "cisco",
               syntaxHighlight: true,
               loggingEnabled: true,
             };
+            if (native) {
+              await rusttermIpc
+                .upsertSession({
+                  id: added.id,
+                  name: added.name,
+                  protocol: "ssh",
+                  host: added.host,
+                  port: 22,
+                  auth_type: "password",
+                  legacy_compat: true,
+                })
+                .catch(() => {});
+            }
             setSessions((prev) => [...prev, added]);
-            showToast(`Added ${hostname} (${ip}) to Sessions`);
+            showToast(`Added ${ip} to Saved Sessions`);
           }}
           onNotify={showToast}
         />

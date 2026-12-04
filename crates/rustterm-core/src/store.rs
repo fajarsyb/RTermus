@@ -801,6 +801,12 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
     }
 
+    pub fn delete_tunnel(&self, id: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM tunnels WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn upsert_snippet(&self, sn: &StoredSnippet) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO snippets (id, name, category, command)
@@ -809,6 +815,12 @@ impl Store {
                name = excluded.name, category = excluded.category, command = excluded.command",
             params![sn.id, sn.name, sn.category, sn.command],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_snippet(&self, id: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM snippets WHERE id = ?1", params![id])?;
         Ok(())
     }
 

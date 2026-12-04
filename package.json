@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "desktop": "npm run build && cargo run -p rustterm-desktop --features custom-protocol",
-    "desktop:release": "npm run build && cargo run --release -p rustterm-desktop --features custom-protocol"
+    "desktop:release": "npm run build && cargo run --release -p rustterm-desktop --features custom-protocol",
+    "test:all": "./scripts/test-features.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

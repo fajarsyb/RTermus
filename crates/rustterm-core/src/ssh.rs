@@ -615,7 +615,10 @@ pub async fn connect_ssh(
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
                         SshCommand::Write(data) => {
-                            if channel.data(&data[..]).await.is_err() {
+                            if let Err(e) = channel.data(&data[..]).await {
+                                let _ = events.send(SshEvent::Disconnected {
+                                    reason: format!("channel write error: {e}"),
+                                });
                                 break;
                             }
                         }
@@ -636,7 +639,7 @@ pub async fn connect_ssh(
                         Some(ChannelMsg::ExtendedData { data, .. }) => {
                             let _ = events.send(SshEvent::Output(data.to_vec()));
                         }
-                        Some(ChannelMsg::Eof) | None => {
+                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
                             let _ = events.send(SshEvent::Disconnected {
                                 reason: "remote closed connection".into(),
                             });

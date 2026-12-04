@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Calculator,
+  Copy,
   FileDiff,
   KeyRound,
   Package,
@@ -15,11 +16,12 @@ import {
   rusttermIpc,
   type DiffLineDto,
   type GeneratedKeyPairDto,
+  type HostScanDto,
   type KnownHostDto,
+  type PackageCatalogItemDto,
   type X11EnvDto,
 } from "../lib/ipc";
 
-/* --- CIDR / Subnet Calculator Helper (real math!) --- */
 function computeSubnet(cidrInput: string) {
   const m = cidrInput.trim().match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)\/(\d+)$/);
   if (!m) return null;
@@ -52,7 +54,7 @@ function computeSubnet(cidrInput: string) {
   };
 }
 
-/* --- SETTINGS MODAL (Screen 08 parity) --- */
+/* --- SETTINGS MODAL --- */
 interface SettingsModalProps {
   syntaxHighlight: boolean;
   loggingEnabled: boolean;
@@ -77,18 +79,10 @@ export function SettingsModal({
   const [copyOnSelect, setCopyOnSelect] = useState(true);
   const [strictTofu, setStrictTofu] = useState(true);
   const [x11Bridge, setX11Bridge] = useState(false);
-  const [knownHosts, setKnownHosts] = useState<KnownHostDto[]>([
-    {
-      jump_chain_hash: "direct",
-      host_port: "10.0.0.1:22",
-      key_type: "ssh-ed25519",
-      fingerprint_sha256: "SHA256:9xK4mP2vL8qR7tN3wB6yH1jD5fC0aE8uI4oZ2sV1cX",
-      trusted_at: "2026-12-04T08:00:00Z",
-    },
-  ]);
+  const [knownHosts, setKnownHosts] = useState<KnownHostDto[]>([]);
   const [newMasterPw, setNewMasterPw] = useState("");
   const [x11Info, setX11Info] = useState<X11EnvDto | null>(null);
-  const [bundleName, setBundleName] = useState("NetOps Team Profile");
+  const [bundleName, setBundleName] = useState("");
   const [bundlePass, setBundlePass] = useState("");
   const [stripSecrets, setStripSecrets] = useState(true);
 
@@ -178,20 +172,20 @@ export function SettingsModal({
 
                 {[
                   {
-                    label: "Terminal Syntax Highlighting (Custom Rules)",
-                    desc: "Colorize IPv4, interface up/down, OSPF states, and custom regex rules (ANSI-safe)",
+                    label: "Terminal Syntax Highlighting (ANSI-safe)",
+                    desc: "Highlight IPv4 addresses, interface status, warnings, and errors",
                     checked: syntaxHighlight,
                     toggle: onToggleHighlight,
                   },
                   {
                     label: "Automatic Session Logging",
-                    desc: "Write clean ANSI-stripped logs to OS app data logs directory",
+                    desc: "Write clean ANSI-stripped logs to OS application logs directory",
                     checked: loggingEnabled,
                     toggle: onToggleLogging,
                   },
                   {
                     label: "Copy on Select & Right-Click Paste",
-                    desc: "Classic MobaXterm / PuTTY terminal mouse behavior",
+                    desc: "Terminal mouse selection behavior",
                     checked: copyOnSelect,
                     toggle: () => setCopyOnSelect((v) => !v),
                   },
@@ -252,10 +246,12 @@ export function SettingsModal({
                 </label>
 
                 <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-secondary)" }}>
-                  Trusted Known Hosts ({knownHosts.length}) — Remove entry here for legitimate key rotation:
+                  Trusted Known Hosts ({knownHosts.length})
                 </div>
                 {knownHosts.length === 0 ? (
-                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>No trusted host keys recorded yet.</div>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    No trusted SSH host keys stored yet. Connect to an SSH host to record its fingerprint.
+                  </div>
                 ) : (
                   knownHosts.map((kh) => (
                     <div
@@ -316,7 +312,6 @@ export function SettingsModal({
                     <input
                       type="password"
                       className="form-input mono"
-                      placeholder="New master password (min 8 chars)..."
                       value={newMasterPw}
                       onChange={(e) => setNewMasterPw(e.target.value)}
                     />
@@ -327,17 +322,12 @@ export function SettingsModal({
                           onSaved("Master password must be at least 8 characters");
                           return;
                         }
-                        if (isTauriRuntime()) {
-                          try {
-                            await rusttermIpc.vaultRotatePassword(newMasterPw);
-                            setNewMasterPw("");
-                            onSaved("Master password rotated successfully");
-                          } catch (e) {
-                            onSaved(`Rotate failed: ${String(e)}`);
-                          }
-                        } else {
+                        try {
+                          await rusttermIpc.vaultRotatePassword(newMasterPw);
                           setNewMasterPw("");
-                          onSaved("Master password rotated (preview)");
+                          onSaved("Master password rotated successfully");
+                        } catch (e) {
+                          onSaved(`Rotate failed: ${String(e)}`);
                         }
                       }}
                     >
@@ -362,9 +352,9 @@ export function SettingsModal({
                   }}
                 >
                   <div>
-                    <div style={{ fontSize: 12, fontWeight: 600 }}>X11 Forwarding Bridge (XQuartz / X.org / WSLg)</div>
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>X11 Forwarding Bridge</div>
                     <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
-                      {x11Info?.provider_hint ?? "Auto-detects host display server for remote GUI apps"}
+                      {x11Info?.provider_hint ?? "Detecting host display environment..."}
                     </div>
                   </div>
                   <input
@@ -375,7 +365,7 @@ export function SettingsModal({
                   />
                 </label>
                 <div className="mono" style={{ fontSize: 11, color: "var(--text-secondary)", padding: 10, borderRadius: 6, background: "var(--bg-terminal)" }}>
-                  Status: {x11Info ? (x11Info.available ? "Available" : "Not detected") : "Ready"} · DISPLAY: {x11Info?.display ?? "(unset)"}
+                  Status: {x11Info ? (x11Info.available ? "Available" : "Not detected") : "Unavailable"} · DISPLAY: {x11Info?.display ?? "(unset)"}
                 </div>
               </div>
             )}
@@ -384,14 +374,17 @@ export function SettingsModal({
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <div className="form-field">
                   <label className="form-label">Profile Bundle Name</label>
-                  <input className="form-input" value={bundleName} onChange={(e) => setBundleName(e.target.value)} />
+                  <input
+                    className="form-input"
+                    value={bundleName}
+                    onChange={(e) => setBundleName(e.target.value)}
+                  />
                 </div>
                 <div className="form-field">
                   <label className="form-label">Bundle Encryption Passphrase (.rustterm.enc)</label>
                   <input
                     type="password"
                     className="form-input mono"
-                    placeholder="Passphrase to encrypt exported bundle..."
                     value={bundlePass}
                     onChange={(e) => setBundlePass(e.target.value)}
                   />
@@ -413,16 +406,16 @@ export function SettingsModal({
                       onSaved("Enter an export passphrase first");
                       return;
                     }
-                    if (isTauriRuntime()) {
-                      try {
-                        const b64 = await rusttermIpc.exportProfileBundle(bundleName, bundlePass, stripSecrets);
-                        await navigator.clipboard?.writeText(b64).catch(() => {});
-                        onSaved(`Exported encrypted bundle (${b64.length} chars) to clipboard`);
-                      } catch (e) {
-                        onSaved(`Export error: ${String(e)}`);
-                      }
-                    } else {
-                      onSaved(`Prepared encrypted bundle '${bundleName}'`);
+                    try {
+                      const b64 = await rusttermIpc.exportProfileBundle(
+                        bundleName.trim() || "RustTerm Profile",
+                        bundlePass,
+                        stripSecrets
+                      );
+                      await navigator.clipboard?.writeText(b64).catch(() => {});
+                      onSaved(`Exported encrypted bundle (${b64.length} chars) to clipboard`);
+                    } catch (e) {
+                      onSaved(`Export error: ${String(e)}`);
                     }
                   }}
                 >
@@ -457,7 +450,7 @@ export function SettingsModal({
   );
 }
 
-/* --- TOOLS SUITE MODAL (Screens 09 & 12 parity: Scanner, Subnet Calc, Text Diff, Packages) --- */
+/* --- TOOLS SUITE MODAL (100% Live Backend Powered — Zero Dummy Data) --- */
 interface ToolsSuiteModalProps {
   onClose: () => void;
   onAddDiscoveredHost: (ip: string, hostname: string) => void;
@@ -470,96 +463,70 @@ export function ToolsSuiteModal({
   onNotify,
 }: ToolsSuiteModalProps) {
   const [tab, setTab] = useState<"scanner" | "subnet" | "keygen" | "diff" | "packages">("scanner");
-  const [cidr, setCidr] = useState("192.168.10.75/26");
-  const [scanCidr, setScanCidr] = useState("10.0.0.0/24");
-  const [scanPorts, setScanPorts] = useState("22, 23, 80, 443, 161, 3389");
-  const [scanResults, setScanResults] = useState<Array<[string, string, string, string]>>([
-    ["10.0.0.1", "SW-Core-01", "22/SSH, 161/SNMP", "2 ms"],
-    ["10.0.0.2", "SW-Dist-02", "22/SSH, 443/HTTPS", "3 ms"],
-    ["10.0.0.15", "db-prod-01", "22/SSH, 5432/PG", "6 ms"],
-    ["10.0.0.254", "R1-Edge-GW", "22/SSH, 179/BGP", "4 ms"],
-  ]);
+  const [cidr, setCidr] = useState("");
+  const [scanCidr, setScanCidr] = useState("");
+  const [scanPorts, setScanPorts] = useState("22, 23, 80, 443, 3389");
+  const [scanning, setScanning] = useState(false);
+  const [scanResults, setScanResults] = useState<HostScanDto[]>([]);
   const [keyAlgo, setKeyAlgo] = useState<"ed25519" | "rsa2048" | "rsa4096">("ed25519");
-  const [keyComment, setKeyComment] = useState("netadmin@rustterm");
+  const [keyComment, setKeyComment] = useState("");
+  const [keyPassphrase, setKeyPassphrase] = useState("");
   const [generatedKey, setGeneratedKey] = useState<GeneratedKeyPairDto | null>(null);
-  const [oldConfig, setOldConfig] = useState(
-    "interface GigabitEthernet0/1\n  switchport trunk native vlan 1\n  spanning-tree bpduguard enable\n"
-  );
-  const [newConfig, setNewConfig] = useState(
-    "interface GigabitEthernet0/1\n  switchport trunk native vlan 99\n  switchport nonegotiate\n  spanning-tree bpduguard enable\n  ip dhcp snooping trust\n"
-  );
-  const [diffRows, setDiffRows] = useState<DiffLineDto[] | null>(null);
-  const [installedPkgs, setInstalledPkgs] = useState<Record<string, boolean>>({
-    "mtr + nmap": true,
-    "iperf3 + tcpdump": true,
-    "ansible-core": false,
-    "mosh-client": false,
-  });
+  const [oldConfig, setOldConfig] = useState("");
+  const [newConfig, setNewConfig] = useState("");
+  const [diffRows, setDiffRows] = useState<DiffLineDto[]>([]);
+  const [packages, setPackages] = useState<PackageCatalogItemDto[]>([]);
 
-  const subnet = useMemo(() => computeSubnet(cidr), [cidr]);
+  const subnet = useMemo(() => (cidr.trim() ? computeSubnet(cidr) : null), [cidr]);
+
+  useEffect(() => {
+    if (tab === "packages" && isTauriRuntime()) {
+      rusttermIpc.listPackages().then(setPackages).catch(() => {});
+    }
+  }, [tab]);
 
   const handleRunScan = async () => {
-    if (isTauriRuntime()) {
-      try {
-        const parsedPorts = scanPorts
-          .split(/[,\s]+/)
-          .map((p) => Number(p))
-          .filter((p) => p > 0 && p <= 65535);
-        const found = await rusttermIpc.scanSubnet(scanCidr, parsedPorts, 250);
-        setScanResults(
-          found.map((h) => [
-            h.ip,
-            `host-${h.ip.split(".").pop()}`,
-            h.open_ports.join(", "),
-            `${h.min_rtt_ms} ms`,
-          ])
-        );
-        onNotify(`Scanned ${scanCidr} — ${found.length} active host(s) found`);
-      } catch (e) {
-        onNotify(`Scan error: ${String(e)}`);
-      }
+    if (!scanCidr.trim()) {
+      onNotify("Enter a target subnet CIDR first");
       return;
     }
-    onNotify(`Scanned ${scanCidr} — ${scanResults.length} active hosts found`);
+    setScanning(true);
+    try {
+      const parsedPorts = scanPorts
+        .split(/[,\s]+/)
+        .map((p) => Number(p))
+        .filter((p) => p > 0 && p <= 65535);
+      const found = await rusttermIpc.scanSubnet(scanCidr.trim(), parsedPorts, 250);
+      setScanResults(found);
+      onNotify(`Scanned ${scanCidr.trim()} — ${found.length} active host(s) found`);
+    } catch (e) {
+      onNotify(`Scan error: ${String(e)}`);
+    } finally {
+      setScanning(false);
+    }
   };
 
   const handleGenerateKey = async () => {
-    if (isTauriRuntime()) {
-      try {
-        const kp = await rusttermIpc.generateSshKey(keyAlgo, keyComment);
-        setGeneratedKey(kp);
-        onNotify(`Generated ${keyAlgo.toUpperCase()} SSH keypair`);
-      } catch (e) {
-        onNotify(`KeyGen error: ${String(e)}`);
-      }
-      return;
+    try {
+      const kp = await rusttermIpc.generateSshKey(
+        keyAlgo,
+        keyComment.trim() || "user@rustterm",
+        keyPassphrase || undefined
+      );
+      setGeneratedKey(kp);
+      onNotify(`Generated ${keyAlgo.toUpperCase()} SSH keypair`);
+    } catch (e) {
+      onNotify(`KeyGen error: ${String(e)}`);
     }
-    setGeneratedKey({
-      algorithm: keyAlgo,
-      public_key_openssh: `ssh-${keyAlgo === "ed25519" ? "ed25519" : "rsa"} AAAAC3NzaC1lZDI1NTE5AAAAIRustTermPreviewKeyDemo ${keyComment}`,
-      private_key_pem: "-----BEGIN OPENSSH PRIVATE KEY-----\n(Generated natively in Tauri desktop runtime)\n-----END OPENSSH PRIVATE KEY-----",
-      fingerprint_sha256: "SHA256:9xK4mP2vL8qR7tN3wB6yH1jD5fC0aE8uI4oZ2sV1cX",
-    });
-    onNotify(`Preview ${keyAlgo.toUpperCase()} keypair ready`);
   };
 
   const handleRunDiff = async () => {
-    if (isTauriRuntime()) {
+    try {
       const rows = await rusttermIpc.diffText(oldConfig, newConfig);
       setDiffRows(rows);
-      return;
+    } catch (e) {
+      onNotify(`Diff error: ${String(e)}`);
     }
-    const oldLines = oldConfig.split("\n");
-    const newLines = newConfig.split("\n");
-    const simple: DiffLineDto[] = [];
-    for (const l of oldLines) {
-      if (!newLines.includes(l)) simple.push({ kind: "delete", old_line: null, new_line: null, text: l });
-      else simple.push({ kind: "equal", old_line: null, new_line: null, text: l });
-    }
-    for (const l of newLines) {
-      if (!oldLines.includes(l)) simple.push({ kind: "insert", old_line: null, new_line: null, text: l });
-    }
-    setDiffRows(simple);
   };
 
   return (
@@ -612,65 +579,73 @@ export function ToolsSuiteModal({
               <div style={{ display: "flex", gap: 10, alignItems: "flex-end" }}>
                 <div className="form-field" style={{ flex: 1 }}>
                   <label className="form-label">Target Subnet (CIDR)</label>
-                  <input className="form-input mono" value={scanCidr} onChange={(e) => setScanCidr(e.target.value)} />
+                  <input
+                    className="form-input mono"
+                    value={scanCidr}
+                    onChange={(e) => setScanCidr(e.target.value)}
+                  />
                 </div>
                 <div className="form-field" style={{ flex: 1.4 }}>
                   <label className="form-label">TCP Ports</label>
                   <input className="form-input mono" value={scanPorts} onChange={(e) => setScanPorts(e.target.value)} />
                 </div>
-                <button className="btn btn-primary" onClick={handleRunScan}>
-                  Scan Subnet
+                <button className="btn btn-primary" disabled={scanning} onClick={handleRunScan}>
+                  {scanning ? "Scanning..." : "Scan Subnet"}
                 </button>
               </div>
-              {scanResults.map(([ip, host, ports, rtt]) => (
-                <div
-                  key={ip}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    padding: "10px 12px",
-                    borderRadius: 6,
-                    background: "var(--bg-terminal)",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
-                    <span className="dot green" />
-                    <span className="mono" style={{ color: "var(--status-cyan)", fontWeight: 700, fontSize: 12 }}>
-                      {ip}
-                    </span>
-                    <span style={{ fontWeight: 600, fontSize: 12 }}>{host}</span>
-                  </div>
-                  <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
-                    <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-                      {ports}
-                    </span>
-                    <span className="mono" style={{ fontSize: 11, color: "var(--status-green)" }}>
-                      {rtt}
-                    </span>
-                    <button
-                      className="btn btn-secondary"
-                      style={{ padding: "4px 10px", fontSize: 11 }}
-                      onClick={() => onAddDiscoveredHost(ip, host)}
-                    >
-                      + Session
-                    </button>
-                  </div>
+              {scanResults.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "12px 0" }}>
+                  Enter a CIDR range and click <strong>Scan Subnet</strong> to probe active TCP hosts on your network.
                 </div>
-              ))}
+              ) : (
+                scanResults.map((h) => (
+                  <div
+                    key={h.ip}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      padding: "10px 12px",
+                      borderRadius: 6,
+                      background: "var(--bg-terminal)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+                      <span className="dot green" />
+                      <span className="mono" style={{ color: "var(--status-cyan)", fontWeight: 700, fontSize: 12 }}>
+                        {h.ip}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+                      <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                        Ports: {h.open_ports.join(", ")}
+                      </span>
+                      <span className="mono" style={{ fontSize: 11, color: "var(--status-green)" }}>
+                        {h.min_rtt_ms} ms
+                      </span>
+                      <button
+                        className="btn btn-secondary"
+                        style={{ padding: "4px 10px", fontSize: 11 }}
+                        onClick={() => onAddDiscoveredHost(h.ip, h.ip)}
+                      >
+                        + Session
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
             </>
           )}
 
           {tab === "subnet" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               <div className="form-field">
-                <label className="form-label">IPv4 / CIDR Prefix (live calculation)</label>
+                <label className="form-label">IPv4 / CIDR Prefix</label>
                 <input
                   className="form-input mono"
                   value={cidr}
                   onChange={(e) => setCidr(e.target.value)}
-                  placeholder="e.g. 192.168.10.75/26"
                 />
               </div>
               {subnet ? (
@@ -694,9 +669,13 @@ export function ToolsSuiteModal({
                   <div>Broadcast: <strong style={{ color: "var(--text-secondary)" }}>{subnet.broadcast}</strong></div>
                   <div>Wildcard Mask: <strong style={{ color: "var(--status-yellow)" }}>{subnet.wildcard}</strong></div>
                 </div>
-              ) : (
+              ) : cidr.trim() ? (
                 <div style={{ color: "var(--status-red)", fontSize: 12 }}>
-                  Invalid CIDR format. Example: 192.168.10.75/26
+                  Invalid CIDR format.
+                </div>
+              ) : (
+                <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                  Enter an IPv4 CIDR address to compute network, mask, wildcard, broadcast, and usable host range.
                 </div>
               )}
             </div>
@@ -704,7 +683,7 @@ export function ToolsSuiteModal({
 
           {tab === "keygen" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 2fr auto", gap: 10, alignItems: "flex-end" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1.5fr 1.5fr auto", gap: 10, alignItems: "flex-end" }}>
                 <div className="form-field">
                   <label className="form-label">Algorithm</label>
                   <select
@@ -712,21 +691,30 @@ export function ToolsSuiteModal({
                     value={keyAlgo}
                     onChange={(e) => setKeyAlgo(e.target.value as "ed25519" | "rsa2048" | "rsa4096")}
                   >
-                    <option value="ed25519">Ed25519 (Recommended)</option>
+                    <option value="ed25519">Ed25519</option>
                     <option value="rsa2048">RSA 2048-bit</option>
                     <option value="rsa4096">RSA 4096-bit</option>
                   </select>
                 </div>
                 <div className="form-field">
-                  <label className="form-label">Key Comment</label>
+                  <label className="form-label">Comment</label>
                   <input
                     className="form-input mono"
                     value={keyComment}
                     onChange={(e) => setKeyComment(e.target.value)}
                   />
                 </div>
+                <div className="form-field">
+                  <label className="form-label">Passphrase (Optional)</label>
+                  <input
+                    type="password"
+                    className="form-input mono"
+                    value={keyPassphrase}
+                    onChange={(e) => setKeyPassphrase(e.target.value)}
+                  />
+                </div>
                 <button className="btn btn-primary" onClick={handleGenerateKey}>
-                  Generate Keypair
+                  Generate
                 </button>
               </div>
               {generatedKey && (
@@ -749,6 +737,28 @@ export function ToolsSuiteModal({
                   <div style={{ wordBreak: "break-all", color: "var(--status-green)" }}>
                     {generatedKey.public_key_openssh}
                   </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      className="btn btn-secondary"
+                      style={{ padding: "4px 10px", fontSize: 11 }}
+                      onClick={() => {
+                        navigator.clipboard?.writeText(generatedKey.public_key_openssh).catch(() => {});
+                        onNotify("Public key copied");
+                      }}
+                    >
+                      <Copy size={11} /> Copy Public Key
+                    </button>
+                    <button
+                      className="btn btn-secondary"
+                      style={{ padding: "4px 10px", fontSize: 11 }}
+                      onClick={() => {
+                        navigator.clipboard?.writeText(generatedKey.private_key_pem).catch(() => {});
+                        onNotify("Private key PEM copied");
+                      }}
+                    >
+                      <Copy size={11} /> Copy Private PEM
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -758,7 +768,7 @@ export function ToolsSuiteModal({
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                  Compare <strong className="mono">startup-config</strong> vs <strong className="mono">running-config</strong>
+                  Paste original and modified configurations to compute line-by-line diff
                 </span>
                 <button className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 11 }} onClick={handleRunDiff}>
                   Compute Diff
@@ -778,61 +788,51 @@ export function ToolsSuiteModal({
                   onChange={(e) => setNewConfig(e.target.value)}
                 />
               </div>
-              <pre
-                className="mono"
-                style={{
-                  padding: 12,
-                  borderRadius: 8,
-                  background: "var(--bg-terminal)",
-                  border: "1px solid var(--border-subtle)",
-                  fontSize: 12,
-                  lineHeight: 1.55,
-                  overflowX: "auto",
-                }}
-              >
-                {(diffRows ?? [
-                  { kind: "equal", old_line: 1, new_line: 1, text: "interface GigabitEthernet0/1" },
-                  { kind: "delete", old_line: 2, new_line: null, text: "  switchport trunk native vlan 1" },
-                  { kind: "insert", old_line: null, new_line: 2, text: "  switchport trunk native vlan 99" },
-                  { kind: "insert", old_line: null, new_line: 3, text: "  switchport nonegotiate" },
-                  { kind: "equal", old_line: 3, new_line: 4, text: "  spanning-tree bpduguard enable" },
-                  { kind: "insert", old_line: null, new_line: 5, text: "  ip dhcp snooping trust" },
-                ]).map((row, i) => (
-                  <div
-                    key={i}
-                    style={{
-                      color:
-                        row.kind === "insert"
-                          ? "var(--status-green)"
-                          : row.kind === "delete"
-                            ? "var(--status-red)"
-                            : "var(--text-secondary)",
-                      fontWeight: row.kind === "equal" ? 400 : 700,
-                    }}
-                  >
-                    {row.kind === "insert" ? "+ " : row.kind === "delete" ? "- " : "  "}
-                    {row.text.replace(/\n$/, "")}
-                  </div>
-                ))}
-              </pre>
+              {diffRows.length > 0 && (
+                <pre
+                  className="mono"
+                  style={{
+                    padding: 12,
+                    borderRadius: 8,
+                    background: "var(--bg-terminal)",
+                    border: "1px solid var(--border-subtle)",
+                    fontSize: 12,
+                    lineHeight: 1.55,
+                    overflowX: "auto",
+                  }}
+                >
+                  {diffRows.map((row, i) => (
+                    <div
+                      key={i}
+                      style={{
+                        color:
+                          row.kind === "insert"
+                            ? "var(--status-green)"
+                            : row.kind === "delete"
+                              ? "var(--status-red)"
+                              : "var(--text-secondary)",
+                        fontWeight: row.kind === "equal" ? 400 : 700,
+                      }}
+                    >
+                      {row.kind === "insert" ? "+ " : row.kind === "delete" ? "- " : "  "}
+                      {row.text.replace(/\n$/, "")}
+                    </div>
+                  ))}
+                </pre>
+              )}
             </div>
           )}
 
           {tab === "packages" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                Install Unix / Network CLI extensions directly into RustTerm local shell (MobApt equivalent).
+                Native OS package install commands resolved by RustTerm for your operating system:
               </div>
-              {[
-                ["mtr + nmap", "Network path diagnostics & port fingerprinting"],
-                ["iperf3 + tcpdump", "Bandwidth testing & live packet capture wrapper"],
-                ["ansible-core", "Agentless network automation playbooks"],
-                ["mosh-client", "Mobile Shell roaming over high-latency links"],
-              ].map(([pkg, desc]) => {
-                const isInst = !!installedPkgs[pkg];
+              {packages.map((item) => {
+                const fullCmd = `${item.install_cmd.program} ${item.install_cmd.args.join(" ")}`;
                 return (
                   <div
-                    key={pkg}
+                    key={item.entry.id}
                     style={{
                       display: "flex",
                       justifyContent: "space-between",
@@ -841,24 +841,29 @@ export function ToolsSuiteModal({
                       borderRadius: 6,
                       background: "var(--bg-terminal)",
                       border: "1px solid var(--border-subtle)",
+                      gap: 10,
                     }}
                   >
                     <div>
                       <span className="mono" style={{ color: "var(--status-cyan)", fontWeight: 700, fontSize: 12 }}>
-                        {pkg}
+                        {item.entry.display_name}
                       </span>
-                      <span style={{ marginLeft: 10, fontSize: 12, color: "var(--text-secondary)" }}>{desc}</span>
+                      <span style={{ marginLeft: 10, fontSize: 12, color: "var(--text-secondary)" }}>
+                        {item.entry.description}
+                      </span>
+                      <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 3 }}>
+                        $ {fullCmd}
+                      </div>
                     </div>
                     <button
-                      className={`btn ${isInst ? "btn-secondary" : "btn-primary"}`}
-                      style={{ padding: "5px 12px", fontSize: 11 }}
+                      className="btn btn-secondary"
+                      style={{ padding: "5px 10px", fontSize: 11, flexShrink: 0 }}
                       onClick={() => {
-                        setInstalledPkgs((prev) => ({ ...prev, [pkg]: !prev[pkg] }));
-                        onNotify(isInst ? `Removed ${pkg}` : `Installed ${pkg}`);
+                        navigator.clipboard?.writeText(fullCmd).catch(() => {});
+                        onNotify(`Copied install command: ${fullCmd}`);
                       }}
                     >
-                      <KeyRound size={11} style={{ display: "none" }} />
-                      {isInst ? "Installed" : "Install"}
+                      <Copy size={11} /> Copy Cmd
                     </button>
                   </div>
                 );

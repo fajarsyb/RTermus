@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  Download,
   FileCode2,
   Folder as FolderIcon,
   FolderPlus,
@@ -13,9 +12,7 @@ import {
   Plus,
   RefreshCw,
   Search,
-  ShieldAlert,
-  ShieldCheck,
-  Upload,
+  Trash2,
 } from "lucide-react";
 import type {
   CommandSnippet,
@@ -27,8 +24,7 @@ import type {
   TerminalTab,
   TunnelRule,
 } from "../types/rustterm";
-import { MOCK_SFTP_FS } from "../data/mockWorkspace";
-import { isTauriRuntime, rusttermIpc } from "../lib/ipc";
+import { isTauriRuntime, rusttermIpc, type GeneratedKeyPairDto } from "../lib/ipc";
 
 interface LeftSidebarProps {
   mode: SidebarMode;
@@ -41,15 +37,20 @@ interface LeftSidebarProps {
   snippets: CommandSnippet[];
   daemons: LocalDaemon[];
   onOpenSession: (session: SessionConfig) => void;
+  onDeleteSession: (id: string) => void;
+  onCreateFolder: (name: string) => void;
   onNewSession: () => void;
   onToggleFollowFolder: () => void;
   onEditRemoteFile: (entry: SftpEntry, path: string) => void;
   onSftpAction: (msg: string) => void;
   onChangeSftpPath: (newPath: string) => void;
+  onCreateTunnel: (tunnel: Omit<TunnelRule, "id" | "active">) => void;
+  onDeleteTunnel: (id: string) => void;
   onToggleTunnel: (id: string) => void;
+  onCreateSnippet: (snippet: Omit<CommandSnippet, "id">) => void;
+  onDeleteSnippet: (id: string) => void;
   onRunSnippet: (cmd: string) => void;
   onToggleDaemon: (id: string) => void;
-  onTriggerDemoHostKey: (kind: "tofu" | "mitm") => void;
   onCopyText: (label: string, value: string) => void;
 }
 
@@ -64,34 +65,67 @@ export function LeftSidebar({
   snippets,
   daemons,
   onOpenSession,
+  onDeleteSession,
+  onCreateFolder,
   onNewSession,
   onToggleFollowFolder,
   onEditRemoteFile,
   onSftpAction,
   onChangeSftpPath,
+  onCreateTunnel,
+  onDeleteTunnel,
   onToggleTunnel,
+  onCreateSnippet,
+  onDeleteSnippet,
   onRunSnippet,
   onToggleDaemon,
-  onTriggerDemoHostKey,
   onCopyText,
 }: LeftSidebarProps) {
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  const [selectedFile, setSelectedFile] = useState<string>("nginx.conf");
-  const [keyAlgo, setKeyAlgo] = useState<"ed25519" | "rsa4096">("ed25519");
-  const [generatedKey, setGeneratedKey] = useState(
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHR1c3R0ZXJtLW5ldG9wcy1rZXktMjAyNg== netops@rustterm"
-  );
-  const [liveSftpEntries, setLiveSftpEntries] = useState<SftpEntry[] | null>(null);
+  const [selectedFile, setSelectedFile] = useState<string>("");
+  const [newFolderName, setNewFolderName] = useState("");
+  const [showFolderInput, setShowFolderInput] = useState(false);
+
+  // SFTP live state
+  const [sftpEntries, setSftpEntries] = useState<SftpEntry[]>([]);
+  const [sftpStatus, setSftpStatus] = useState<string | null>(null);
   const [sftpNonce, setSftpNonce] = useState(0);
 
+  // New Tunnel inline form
+  const [showTunnelForm, setShowTunnelForm] = useState(false);
+  const [tunnelName, setTunnelName] = useState("");
+  const [tunnelMode, setTunnelMode] = useState<"L" | "R" | "D">("L");
+  const [tunnelLocal, setTunnelLocal] = useState("");
+  const [tunnelRemote, setTunnelRemote] = useState("");
+
+  // New Snippet inline form
+  const [showSnippetForm, setShowSnippetForm] = useState(false);
+  const [snipName, setSnipName] = useState("");
+  const [snipCategory, setSnipCategory] = useState("");
+  const [snipCommand, setSnipCommand] = useState("");
+
+  // Sidebar KeyGen live state
+  const [keyAlgo, setKeyAlgo] = useState<"ed25519" | "rsa4096">("ed25519");
+  const [generatedKey, setGeneratedKey] = useState<GeneratedKeyPairDto | null>(null);
+  const [generatingKey, setGeneratingKey] = useState(false);
+
   useEffect(() => {
-    if (!isTauriRuntime() || mode !== "sftp" || !activeTab || activeTab.protocol !== "ssh") {
-      setLiveSftpEntries(null);
+    if (mode !== "sftp") return;
+    if (!isTauriRuntime()) {
+      setSftpEntries([]);
+      setSftpStatus("Native Tauri runtime required for SFTP.");
       return;
     }
+    if (!activeTab || activeTab.protocol !== "ssh") {
+      setSftpEntries([]);
+      setSftpStatus("Open or select an active SSH session tab to browse remote files.");
+      return;
+    }
+
     let cancelled = false;
     const dir = activeTab.cwd || ".";
+    setSftpStatus("Loading remote directory...");
     rusttermIpc
       .sftpListDir(activeTab.id, dir)
       .then((rows) => {
@@ -105,15 +139,65 @@ export function LeftSidebar({
             perms: r.permissions,
           })),
         ];
-        setLiveSftpEntries(mapped);
+        setSftpEntries(mapped);
+        setSftpStatus(null);
       })
-      .catch(() => {
-        if (!cancelled) setLiveSftpEntries([]);
+      .catch((err) => {
+        if (cancelled) return;
+        setSftpEntries([]);
+        const msg = String(err);
+        if (msg.includes("ResourceShortage") || msg.includes("subsystem")) {
+          setSftpStatus("Remote host does not support SFTP subsystem (typical on network switches/routers).");
+        } else {
+          setSftpStatus(`SFTP unavailable: ${msg}`);
+        }
       });
+
     return () => {
       cancelled = true;
     };
   }, [mode, activeTab?.id, activeTab?.cwd, activeTab?.protocol, sftpNonce]);
+
+  const renderSessionRow = (sess: SessionConfig) => {
+    const isActive = activeTab?.sessionId === sess.id;
+    const sub =
+      sess.protocol === "ssh" || sess.protocol === "telnet"
+        ? `${sess.username ? `${sess.username}@` : ""}${sess.host ?? ""}:${sess.port ?? (sess.protocol === "telnet" ? 23 : 22)}`
+        : sess.protocol === "serial"
+          ? `${sess.serialDevice ?? ""} (${sess.baudRate ?? 9600})`
+          : "Local Shell";
+    return (
+      <div
+        key={sess.id}
+        className={`session-item ${isActive ? "active" : ""}`}
+        style={{ cursor: "pointer" }}
+        onClick={() => onOpenSession(sess)}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+          <span className={`dot ${isActive ? "green" : sess.protocol === "local" ? "cyan" : "muted"}`} />
+          <div className="session-meta">
+            <span className="session-name">{sess.name}</span>
+            <span className="session-host">{sub}</span>
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+          <span className={`proto-badge ${sess.protocol}`}>
+            {sess.protocol === "serial" ? "SER" : sess.protocol === "local" ? "PTY" : sess.protocol.toUpperCase()}
+          </span>
+          <button
+            className="tab-close"
+            title="Delete session"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeleteSession(sess.id);
+            }}
+          >
+            <Trash2 size={11} />
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   if (mode === "sessions") {
     const q = query.trim().toLowerCase();
@@ -124,25 +208,60 @@ export function LeftSidebar({
         (s.host ?? "").toLowerCase().includes(q) ||
         s.protocol.toLowerCase().includes(q)
     );
+    const folderIds = new Set(folders.map((f) => f.id));
+    const unfiled = filtered.filter((s) => !s.folderId || !folderIds.has(s.folderId));
 
     return (
       <div className="sidebar-section">
         <div className="sidebar-header">
           <span className="sidebar-title">Saved Sessions</span>
-          <button className="sftp-tool-btn" style={{ flex: "none", padding: "4px 8px" }} onClick={onNewSession}>
-            <Plus size={12} /> New
-          </button>
+          <div style={{ display: "flex", gap: 4 }}>
+            <button
+              className="sftp-tool-btn"
+              style={{ flex: "none", padding: "4px 6px" }}
+              title="New Folder"
+              onClick={() => setShowFolderInput((v) => !v)}
+            >
+              <FolderPlus size={12} />
+            </button>
+            <button className="sftp-tool-btn" style={{ flex: "none", padding: "4px 8px" }} onClick={onNewSession}>
+              <Plus size={12} /> New
+            </button>
+          </div>
         </div>
+
+        {showFolderInput && (
+          <form
+            style={{ display: "flex", gap: 4 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!newFolderName.trim()) return;
+              onCreateFolder(newFolderName.trim());
+              setNewFolderName("");
+              setShowFolderInput(false);
+            }}
+          >
+            <input
+              className="form-input"
+              style={{ padding: "5px 8px", fontSize: 11 }}
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              autoFocus
+            />
+            <button type="submit" className="btn btn-primary" style={{ padding: "4px 8px", fontSize: 11 }}>
+              Add
+            </button>
+          </form>
+        )}
 
         <div className="search-input-wrap">
           <Search size={13} color="#5c6982" />
           <input
             className="search-input"
-            placeholder="Search sessions or IP..."
+            aria-label="Search sessions"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          <span className="kbd-hint">⌘K</span>
         </div>
 
         <div className="sidebar-scroll">
@@ -165,87 +284,30 @@ export function LeftSidebar({
                     {items.length}
                   </span>
                 </button>
-                {!isClosed &&
-                  items.map((sess) => {
-                    const isActive = activeTab?.sessionId === sess.id;
-                    const sub =
-                      sess.protocol === "ssh" || sess.protocol === "telnet"
-                        ? `${sess.host}:${sess.port}`
-                        : sess.protocol === "serial"
-                          ? sess.serialDevice ?? "/dev/tty.usbserial"
-                          : "/bin/zsh";
-                    return (
-                      <button
-                        key={sess.id}
-                        className={`session-item ${isActive ? "active" : ""}`}
-                        onClick={() => onOpenSession(sess)}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                          <span className={`dot ${isActive ? "green" : sess.protocol === "local" ? "cyan" : "muted"}`} />
-                          <div className="session-meta">
-                            <span className="session-name">{sess.name}</span>
-                            <span className="session-host">{sub}</span>
-                          </div>
-                        </div>
-                        <span className={`proto-badge ${sess.protocol}`}>
-                          {sess.protocol === "serial" ? "SER" : sess.protocol === "local" ? "PTY" : sess.protocol.toUpperCase()}
-                        </span>
-                      </button>
-                    );
-                  })}
+                {!isClosed && items.map(renderSessionRow)}
               </div>
             );
           })}
 
-          {(() => {
-            const folderIds = new Set(folders.map((f) => f.id));
-            const unfiled = filtered.filter((s) => !folderIds.has(s.folderId));
-            if (unfiled.length === 0 && folders.length === 0) {
-              return (
-                <div style={{ padding: "14px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
-                  No saved sessions yet. Click <strong>+ New</strong> to save SSH, Serial, Telnet, or Local Shell sessions.
-                </div>
-              );
-            }
-            if (unfiled.length === 0) return null;
-            return (
-              <div>
+          {unfiled.length > 0 && (
+            <div>
+              {folders.length > 0 && (
                 <div className="folder-row" style={{ cursor: "default" }}>
-                  <span>Saved Hosts</span>
+                  <span>Unfiled</span>
                   <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
                     {unfiled.length}
                   </span>
                 </div>
-                {unfiled.map((sess) => {
-                  const isActive = activeTab?.sessionId === sess.id;
-                  const sub =
-                    sess.protocol === "ssh" || sess.protocol === "telnet"
-                      ? `${sess.host}:${sess.port}`
-                      : sess.protocol === "serial"
-                        ? sess.serialDevice ?? "/dev/tty.usbserial"
-                        : "/bin/zsh";
-                  return (
-                    <button
-                      key={sess.id}
-                      className={`session-item ${isActive ? "active" : ""}`}
-                      onClick={() => onOpenSession(sess)}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                        <span className={`dot ${isActive ? "green" : sess.protocol === "local" ? "cyan" : "muted"}`} />
-                        <div className="session-meta">
-                          <span className="session-name">{sess.name}</span>
-                          <span className="session-host">{sub}</span>
-                        </div>
-                      </div>
-                      <span className={`proto-badge ${sess.protocol}`}>
-                        {sess.protocol === "serial" ? "SER" : sess.protocol === "local" ? "PTY" : sess.protocol.toUpperCase()}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            );
-          })()}
+              )}
+              {unfiled.map(renderSessionRow)}
+            </div>
+          )}
+
+          {sessions.length === 0 && (
+            <div style={{ padding: "14px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
+              No saved sessions yet. Click <strong>+ New</strong> above to connect to SSH, Serial, Telnet, or Local Shell.
+            </div>
+          )}
         </div>
 
         <div className="sidebar-footer-card">
@@ -262,14 +324,10 @@ export function LeftSidebar({
   }
 
   if (mode === "sftp") {
-    const native = isTauriRuntime();
-    const currentPath = activeTab?.cwd || (native ? "." : "/etc/nginx/sites-enabled");
-    const entries: SftpEntry[] =
-      native && liveSftpEntries !== null
-        ? liveSftpEntries
-        : MOCK_SFTP_FS[currentPath] ?? MOCK_SFTP_FS["/etc/nginx/sites-enabled"];
+    const currentPath = activeTab?.cwd || ".";
 
     const parentPath = (p: string) => {
+      if (p === "." || p === "/") return "/";
       const cleaned = p.replace(/\/+$/, "");
       const idx = cleaned.lastIndexOf("/");
       if (idx <= 0) return "/";
@@ -280,55 +338,42 @@ export function LeftSidebar({
       <div className="sidebar-section">
         <div className="sidebar-header">
           <span className="sidebar-title">
-            <span className="dot green" />
+            <span className={`dot ${activeTab?.protocol === "ssh" && !sftpStatus ? "green" : "muted"}`} />
             SFTP · {activeTab ? activeTab.title.replace(/\s*\(.*\)$/, "") : "No SSH"}
-          </span>
-          <span className="mono" style={{ fontSize: 10, color: "var(--status-cyan)" }}>
-            {activeTab?.hostLabel ?? "offline"}
           </span>
         </div>
 
         <div className="sftp-toolbar">
           <button
             className="sftp-tool-btn"
-            onClick={() => onChangeSftpPath(native ? parentPath(currentPath) : "/etc/nginx")}
+            onClick={() => onChangeSftpPath(parentPath(currentPath))}
             title="Parent directory"
           >
             <ArrowUp size={11} /> Up
           </button>
-          <button className="sftp-tool-btn" onClick={() => onSftpAction(`Downloaded ${selectedFile}`)}>
-            <Download size={11} /> Down
-          </button>
-          <button className="sftp-tool-btn" onClick={() => onSftpAction(`Uploaded local file to ${currentPath}`)}>
-            <Upload size={11} /> Up
-          </button>
           <button
             className="sftp-tool-btn"
             onClick={async () => {
-              if (native && activeTab?.protocol === "ssh") {
-                const target = `${currentPath.replace(/\/$/, "")}/new_folder_${Date.now() % 1000}`;
-                try {
-                  await rusttermIpc.sftpMkdir(activeTab.id, target);
-                  setSftpNonce((n) => n + 1);
-                  onSftpAction(`Created ${target}`);
-                } catch (e) {
-                  onSftpAction(`mkdir failed: ${String(e)}`);
-                }
-              } else {
-                onSftpAction(`Created folder in ${currentPath}`);
+              if (!activeTab || activeTab.protocol !== "ssh") return;
+              const target = `${currentPath.replace(/\/$/, "")}/new_folder_${Date.now() % 1000}`;
+              try {
+                await rusttermIpc.sftpMkdir(activeTab.id, target);
+                setSftpNonce((n) => n + 1);
+                onSftpAction(`Created ${target}`);
+              } catch (e) {
+                onSftpAction(`mkdir failed: ${String(e)}`);
               }
             }}
+            title="Create directory"
           >
-            <FolderPlus size={11} />
+            <FolderPlus size={11} /> Mkdir
           </button>
           <button
             className="sftp-tool-btn"
-            onClick={() => {
-              setSftpNonce((n) => n + 1);
-              onSftpAction("SFTP directory refreshed");
-            }}
+            onClick={() => setSftpNonce((n) => n + 1)}
+            title="Refresh"
           >
-            <RefreshCw size={11} />
+            <RefreshCw size={11} /> Refresh
           </button>
         </div>
 
@@ -336,54 +381,52 @@ export function LeftSidebar({
           {currentPath}
         </div>
 
-        <div style={{ display: "flex", justifyContent: "space-between", padding: "2px 6px", fontSize: 10, color: "var(--text-muted)", fontWeight: 600 }}>
-          <span>Name</span>
-          <span>Size · Perms</span>
-        </div>
-
         <div className="sidebar-scroll">
-          {entries.map((entry) => (
-            <button
-              key={entry.name}
-              className={`sftp-file-row ${selectedFile === entry.name ? "selected" : ""}`}
-              onClick={() => setSelectedFile(entry.name)}
-              onDoubleClick={async () => {
-                if (entry.type === "dir") {
-                  const next =
-                    entry.name === ".."
-                      ? parentPath(currentPath)
-                      : `${currentPath.replace(/\/$/, "")}/${entry.name}`;
-                  if (native) {
+          {sftpStatus ? (
+            <div style={{ padding: "12px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
+              {sftpStatus}
+            </div>
+          ) : (
+            sftpEntries.map((entry) => (
+              <button
+                key={entry.name}
+                className={`sftp-file-row ${selectedFile === entry.name ? "selected" : ""}`}
+                onClick={() => setSelectedFile(entry.name)}
+                onDoubleClick={async () => {
+                  if (entry.type === "dir") {
+                    const next =
+                      entry.name === ".."
+                        ? parentPath(currentPath)
+                        : currentPath === "."
+                          ? entry.name
+                          : `${currentPath.replace(/\/$/, "")}/${entry.name}`;
                     onChangeSftpPath(next);
-                  } else {
-                    onChangeSftpPath(MOCK_SFTP_FS[next] ? next : "/etc/nginx/sites-enabled");
-                  }
-                } else {
-                  if (native && activeTab?.protocol === "ssh") {
+                  } else if (activeTab?.protocol === "ssh") {
                     try {
-                      const fullPath = `${currentPath.replace(/\/$/, "")}/${entry.name}`;
+                      const fullPath =
+                        currentPath === "."
+                          ? entry.name
+                          : `${currentPath.replace(/\/$/, "")}/${entry.name}`;
                       const content = await rusttermIpc.sftpReadText(activeTab.id, fullPath);
                       onEditRemoteFile({ ...entry, content }, currentPath);
                     } catch (e) {
                       onSftpAction(`Read error: ${String(e)}`);
                     }
-                  } else {
-                    onEditRemoteFile(entry, currentPath);
                   }
-                }
-              }}
-            >
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                {entry.type === "dir" ? (
-                  <FolderIcon size={12} color="#f59e0b" />
-                ) : (
-                  <FileCode2 size={12} color="#38bdf8" />
-                )}
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{entry.name}</span>
-              </span>
-              <span style={{ fontSize: 10, color: "var(--text-muted)", flexShrink: 0 }}>{entry.size}</span>
-            </button>
-          ))}
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  {entry.type === "dir" ? (
+                    <FolderIcon size={12} color="#f59e0b" />
+                  ) : (
+                    <FileCode2 size={12} color="#38bdf8" />
+                  )}
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{entry.name}</span>
+                </span>
+                <span style={{ fontSize: 10, color: "var(--text-muted)", flexShrink: 0 }}>{entry.size}</span>
+              </button>
+            ))
+          )}
         </div>
 
         <div className="sidebar-footer-card">
@@ -409,29 +452,106 @@ export function LeftSidebar({
       <div className="sidebar-section">
         <div className="sidebar-header">
           <span className="sidebar-title">SSH Tunnel Manager</span>
+          <button
+            className="sftp-tool-btn"
+            style={{ flex: "none", padding: "4px 8px" }}
+            onClick={() => setShowTunnelForm((v) => !v)}
+          >
+            <Plus size={12} /> New
+          </button>
         </div>
+
+        {showTunnelForm && (
+          <form
+            className="sidebar-footer-card"
+            style={{ gap: 6 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!tunnelName.trim() || !tunnelLocal.trim()) return;
+              onCreateTunnel({
+                name: tunnelName.trim(),
+                mode: tunnelMode,
+                localBind: tunnelLocal.trim(),
+                remoteTarget: tunnelMode === "D" ? "SOCKS5" : tunnelRemote.trim(),
+              });
+              setTunnelName("");
+              setShowTunnelForm(false);
+            }}
+          >
+            <input
+              className="form-input"
+              style={{ padding: "5px 8px", fontSize: 11 }}
+              aria-label="Tunnel name"
+              value={tunnelName}
+              onChange={(e) => setTunnelName(e.target.value)}
+              required
+            />
+            <select
+              className="form-select"
+              style={{ padding: "5px 8px", fontSize: 11 }}
+              value={tunnelMode}
+              onChange={(e) => setTunnelMode(e.target.value as "L" | "R" | "D")}
+            >
+              <option value="L">Local Forward (-L)</option>
+              <option value="R">Remote Forward (-R)</option>
+              <option value="D">Dynamic SOCKS5 (-D)</option>
+            </select>
+            <input
+              className="form-input mono"
+              style={{ padding: "5px 8px", fontSize: 11 }}
+              aria-label="Local bind"
+              value={tunnelLocal}
+              onChange={(e) => setTunnelLocal(e.target.value)}
+              required
+            />
+            {tunnelMode !== "D" && (
+              <input
+                className="form-input mono"
+                style={{ padding: "5px 8px", fontSize: 11 }}
+                aria-label="Remote target"
+                value={tunnelRemote}
+                onChange={(e) => setTunnelRemote(e.target.value)}
+                required
+              />
+            )}
+            <button type="submit" className="btn btn-primary" style={{ padding: "5px 8px", fontSize: 11 }}>
+              Save Tunnel
+            </button>
+          </form>
+        )}
+
         <div className="sidebar-scroll">
-          {tunnels.map((t) => (
-            <div key={t.id} className="sidebar-footer-card" style={{ gap: 6 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span style={{ fontSize: 12, fontWeight: 600 }}>{t.name}</span>
-                <span className="proto-badge ssh">-{t.mode}</span>
-              </div>
-              <div className="mono" style={{ fontSize: 10, color: "var(--status-cyan)" }}>
-                {t.localBind} → {t.remoteTarget}
-              </div>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 2 }}>
-                <span style={{ fontSize: 10, color: "var(--text-muted)" }}>via {t.sshServer}</span>
-                <button
-                  className={`btn ${t.active ? "btn-danger" : "btn-primary"}`}
-                  style={{ padding: "4px 10px", fontSize: 10 }}
-                  onClick={() => onToggleTunnel(t.id)}
-                >
-                  {t.active ? "Stop" : "Start"}
-                </button>
-              </div>
+          {tunnels.length === 0 ? (
+            <div style={{ padding: "14px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
+              No saved SSH tunnels. Click <strong>+ New</strong> to configure Local (-L), Remote (-R), or SOCKS5 (-D) forwarding.
             </div>
-          ))}
+          ) : (
+            tunnels.map((t) => (
+              <div key={t.id} className="sidebar-footer-card" style={{ gap: 6 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>{t.name}</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <span className="proto-badge ssh">-{t.mode}</span>
+                    <button className="tab-close" onClick={() => onDeleteTunnel(t.id)} title="Delete tunnel">
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+                </div>
+                <div className="mono" style={{ fontSize: 10, color: "var(--status-cyan)" }}>
+                  {t.localBind} → {t.remoteTarget}
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 2 }}>
+                  <button
+                    className={`btn ${t.active ? "btn-danger" : "btn-primary"}`}
+                    style={{ padding: "4px 10px", fontSize: 10 }}
+                    onClick={() => onToggleTunnel(t.id)}
+                  >
+                    {t.active ? "Stop" : "Start"}
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
         </div>
       </div>
     );
@@ -442,26 +562,91 @@ export function LeftSidebar({
       <div className="sidebar-section">
         <div className="sidebar-header">
           <span className="sidebar-title">Macros &amp; Snippets</span>
+          <button
+            className="sftp-tool-btn"
+            style={{ flex: "none", padding: "4px 8px" }}
+            onClick={() => setShowSnippetForm((v) => !v)}
+          >
+            <Plus size={12} /> New
+          </button>
         </div>
+
+        {showSnippetForm && (
+          <form
+            className="sidebar-footer-card"
+            style={{ gap: 6 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!snipName.trim() || !snipCommand.trim()) return;
+              onCreateSnippet({
+                name: snipName.trim(),
+                category: snipCategory.trim() || "General",
+                command: snipCommand.trim(),
+              });
+              setSnipName("");
+              setSnipCommand("");
+              setShowSnippetForm(false);
+            }}
+          >
+            <input
+              className="form-input"
+              style={{ padding: "5px 8px", fontSize: 11 }}
+              aria-label="Snippet title"
+              value={snipName}
+              onChange={(e) => setSnipName(e.target.value)}
+              required
+            />
+            <input
+              className="form-input"
+              style={{ padding: "5px 8px", fontSize: 11 }}
+              aria-label="Category"
+              value={snipCategory}
+              onChange={(e) => setSnipCategory(e.target.value)}
+            />
+            <input
+              className="form-input mono"
+              style={{ padding: "5px 8px", fontSize: 11 }}
+              aria-label="Command"
+              value={snipCommand}
+              onChange={(e) => setSnipCommand(e.target.value)}
+              required
+            />
+            <button type="submit" className="btn btn-primary" style={{ padding: "5px 8px", fontSize: 11 }}>
+              Save Snippet
+            </button>
+          </form>
+        )}
+
         <div className="sidebar-scroll">
-          {snippets.map((sn) => (
-            <div key={sn.id} className="sidebar-footer-card" style={{ gap: 5 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span style={{ fontSize: 12, fontWeight: 600 }}>{sn.name}</span>
+          {snippets.length === 0 ? (
+            <div style={{ padding: "14px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
+              No saved snippets yet. Click <strong>+ New</strong> to save reusable commands.
+            </div>
+          ) : (
+            snippets.map((sn) => (
+              <div key={sn.id} className="sidebar-footer-card" style={{ gap: 5 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>{sn.name}</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <span className="proto-badge local">{sn.category}</span>
+                    <button className="tab-close" onClick={() => onDeleteSnippet(sn.id)} title="Delete snippet">
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+                </div>
+                <code className="mono" style={{ fontSize: 10, color: "var(--status-cyan)", wordBreak: "break-all" }}>
+                  {sn.command}
+                </code>
                 <button
-                  className="btn btn-primary"
-                  style={{ padding: "3px 8px", fontSize: 10 }}
+                  className="btn btn-secondary"
+                  style={{ padding: "4px 8px", fontSize: 10, marginTop: 2 }}
                   onClick={() => onRunSnippet(sn.command)}
                 >
-                  <Play size={10} /> Run
+                  <Play size={10} /> Run in Terminal
                 </button>
               </div>
-              <code className="mono" style={{ fontSize: 10, color: "var(--status-cyan)" }}>
-                {sn.command}
-              </code>
-              <span style={{ fontSize: 10, color: "var(--text-muted)" }}>{sn.category}</span>
-            </div>
-          ))}
+            ))
+          )}
         </div>
       </div>
     );
@@ -471,7 +656,7 @@ export function LeftSidebar({
     return (
       <div className="sidebar-section">
         <div className="sidebar-header">
-          <span className="sidebar-title">Built-in Network Daemons</span>
+          <span className="sidebar-title">Built-in Servers</span>
         </div>
         <div className="sidebar-scroll">
           {daemons.map((d) => (
@@ -481,16 +666,12 @@ export function LeftSidebar({
                   <span className={`dot ${d.running ? "green" : "muted"}`} />
                   {d.name}
                 </span>
-                <button
-                  className={`btn ${d.running ? "btn-danger" : "btn-primary"}`}
-                  style={{ padding: "4px 10px", fontSize: 10 }}
-                  onClick={() => onToggleDaemon(d.id)}
-                >
-                  {d.running ? "Stop" : "Start"}
-                </button>
+                <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                  {d.protocol} :{d.port}
+                </span>
               </div>
-              <div className="mono" style={{ fontSize: 10, color: "var(--status-cyan)" }}>
-                {d.protocol} :{d.port} · {d.rootDir}
+              <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                Root: {d.rootDir}
               </div>
               <div
                 className="mono"
@@ -498,14 +679,25 @@ export function LeftSidebar({
                   fontSize: 10,
                   color: "var(--text-secondary)",
                   background: "var(--bg-terminal)",
-                  padding: "6px 8px",
+                  padding: 6,
                   borderRadius: 4,
+                  maxHeight: 68,
+                  overflowY: "auto",
                 }}
               >
-                {d.logs.map((l, idx) => (
-                  <div key={idx}>{l}</div>
-                ))}
+                {d.logs.length === 0 ? (
+                  <span style={{ color: "var(--text-muted)" }}>Stopped · no events yet</span>
+                ) : (
+                  d.logs.slice(-4).map((l, i) => <div key={i}>{l}</div>)
+                )}
               </div>
+              <button
+                className={`btn ${d.running ? "btn-danger" : "btn-primary"}`}
+                style={{ padding: "4px 10px", fontSize: 10 }}
+                onClick={() => onToggleDaemon(d.id)}
+              >
+                {d.running ? "Stop Daemon" : "Start Daemon"}
+              </button>
             </div>
           ))}
         </div>
@@ -513,35 +705,31 @@ export function LeftSidebar({
     );
   }
 
-  // Tools: SSH KeyGen + Security Flow Testers (TOFU / MITM)
+  // Tools: Real Pure-Rust SSH KeyGen
   return (
     <div className="sidebar-section">
       <div className="sidebar-header">
         <span className="sidebar-title">
-          <KeyRound size={13} color="#f97316" /> SSH KeyGen &amp; Security
+          <KeyRound size={13} color="#f97316" /> SSH KeyGen
         </span>
       </div>
       <div className="sidebar-scroll" style={{ gap: 10 }}>
         <div className="sidebar-footer-card" style={{ gap: 8 }}>
-          <span style={{ fontSize: 12, fontWeight: 600 }}>Generate SSH Keypair</span>
+          <span style={{ fontSize: 12, fontWeight: 600 }}>Generate Real SSH Keypair</span>
           <div style={{ display: "flex", gap: 6 }}>
             <button
               className={`btn ${keyAlgo === "ed25519" ? "btn-primary" : "btn-secondary"}`}
               style={{ flex: 1, padding: "6px 8px", fontSize: 11 }}
+              disabled={generatingKey}
               onClick={async () => {
                 setKeyAlgo("ed25519");
-                if (isTauriRuntime()) {
-                  try {
-                    const kp = await rusttermIpc.generateSshKey("ed25519", "netops@rustterm");
-                    setGeneratedKey(kp.public_key_openssh);
-                    return;
-                  } catch {
-                    // fall back
-                  }
+                setGeneratingKey(true);
+                try {
+                  const kp = await rusttermIpc.generateSshKey("ed25519", "user@rustterm");
+                  setGeneratedKey(kp);
+                } finally {
+                  setGeneratingKey(false);
                 }
-                setGeneratedKey(
-                  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHR1c3R0ZXJtLW5ldG9wcy1rZXktMjAyNg== netops@rustterm"
-                );
               }}
             >
               Ed25519
@@ -549,63 +737,52 @@ export function LeftSidebar({
             <button
               className={`btn ${keyAlgo === "rsa4096" ? "btn-primary" : "btn-secondary"}`}
               style={{ flex: 1, padding: "6px 8px", fontSize: 11 }}
+              disabled={generatingKey}
               onClick={async () => {
                 setKeyAlgo("rsa4096");
-                if (isTauriRuntime()) {
-                  try {
-                    const kp = await rusttermIpc.generateSshKey("rsa4096", "netops@rustterm");
-                    setGeneratedKey(kp.public_key_openssh);
-                    return;
-                  } catch {
-                    // fall back
-                  }
+                setGeneratingKey(true);
+                try {
+                  const kp = await rusttermIpc.generateSshKey("rsa4096", "user@rustterm");
+                  setGeneratedKey(kp);
+                } finally {
+                  setGeneratingKey(false);
                 }
-                setGeneratedKey(
-                  "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC7rustterm4096bitKeyDemo== netops@rustterm"
-                );
               }}
             >
               RSA 4096
             </button>
           </div>
-          <div
-            className="mono"
-            style={{
-              fontSize: 10,
-              wordBreak: "break-all",
-              background: "var(--bg-terminal)",
-              padding: 8,
-              borderRadius: 5,
-              color: "var(--status-cyan)",
-            }}
-          >
-            {generatedKey}
-          </div>
-          <button
-            className="btn btn-secondary"
-            style={{ padding: "6px 10px", fontSize: 11 }}
-            onClick={() => onCopyText("Public key", generatedKey)}
-          >
-            <Copy size={12} /> Copy Public Key
-          </button>
-        </div>
-
-        <div className="sidebar-footer-card" style={{ gap: 8 }}>
-          <span style={{ fontSize: 12, fontWeight: 600 }}>Host Key Security Preview</span>
-          <button
-            className="btn btn-secondary"
-            style={{ justifyContent: "flex-start", fontSize: 11 }}
-            onClick={() => onTriggerDemoHostKey("tofu")}
-          >
-            <ShieldCheck size={13} color="#38bdf8" /> Test First-Connect TOFU Prompt
-          </button>
-          <button
-            className="btn btn-secondary"
-            style={{ justifyContent: "flex-start", fontSize: 11 }}
-            onClick={() => onTriggerDemoHostKey("mitm")}
-          >
-            <ShieldAlert size={13} color="#ef4444" /> Test MITM Key Mismatch Block
-          </button>
+          {generatedKey ? (
+            <>
+              <div className="mono" style={{ fontSize: 10, color: "var(--status-green)" }}>
+                {generatedKey.fingerprint_sha256}
+              </div>
+              <div
+                className="mono"
+                style={{
+                  fontSize: 10,
+                  wordBreak: "break-all",
+                  background: "var(--bg-terminal)",
+                  padding: 8,
+                  borderRadius: 5,
+                  color: "var(--status-cyan)",
+                }}
+              >
+                {generatedKey.public_key_openssh}
+              </div>
+              <button
+                className="btn btn-secondary"
+                style={{ padding: "6px 10px", fontSize: 11 }}
+                onClick={() => onCopyText("Public key", generatedKey.public_key_openssh)}
+              >
+                <Copy size={12} /> Copy Public Key
+              </button>
+            </>
+          ) : (
+            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              Click <strong>Ed25519</strong> or <strong>RSA 4096</strong> to generate a new OpenSSH keypair.
+            </div>
+          )}
         </div>
       </div>
     </div>

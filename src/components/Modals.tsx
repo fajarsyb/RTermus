@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Eye, EyeOff, Lock, Save, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { isTauriRuntime, rusttermIpc, type SerialPortInfoDto } from "../lib/ipc";
 import type {
   AuthType,
   Folder,
@@ -9,42 +10,70 @@ import type {
   SftpEntry,
 } from "../types/rustterm";
 
-/* --- 1. NEW SESSION MODAL (FR-103, FR-105, FR-301, FR-302) --- */
+/* --- 1. NEW SESSION MODAL (FR-103, FR-105, FR-109, FR-301, FR-302) --- */
 interface NewSessionModalProps {
   folders: Folder[];
+  savedSessions: SessionConfig[];
   onClose: () => void;
   onSave: (session: SessionConfig) => void;
 }
 
-export function NewSessionModal({ folders, onClose, onSave }: NewSessionModalProps) {
+export function NewSessionModal({
+  folders,
+  savedSessions,
+  onClose,
+  onSave,
+}: NewSessionModalProps) {
   const [protocol, setProtocol] = useState<Protocol>("ssh");
   const [name, setName] = useState("");
-  const [folderId, setFolderId] = useState(folders[0]?.id ?? "f-net");
-  const [host, setHost] = useState("10.0.1.10");
+  const [folderId, setFolderId] = useState<string>("");
+  const [host, setHost] = useState("");
   const [port, setPort] = useState("22");
-  const [username, setUsername] = useState("netadmin");
-  const [jumpHost, setJumpHost] = useState("");
-  const [authType, setAuthType] = useState<AuthType>("private_key");
-  const [keyPath, setKeyPath] = useState("~/.ssh/id_ed25519");
-  const [serialDevice, setSerialDevice] = useState("/dev/tty.usbserial-1420");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [jumpHostId, setJumpHostId] = useState("");
+  const [authType, setAuthType] = useState<AuthType>("password");
+  const [keyPath, setKeyPath] = useState("");
+  const [serialDevice, setSerialDevice] = useState("");
+  const [serialPorts, setSerialPorts] = useState<SerialPortInfoDto[]>([]);
   const [baudRate, setBaudRate] = useState("9600");
   const [profile, setProfile] = useState<"cisco" | "linux" | "local">("cisco");
+  const [legacyCompat, setLegacyCompat] = useState(true);
+
+  useEffect(() => {
+    if (protocol === "serial" && isTauriRuntime()) {
+      rusttermIpc
+        .listSerialPorts()
+        .then((ports) => {
+          setSerialPorts(ports);
+          if (ports.length > 0 && !serialDevice) {
+            setSerialDevice(ports[0].name);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [protocol, serialDevice]);
+
+  const sshJumpCandidates = savedSessions.filter((s) => s.protocol === "ssh");
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const finalName = name.trim() || (protocol === "local" ? "Local zsh" : host || "New Session");
+    const finalName = name.trim() || (protocol === "local" ? "Local Shell" : host.trim() || "New Session");
     onSave({
       id: `s-${Date.now()}`,
-      folderId,
+      folderId: folderId || null,
       name: finalName,
       protocol,
-      host: protocol === "ssh" || protocol === "telnet" ? host : undefined,
-      port: protocol === "ssh" || protocol === "telnet" ? Number(port) || 22 : undefined,
-      username: protocol === "ssh" ? username : undefined,
-      jumpHost: jumpHost || undefined,
+      host: protocol === "ssh" || protocol === "telnet" ? host.trim() : undefined,
+      port: protocol === "ssh" || protocol === "telnet" ? Number(port) || (protocol === "telnet" ? 23 : 22) : undefined,
+      username: protocol === "ssh" ? username.trim() : undefined,
+      password: protocol === "ssh" && authType === "password" && password ? password : undefined,
+      jumpHostId: protocol === "ssh" && jumpHostId ? jumpHostId : null,
       authType: protocol === "ssh" ? authType : "none",
-      keyPath: protocol === "ssh" && authType === "private_key" ? keyPath : undefined,
-      serialDevice: protocol === "serial" ? serialDevice : undefined,
+      keyPath: protocol === "ssh" && authType === "private_key" ? keyPath.trim() : undefined,
+      legacyCompat: protocol === "ssh" ? legacyCompat : false,
+      serialDevice: protocol === "serial" ? serialDevice.trim() : undefined,
       baudRate: protocol === "serial" ? Number(baudRate) || 9600 : undefined,
       profile: protocol === "local" ? "local" : profile,
       syntaxHighlight: true,
@@ -59,7 +88,7 @@ export function NewSessionModal({ folders, onClose, onSave }: NewSessionModalPro
           <div>
             <h2 style={{ fontSize: 17, fontWeight: 700 }}>New Session</h2>
             <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-              Choose a protocol and save connection details into your encrypted session tree.
+              Configure connection parameters and save into your local SQLite session store.
             </p>
           </div>
           <button type="button" className="tab-close" onClick={onClose}>
@@ -67,7 +96,6 @@ export function NewSessionModal({ folders, onClose, onSave }: NewSessionModalPro
           </button>
         </div>
 
-        {/* Protocol Tabs */}
         <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
           {(
             [
@@ -97,7 +125,6 @@ export function NewSessionModal({ folders, onClose, onSave }: NewSessionModalPro
             <label className="form-label">Session Name</label>
             <input
               className="form-input"
-              placeholder="e.g. SW-Dist-02"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
@@ -105,6 +132,7 @@ export function NewSessionModal({ folders, onClose, onSave }: NewSessionModalPro
           <div className="form-field">
             <label className="form-label">Folder</label>
             <select className="form-select" value={folderId} onChange={(e) => setFolderId(e.target.value)}>
+              <option value="">None (Root)</option>
               {folders.map((f) => (
                 <option key={f.id} value={f.id}>
                   {f.name}
@@ -133,7 +161,12 @@ export function NewSessionModal({ folders, onClose, onSave }: NewSessionModalPro
             <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
               <div className="form-field">
                 <label className="form-label">Remote Host / IP</label>
-                <input className="form-input mono" value={host} onChange={(e) => setHost(e.target.value)} required />
+                <input
+                  className="form-input mono"
+                  value={host}
+                  onChange={(e) => setHost(e.target.value)}
+                  required
+                />
               </div>
               <div className="form-field">
                 <label className="form-label">Port</label>
@@ -144,60 +177,143 @@ export function NewSessionModal({ folders, onClose, onSave }: NewSessionModalPro
         )}
 
         {protocol === "ssh" && (
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
-            <div className="form-field">
-              <label className="form-label">Username</label>
-              <input className="form-input mono" value={username} onChange={(e) => setUsername(e.target.value)} />
+          <>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+              <div className="form-field">
+                <label className="form-label">Username</label>
+                <input
+                  className="form-input mono"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="form-field">
+                <label className="form-label">Authentication</label>
+                <select className="form-select" value={authType} onChange={(e) => setAuthType(e.target.value as AuthType)}>
+                  <option value="password">Password</option>
+                  <option value="private_key">Private Key (Ed25519/RSA)</option>
+                  <option value="agent">SSH Agent</option>
+                </select>
+              </div>
+              <div className="form-field">
+                <label className="form-label">Device Profile</label>
+                <select
+                  className="form-select"
+                  value={profile}
+                  onChange={(e) => {
+                    const next = e.target.value as "cisco" | "linux";
+                    setProfile(next);
+                    setLegacyCompat(next === "cisco");
+                  }}
+                >
+                  <option value="cisco">Network Switch / Router</option>
+                  <option value="linux">Linux / Cloud Server</option>
+                </select>
+              </div>
             </div>
-            <div className="form-field">
-              <label className="form-label">Authentication</label>
-              <select className="form-select" value={authType} onChange={(e) => setAuthType(e.target.value as AuthType)}>
-                <option value="private_key">Private Key (Ed25519/RSA)</option>
-                <option value="password">Password (Vault)</option>
-                <option value="agent">SSH Agent</option>
-              </select>
-            </div>
-            <div className="form-field">
-              <label className="form-label">Syntax Profile</label>
-              <select
-                className="form-select"
-                value={profile}
-                onChange={(e) => setProfile(e.target.value as "cisco" | "linux")}
-              >
-                <option value="cisco">Cisco IOS / Network</option>
-                <option value="linux">Linux / Cloud Server</option>
-              </select>
-            </div>
-          </div>
-        )}
 
-        {protocol === "ssh" && authType === "private_key" && (
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-            <div className="form-field">
-              <label className="form-label">Private Key Path</label>
-              <input className="form-input mono" value={keyPath} onChange={(e) => setKeyPath(e.target.value)} />
-            </div>
-            <div className="form-field">
-              <label className="form-label">SSH Gateway / Jump Host (Optional)</label>
-              <select className="form-select mono" value={jumpHost} onChange={(e) => setJumpHost(e.target.value)}>
-                <option value="">Direct Connection (No Gateway)</option>
-                <option value="bastion-sg (203.0.113.10:2222)">bastion-sg (203.0.113.10:2222)</option>
-                <option value="prod-api-01 (172.16.10.5:22)">prod-api-01 (172.16.10.5:22)</option>
-              </select>
-            </div>
-          </div>
+            {authType === "password" && (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <div className="form-field">
+                  <label className="form-label">Password</label>
+                  <div className="search-input-wrap" style={{ padding: "6px 10px" }}>
+                    <input
+                      type={showPassword ? "text" : "password"}
+                      className="search-input mono"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((s) => !s)}
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+                </div>
+                <div className="form-field">
+                  <label className="form-label">SSH Gateway / Jump Host (Optional)</label>
+                  <select className="form-select mono" value={jumpHostId} onChange={(e) => setJumpHostId(e.target.value)}>
+                    <option value="">Direct Connection (No Gateway)</option>
+                    {sshJumpCandidates.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.host}:{s.port ?? 22})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {authType === "private_key" && (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <div className="form-field">
+                  <label className="form-label">Private Key Path</label>
+                  <input className="form-input mono" value={keyPath} onChange={(e) => setKeyPath(e.target.value)} />
+                </div>
+                <div className="form-field">
+                  <label className="form-label">SSH Gateway / Jump Host (Optional)</label>
+                  <select className="form-select mono" value={jumpHostId} onChange={(e) => setJumpHostId(e.target.value)}>
+                    <option value="">Direct Connection (No Gateway)</option>
+                    {sshJumpCandidates.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.host}:{s.port ?? 22})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12,
+                color: "var(--text-secondary)",
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={legacyCompat}
+                onChange={(e) => setLegacyCompat(e.target.checked)}
+                style={{ accentColor: "#f97316" }}
+              />
+              <span>Legacy Compatibility Mode (DH-SHA1 &amp; ssh-rsa)</span>
+            </label>
+          </>
         )}
 
         {protocol === "serial" && (
           <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
             <div className="form-field">
               <label className="form-label">Serial Port Device</label>
-              <input className="form-input mono" value={serialDevice} onChange={(e) => setSerialDevice(e.target.value)} />
+              {serialPorts.length > 0 ? (
+                <select className="form-select mono" value={serialDevice} onChange={(e) => setSerialDevice(e.target.value)}>
+                  {serialPorts.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.name} ({p.description})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="form-input mono"
+                  value={serialDevice}
+                  onChange={(e) => setSerialDevice(e.target.value)}
+                  required
+                />
+              )}
             </div>
             <div className="form-field">
               <label className="form-label">Baud Rate (8N1)</label>
               <select className="form-select mono" value={baudRate} onChange={(e) => setBaudRate(e.target.value)}>
-                <option value="9600">9600 (Cisco default)</option>
+                <option value="9600">9600 (Console default)</option>
                 <option value="38400">38400</option>
                 <option value="115200">115200</option>
               </select>
@@ -220,11 +336,12 @@ export function NewSessionModal({ folders, onClose, onSave }: NewSessionModalPro
 
 /* --- 2. VAULT UNLOCK MODAL (FR-104, NFR-002) --- */
 interface VaultUnlockModalProps {
+  initialized: boolean;
   onUnlock: (password: string) => void;
   onLocalOnly: () => void;
 }
 
-export function VaultUnlockModal({ onUnlock, onLocalOnly }: VaultUnlockModalProps) {
+export function VaultUnlockModal({ initialized, onUnlock, onLocalOnly }: VaultUnlockModalProps) {
   const [pw, setPw] = useState("");
   const [show, setShow] = useState(false);
 
@@ -245,9 +362,13 @@ export function VaultUnlockModal({ onUnlock, onLocalOnly }: VaultUnlockModalProp
         </div>
 
         <div>
-          <h2 style={{ fontSize: 20, fontWeight: 700 }}>Unlock RustTerm Vault</h2>
+          <h2 style={{ fontSize: 20, fontWeight: 700 }}>
+            {initialized ? "Unlock RustTerm Vault" : "Initialize RustTerm Vault"}
+          </h2>
           <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4, lineHeight: 1.5 }}>
-            Enter your Master Password to decrypt saved SSH credentials and private key passphrases.
+            {initialized
+              ? "Enter your Master Password to decrypt saved SSH credentials and private key passphrases."
+              : "Create a Master Password (min 8 characters) to encrypt saved SSH passwords and keys locally."}
           </p>
         </div>
 
@@ -257,7 +378,6 @@ export function VaultUnlockModal({ onUnlock, onLocalOnly }: VaultUnlockModalProp
             <input
               type={show ? "text" : "password"}
               className="search-input mono"
-              placeholder="Enter master password..."
               value={pw}
               onChange={(e) => setPw(e.target.value)}
               autoFocus
@@ -274,7 +394,7 @@ export function VaultUnlockModal({ onUnlock, onLocalOnly }: VaultUnlockModalProp
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <button type="submit" className="btn btn-primary" style={{ width: "100%" }}>
-            Unlock Vault
+            {initialized ? "Unlock Vault" : "Create & Unlock Vault"}
           </button>
           <button type="button" className="btn btn-secondary" style={{ width: "100%" }} onClick={onLocalOnly}>
             Continue in Local-Only Mode
@@ -324,7 +444,7 @@ export function HostKeyModal({ state, onTrust, onClose }: HostKeyModalProps) {
 
           <div style={{ display: "flex", gap: 10 }}>
             <button className="btn btn-secondary" style={{ flex: 1 }} onClick={onClose}>
-              Cancel
+              Reject
             </button>
             <button className="btn btn-primary" style={{ flex: 1 }} onClick={onTrust}>
               Trust &amp; Connect
