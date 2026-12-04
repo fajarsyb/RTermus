@@ -1,5 +1,15 @@
 //! RustTerm Core — headless, cross-platform remote computing & network toolbox engine.
 
+pub mod crypto;
+pub mod highlighter;
+pub mod known_hosts;
+pub mod logger;
+pub mod manager;
+pub mod platform;
+pub mod pty;
+pub mod ssh;
+pub mod store;
+
 pub fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
