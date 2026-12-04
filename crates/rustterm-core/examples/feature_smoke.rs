@@ -383,6 +383,8 @@ async fn main() {
 
     // 9. Optional Live Real-Socket Loopback Suite (run with LIVE_SOCKET_TESTS=1)
     if std::env::var("LIVE_SOCKET_TESTS").as_deref() == Ok("1") {
+        use std::sync::{atomic::AtomicBool, Arc};
+        use rustterm_core::sftp::TransferProgress;
         use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
         // 9a. Live Built-in FTP Daemon <-> RustTerm FTP Client over real TCP 127.0.0.1
@@ -413,9 +415,77 @@ async fn main() {
         ftp_cli.rename("/lab/switch.cfg", "/lab/switch2.cfg").await.expect("live ftp rename");
         ftp_cli.delete_file("/lab/switch2.cfg").await.expect("live ftp dele");
         ftp_cli.delete_dir("/lab").await.expect("live ftp rmd");
+
+        // Binary 128 KiB (131072 bytes) multi-chunk streaming upload + download round-trip
+        let local_tmp = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..131_072usize).map(|i| (i % 256) as u8).collect();
+        let up_file = local_tmp.path().join("payload.bin");
+        let down_file = local_tmp.path().join("downloaded.bin");
+        std::fs::write(&up_file, &payload).expect("write local ftp payload");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut up_events: Vec<TransferProgress> = Vec::new();
+        let uploaded = ftp_cli
+            .upload_file("smoke-up-1", &up_file, "/payload.bin", Arc::clone(&cancel), |p| {
+                up_events.push(p);
+            })
+            .await
+            .expect("live ftp upload_file");
+        assert_eq!(uploaded, 131_072);
+        assert!(
+            up_events.len() >= 2,
+            "expected multi-chunk upload progress events, got {}",
+            up_events.len()
+        );
+        let last_up = up_events.last().expect("upload progress");
+        assert!(
+            last_up.done && last_up.bytes_transferred == 131_072 && last_up.total_bytes == 131_072,
+            "unexpected final upload progress: {last_up:?}"
+        );
+
+        let mut down_events: Vec<TransferProgress> = Vec::new();
+        let downloaded = ftp_cli
+            .download_file("smoke-down-1", "/payload.bin", &down_file, Arc::clone(&cancel), |p| {
+                down_events.push(p);
+            })
+            .await
+            .expect("live ftp download_file");
+        assert_eq!(downloaded, 131_072);
+        let last_down = down_events.last().expect("download progress");
+        assert!(
+            last_down.done && last_down.bytes_transferred == 131_072,
+            "unexpected final download progress: {last_down:?}"
+        );
+        assert_eq!(std::fs::read(&down_file).unwrap(), payload);
+        ftp_cli.delete_file("/payload.bin").await.expect("live ftp dele payload");
+
+        // Nested directory creation and recursive deletion
+        ftp_cli.mkdir("/nested").await.expect("live ftp mkdir /nested");
+        ftp_cli.mkdir("/nested/sub").await.expect("live ftp mkdir /nested/sub");
+        ftp_cli
+            .upload_file(
+                "smoke-up-nested",
+                &up_file,
+                "/nested/sub/item.bin",
+                Arc::clone(&cancel),
+                |_| {},
+            )
+            .await
+            .expect("live ftp upload /nested/sub/item.bin");
+        ftp_cli
+            .delete_dir_recursive("/nested")
+            .await
+            .expect("live ftp delete_dir_recursive");
+        let root_entries = ftp_cli.list_dir("/").await.expect("live ftp list /");
+        assert!(
+            !root_entries.iter().any(|e| e.name == "nested"),
+            "/nested should no longer exist after delete_dir_recursive"
+        );
+
         ftp_cli.quit().await;
         drop(ftp_srv);
         pass("LIVE TCP: Built-in FTP Server <-> RustTerm FTP Client (EPSV/LIST/MKD/STOR/RETR/RNFR/DELE/RMD)");
+        pass("LIVE TCP: FTP Binary 128 KiB Streaming Upload/Download & Recursive Delete (/nested/sub/item.bin)");
 
         // 9b. Live RDP X.224 TCP Probe + .rdp generator + OS client check
         let rdp_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
