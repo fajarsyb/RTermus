@@ -34,6 +34,12 @@ russh = "0.50"
 russh-sftp = "2.1"
 serialport = "4"
 
+# Embedded RDP & VNC Viewer Engines (pure-Rust cross-platform)
+ironrdp = { version = "0.17", features = ["connector", "session", "graphics", "input", "cliprdr", "svc"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+vnc-rs = "0.6"
+
 # Highlighting & Diff (FR-107, FR-406)
 regex = "1"
 similar = "2"

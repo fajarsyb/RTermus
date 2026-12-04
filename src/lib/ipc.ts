@@ -119,6 +119,62 @@ export interface RemoteClientStatusDto {
   install_hint: string;
 }
 
+export interface RemoteStatusEvent {
+  tab_id: string;
+  message: string;
+}
+
+export interface RemoteCertPromptEvent {
+  tab_id: string;
+  host_port: string;
+  fingerprint: string;
+  sha256_hex: string;
+}
+
+export interface RemoteCertMismatchEvent {
+  tab_id: string;
+  host_port: string;
+  expected: string;
+  actual: string;
+  actual_sha256_hex: string;
+}
+
+export interface RemoteDimensionsEvent {
+  tab_id: string;
+  width: number;
+  height: number;
+}
+
+export interface RemoteFrameEvent {
+  tab_id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rgba_b64: string;
+}
+
+export interface RemoteFrameCopyEvent {
+  tab_id: string;
+  src_x: number;
+  src_y: number;
+  dst_x: number;
+  dst_y: number;
+  width: number;
+  height: number;
+}
+
+export interface RemoteClipboardEvent {
+  tab_id: string;
+  source_label: string;
+  text: string;
+  forwarded_tabs: string[];
+}
+
+export interface RemoteDisconnectedEvent {
+  tab_id: string;
+}
+
 export interface KnownHostDto {
   jump_chain_hash: string;
   host_port: string;
@@ -429,6 +485,71 @@ export const rusttermIpc = {
     xdmcp_display?: string;
     dry_run?: boolean;
   }) => invoke<LaunchRemoteDesktopResultDto>("launch_remote_desktop", { input }),
+
+  // Embedded RDP & VNC Interactive Viewer + Cross-Remote Clipboard Bridge
+  openRdpViewer: (input: {
+    tab_id?: string;
+    host: string;
+    port: number;
+    username: string;
+    password?: string;
+    domain?: string;
+    width?: number;
+    height?: number;
+    saved_session_id?: string;
+    source_label?: string;
+    auto_sync_clipboard?: boolean;
+    trust_cert_sha256?: string;
+  }) => invoke<string>("open_rdp_viewer", { input }),
+  openVncViewer: (input: {
+    tab_id?: string;
+    host: string;
+    port: number;
+    password?: string;
+    saved_session_id?: string;
+    source_label?: string;
+    auto_sync_clipboard?: boolean;
+  }) => invoke<string>("open_vnc_viewer", { input }),
+  remoteViewerMouse: (opts: {
+    tabId: string;
+    kind: "move" | "down" | "up" | "scroll";
+    x: number;
+    y: number;
+    button?: "left" | "middle" | "right";
+    deltaX?: number;
+    deltaY?: number;
+  }) =>
+    invoke<void>("remote_viewer_mouse", {
+      tabId: opts.tabId,
+      kind: opts.kind,
+      x: Math.max(0, Math.round(opts.x)),
+      y: Math.max(0, Math.round(opts.y)),
+      button: opts.button ?? null,
+      deltaX: opts.deltaX != null ? Math.round(opts.deltaX) : null,
+      deltaY: opts.deltaY != null ? Math.round(opts.deltaY) : null,
+    }),
+  remoteViewerKey: (tabId: string, code: string, key: string, pressed: boolean) =>
+    invoke<void>("remote_viewer_key", { tabId, code, key, pressed }),
+  remoteViewerSpecialKey: (tabId: string, combo: string) =>
+    invoke<void>("remote_viewer_special_key", { tabId, combo }),
+  remoteViewerTypeText: (tabId: string, text: string) =>
+    invoke<void>("remote_viewer_type_text", { tabId, text }),
+  remoteViewerReleaseModifiers: (tabId: string) =>
+    invoke<void>("remote_viewer_release_modifiers", { tabId }),
+  remoteViewerClipboardPush: (opts: {
+    tabId?: string;
+    text: string;
+    broadcastAll: boolean;
+  }) =>
+    invoke<string[]>("remote_viewer_clipboard_push", {
+      tabId: opts.tabId ?? null,
+      text: opts.text,
+      broadcastAll: opts.broadcastAll,
+    }),
+  remoteViewerSetAutoSync: (tabId: string, enabled: boolean) =>
+    invoke<boolean>("remote_viewer_set_auto_sync", { tabId, enabled }),
+  remoteViewerDisconnect: (tabId: string) =>
+    invoke<void>("remote_viewer_disconnect", { tabId }),
   listPackages: () => invoke<PackageCatalogItemDto[]>("list_packages"),
   exportProfileBundle: (profileName: string, passphrase: string, stripSecrets: boolean) =>
     invoke<string>("export_profile_bundle", { profileName, passphrase, stripSecrets }),
@@ -448,4 +569,24 @@ export const rusttermIpc = {
     listen<HostKeyMismatchEvent>("ssh:host_key_mismatch", (e) => cb(e.payload)),
   onDaemonLog: (cb: (payload: DaemonLogEventDto) => void): Promise<UnlistenFn> =>
     listen<DaemonLogEventDto>("daemon:log", (e) => cb(e.payload)),
+  onRemoteStatus: (cb: (payload: RemoteStatusEvent) => void): Promise<UnlistenFn> =>
+    listen<RemoteStatusEvent>("remote:status", (e) => cb(e.payload)),
+  onRemoteCertPrompt: (cb: (payload: RemoteCertPromptEvent) => void): Promise<UnlistenFn> =>
+    listen<RemoteCertPromptEvent>("remote:cert_prompt", (e) => cb(e.payload)),
+  onRemoteCertMismatch: (cb: (payload: RemoteCertMismatchEvent) => void): Promise<UnlistenFn> =>
+    listen<RemoteCertMismatchEvent>("remote:cert_mismatch", (e) => cb(e.payload)),
+  onRemoteConnected: (cb: (payload: RemoteDimensionsEvent) => void): Promise<UnlistenFn> =>
+    listen<RemoteDimensionsEvent>("remote:connected", (e) => cb(e.payload)),
+  onRemoteResized: (cb: (payload: RemoteDimensionsEvent) => void): Promise<UnlistenFn> =>
+    listen<RemoteDimensionsEvent>("remote:resized", (e) => cb(e.payload)),
+  onRemoteFrame: (cb: (payload: RemoteFrameEvent) => void): Promise<UnlistenFn> =>
+    listen<RemoteFrameEvent>("remote:frame", (e) => cb(e.payload)),
+  onRemoteFrameCopy: (cb: (payload: RemoteFrameCopyEvent) => void): Promise<UnlistenFn> =>
+    listen<RemoteFrameCopyEvent>("remote:frame_copy", (e) => cb(e.payload)),
+  onRemoteClipboard: (cb: (payload: RemoteClipboardEvent) => void): Promise<UnlistenFn> =>
+    listen<RemoteClipboardEvent>("remote:clipboard", (e) => cb(e.payload)),
+  onRemoteError: (cb: (payload: RemoteStatusEvent) => void): Promise<UnlistenFn> =>
+    listen<RemoteStatusEvent>("remote:error", (e) => cb(e.payload)),
+  onRemoteDisconnected: (cb: (payload: RemoteDisconnectedEvent) => void): Promise<UnlistenFn> =>
+    listen<RemoteDisconnectedEvent>("remote:disconnected", (e) => cb(e.payload)),
 };

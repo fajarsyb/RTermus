@@ -86,6 +86,7 @@ export function NewSessionModal({
   const [rdpResolution, setRdpResolution] = useState(editingSession?.rdpResolution ?? "dynamic");
   const [rdpFullscreen, setRdpFullscreen] = useState(editingSession?.rdpFullscreen ?? false);
   const [vncViewOnly, setVncViewOnly] = useState(editingSession?.vncViewOnly ?? false);
+  const [clipboardSync, setClipboardSync] = useState(editingSession?.clipboardSync ?? true);
   const [xdmcpMode, setXdmcpMode] = useState<XdmcpMode>(editingSession?.xdmcpMode ?? "query");
   const [xdmcpDisplay, setXdmcpDisplay] = useState(editingSession?.xdmcpDisplay ?? ":1");
   const [xdmcpResolution, setXdmcpResolution] = useState(editingSession?.xdmcpResolution ?? "1280x800");
@@ -138,7 +139,8 @@ export function NewSessionModal({
     const defaultPort = DEFAULT_PORTS[protocol];
     const resolvedAuth: AuthType = isSshFamily
       ? authType
-      : protocol === "ftp" && (password || editingSession?.hasSecret)
+      : (protocol === "ftp" || protocol === "rdp" || protocol === "vnc") &&
+          (password || editingSession?.hasSecret)
         ? "password"
         : "none";
 
@@ -154,7 +156,11 @@ export function NewSessionModal({
           ? username.trim() || undefined
           : undefined,
       password:
-        ((isSshFamily && authType === "password") || protocol === "ftp") && password
+        ((isSshFamily && authType === "password") ||
+          protocol === "ftp" ||
+          protocol === "rdp" ||
+          protocol === "vnc") &&
+        password
           ? password
           : undefined,
       hasSecret: editingSession?.hasSecret,
@@ -171,6 +177,7 @@ export function NewSessionModal({
       rdpResolution: protocol === "rdp" ? rdpResolution : undefined,
       rdpFullscreen: protocol === "rdp" ? rdpFullscreen : undefined,
       vncViewOnly: protocol === "vnc" ? vncViewOnly : undefined,
+      clipboardSync: protocol === "rdp" || protocol === "vnc" ? clipboardSync : undefined,
       xdmcpMode: protocol === "xdmcp" ? xdmcpMode : undefined,
       xdmcpDisplay: protocol === "xdmcp" ? xdmcpDisplay.trim() || ":1" : undefined,
       xdmcpResolution: protocol === "xdmcp" ? xdmcpResolution : undefined,
@@ -498,42 +505,109 @@ export function NewSessionModal({
                 />
               </div>
               <div className="form-field">
-                <label className="form-label">Resolution</label>
+                <label className="form-label">
+                  Password{isEditing && editingSession?.hasSecret ? " (leave blank to keep)" : " (Vault Encrypted)"}
+                </label>
+                <div className="search-input-wrap" style={{ padding: "6px 10px" }}>
+                  <input
+                    type={showPassword ? "text" : "password"}
+                    className="search-input mono"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((s) => !s)}
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 2fr", gap: 12, alignItems: "end" }}>
+              <div className="form-field">
+                <label className="form-label">Display Resolution</label>
                 <select
                   className="form-select mono"
                   value={rdpResolution}
                   onChange={(e) => setRdpResolution(e.target.value)}
                 >
-                  <option value="dynamic">Dynamic Resolution</option>
+                  <option value="dynamic">Auto-Fit Tab Size</option>
+                  <option value="1280x720">1280x720 (HD)</option>
                   <option value="1280x800">1280x800</option>
                   <option value="1440x900">1440x900</option>
-                  <option value="1920x1080">1920x1080</option>
-                  <option value="2560x1440">2560x1440</option>
+                  <option value="1920x1080">1920x1080 (Full HD)</option>
+                  <option value="2560x1440">2560x1440 (QHD)</option>
                 </select>
               </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingBottom: 4 }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={clipboardSync}
+                    onChange={(e) => setClipboardSync(e.target.checked)}
+                    style={{ accentColor: "#f97316" }}
+                  />
+                  <span>Auto-Sync Clipboard (Local &amp; Across Open Remotes)</span>
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={rdpFullscreen}
+                    onChange={(e) => setRdpFullscreen(e.target.checked)}
+                    style={{ accentColor: "#f97316" }}
+                  />
+                  <span>Launch External Client in Fullscreen</span>
+                </label>
+              </div>
             </div>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={rdpFullscreen}
-                onChange={(e) => setRdpFullscreen(e.target.checked)}
-                style={{ accentColor: "#f97316" }}
-              />
-              <span>Launch in Fullscreen Mode</span>
-            </label>
           </>
         )}
 
         {protocol === "vnc" && (
-          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)", cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={vncViewOnly}
-              onChange={(e) => setVncViewOnly(e.target.checked)}
-              style={{ accentColor: "#f97316" }}
-            />
-            <span>View-Only Mode (disable remote keyboard &amp; mouse input)</span>
-          </label>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, alignItems: "end" }}>
+            <div className="form-field">
+              <label className="form-label">
+                VNC Password{isEditing && editingSession?.hasSecret ? " (leave blank to keep)" : " (Optional)"}
+              </label>
+              <div className="search-input-wrap" style={{ padding: "6px 10px" }}>
+                <input
+                  type={showPassword ? "text" : "password"}
+                  className="search-input mono"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((s) => !s)}
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+              </div>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingBottom: 4 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={clipboardSync}
+                  onChange={(e) => setClipboardSync(e.target.checked)}
+                  style={{ accentColor: "#f97316" }}
+                />
+                <span>Auto-Sync Clipboard (Local &amp; Across Open Remotes)</span>
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={vncViewOnly}
+                  onChange={(e) => setVncViewOnly(e.target.checked)}
+                  style={{ accentColor: "#f97316" }}
+                />
+                <span>View-Only Mode (disable remote input)</span>
+              </label>
+            </div>
+          </div>
         )}
 
         {protocol === "xdmcp" && (

@@ -45,6 +45,7 @@ export interface SessionConfig {
   rdpResolution?: string;
   rdpFullscreen?: boolean;
   vncViewOnly?: boolean;
+  clipboardSync?: boolean;
   xdmcpMode?: XdmcpMode;
   xdmcpDisplay?: string;
   xdmcpResolution?: string;
@@ -100,6 +101,13 @@ export interface LocalDaemon {
   rootDir: string;
   running: boolean;
   logs: string[];
+}
+
+export interface ClipboardHistoryItem {
+  id: string;
+  text: string;
+  source: string;
+  timestamp: number;
 }
 
 export type HostKeyModalState =

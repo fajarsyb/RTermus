@@ -38,6 +38,10 @@ use rustterm_core::remote_desktop::{
     RemoteClientStatus, RemoteProbeResult, VncLaunchOptions, X11Environment, XdmcpLaunchOptions,
     XdmcpMode,
 };
+use rustterm_core::remote_viewer::{
+    format_colon_fingerprint, parse_dom_key, parse_special_combo, run_rdp_viewer, run_vnc_viewer,
+    RdpViewerParams, ViewerEvent, ViewerInputEvent, ViewerMouseButton, VncViewerParams,
+};
 use rustterm_core::rsh::{connect_rsh, RshConfig};
 use rustterm_core::serial::{
     list_serial_ports as core_list_serial_ports, open_serial, SerialConfig, SerialPortInfo,
@@ -81,6 +85,9 @@ pub struct AppState {
     pub pending_trust: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<bool>>>>,
     pub running_tunnels: Arc<Mutex<HashMap<String, TrackedTunnel>>>,
     pub running_daemons: Arc<Mutex<HashMap<String, RunningDaemon>>>,
+    pub viewer_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<ViewerInputEvent>>>>,
+    pub viewer_auto_sync: Arc<Mutex<HashMap<String, bool>>>,
+    pub shared_clipboard: Arc<Mutex<String>>,
 }
 
 impl AppState {
@@ -107,7 +114,84 @@ impl AppState {
             pending_trust: Arc::new(Mutex::new(HashMap::new())),
             running_tunnels: Arc::new(Mutex::new(HashMap::new())),
             running_daemons: Arc::new(Mutex::new(HashMap::new())),
+            viewer_sessions: Arc::new(Mutex::new(HashMap::new())),
+            viewer_auto_sync: Arc::new(Mutex::new(HashMap::new())),
+            shared_clipboard: Arc::new(Mutex::new(String::new())),
         }
+    }
+
+    pub fn register_viewer(
+        &self,
+        tab_id: String,
+        tx: mpsc::Sender<ViewerInputEvent>,
+        auto_sync: bool,
+    ) {
+        if let Ok(mut guard) = self.viewer_sessions.lock() {
+            if let Some(prev) = guard.insert(tab_id.clone(), tx) {
+                let _ = prev.try_send(ViewerInputEvent::Disconnect);
+            }
+        }
+        if let Ok(mut sync_guard) = self.viewer_auto_sync.lock() {
+            sync_guard.insert(tab_id, auto_sync);
+        }
+    }
+
+    pub fn unregister_viewer(&self, tab_id: &str) {
+        if let Ok(mut guard) = self.viewer_sessions.lock() {
+            if let Some(tx) = guard.remove(tab_id) {
+                let _ = tx.try_send(ViewerInputEvent::Disconnect);
+            }
+        }
+        if let Ok(mut sync_guard) = self.viewer_auto_sync.lock() {
+            sync_guard.remove(tab_id);
+        }
+    }
+
+    /// Updates the shared clipboard buffer and pushes `text` to active RDP/VNC viewers.
+    ///
+    /// - When `force_all` is `false` (automatic cross-remote bridge), forwards to every active
+    ///   viewer tab other than `source_tab_id` that has `auto_sync = true`.
+    /// - When `force_all` is `true` (explicit "Sync to All Remotes" action), pushes to every
+    ///   active viewer tab regardless of `auto_sync`.
+    pub fn broadcast_remote_clipboard(
+        &self,
+        source_tab_id: Option<&str>,
+        text: &str,
+        force_all: bool,
+    ) -> Vec<String> {
+        if let Ok(mut clip) = self.shared_clipboard.lock() {
+            *clip = text.to_string();
+        }
+        let targets: Vec<(String, mpsc::Sender<ViewerInputEvent>)> = {
+            let sessions = match self.viewer_sessions.lock() {
+                Ok(g) => g,
+                Err(_) => return Vec::new(),
+            };
+            let sync_map = self.viewer_auto_sync.lock().ok();
+            sessions
+                .iter()
+                .filter(|(tid, _)| source_tab_id != Some(tid.as_str()))
+                .filter(|(tid, _)| {
+                    force_all
+                        || sync_map
+                            .as_ref()
+                            .and_then(|m| m.get(tid.as_str()).copied())
+                            .unwrap_or(true)
+                })
+                .map(|(tid, tx)| (tid.clone(), tx.clone()))
+                .collect()
+        };
+
+        let mut delivered = Vec::new();
+        for (tid, tx) in targets {
+            if tx
+                .try_send(ViewerInputEvent::ClipboardText(text.to_string()))
+                .is_ok()
+            {
+                delivered.push(tid);
+            }
+        }
+        delivered
     }
 
     pub fn touch(&self) {
@@ -1475,6 +1559,7 @@ pub fn tab_resize(
 #[tauri::command]
 pub async fn tab_close(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
     state.stop_tunnels_for_tab(&tab_id);
+    state.unregister_viewer(&tab_id);
     state.sftp_clients.lock().await.remove(&tab_id);
     if let Some(ftp) = state.ftp_clients.lock().await.remove(&tab_id) {
         ftp.quit().await;
@@ -2127,6 +2212,670 @@ pub fn launch_remote_desktop(
     })
 }
 
+// =========================================================================
+// 7. Embedded RDP & VNC Remote Viewer + Cross-Remote Clipboard Bridge
+// =========================================================================
+
+const RDP_TLS_KNOWN_HOSTS_SCOPE: &str = "rdp-tls";
+
+#[derive(Clone, Serialize)]
+pub struct RemoteStatusPayload {
+    pub tab_id: String,
+    pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RemoteCertPromptPayload {
+    pub tab_id: String,
+    pub host_port: String,
+    pub fingerprint: String,
+    pub sha256_hex: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RemoteCertMismatchPayload {
+    pub tab_id: String,
+    pub host_port: String,
+    pub expected: String,
+    pub actual: String,
+    pub actual_sha256_hex: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RemoteDimensionsPayload {
+    pub tab_id: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RemoteFramePayload {
+    pub tab_id: String,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba_b64: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RemoteFrameCopyPayload {
+    pub tab_id: String,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RemoteClipboardPayload {
+    pub tab_id: String,
+    pub source_label: String,
+    pub text: String,
+    pub forwarded_tabs: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RemoteDisconnectedPayload {
+    pub tab_id: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct OpenRdpViewerInput {
+    pub tab_id: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: Option<String>,
+    pub domain: Option<String>,
+    pub width: Option<u16>,
+    pub height: Option<u16>,
+    pub saved_session_id: Option<String>,
+    pub source_label: Option<String>,
+    pub auto_sync_clipboard: Option<bool>,
+    pub trust_cert_sha256: Option<String>,
+}
+
+impl std::fmt::Debug for OpenRdpViewerInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenRdpViewerInput")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("domain", &self.domain)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct OpenVncViewerInput {
+    pub tab_id: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub password: Option<String>,
+    pub saved_session_id: Option<String>,
+    pub source_label: Option<String>,
+    pub auto_sync_clipboard: Option<bool>,
+}
+
+impl std::fmt::Debug for OpenVncViewerInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenVncViewerInput")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+fn resolve_saved_viewer_password(
+    state: &AppState,
+    explicit: &mut Option<String>,
+    saved_session_id: Option<&str>,
+    proto_label: &str,
+) -> Result<String, String> {
+    if let Some(ref mut pw) = explicit {
+        if !pw.is_empty() {
+            let val = pw.clone();
+            pw.zeroize();
+            return Ok(val);
+        }
+    }
+    if let Some(sid) = saved_session_id {
+        let store_guard = state.store.lock().map_err(|e| e.to_string())?;
+        let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+        if let Some(rec) = store_guard.get_session(sid).map_err(|e| e.to_string())? {
+            if let Some(ref blob) = rec.encrypted_secret {
+                let dek = dek_guard.as_ref().ok_or_else(|| {
+                    format!(
+                        "Vault is locked; unlock Vault to use saved {proto_label} password or enter it inline"
+                    )
+                })?;
+                let plain = decrypt_secret(dek, blob).map_err(|e| e.to_string())?;
+                return Ok(String::from_utf8_lossy(&plain).into_owned());
+            }
+        }
+    }
+    Ok(String::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_viewer_event_pump(
+    app: AppHandle,
+    tab_id: String,
+    source_label: String,
+    own_tx: mpsc::Sender<ViewerInputEvent>,
+    viewer_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<ViewerInputEvent>>>>,
+    viewer_auto_sync: Arc<Mutex<HashMap<String, bool>>>,
+    shared_clipboard: Arc<Mutex<String>>,
+    mut event_rx: mpsc::Receiver<ViewerEvent>,
+) {
+    tokio::spawn(async move {
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                ViewerEvent::Status(message) => {
+                    let _ = app.emit(
+                        "remote:status",
+                        RemoteStatusPayload {
+                            tab_id: tab_id.clone(),
+                            message,
+                        },
+                    );
+                }
+                ViewerEvent::CertVerifyRequired {
+                    host_port,
+                    sha256_hex,
+                } => {
+                    let _ = app.emit(
+                        "remote:cert_prompt",
+                        RemoteCertPromptPayload {
+                            tab_id: tab_id.clone(),
+                            host_port,
+                            fingerprint: format_colon_fingerprint(&sha256_hex),
+                            sha256_hex,
+                        },
+                    );
+                }
+                ViewerEvent::CertMismatch {
+                    host_port,
+                    expected,
+                    actual,
+                } => {
+                    let _ = app.emit(
+                        "remote:cert_mismatch",
+                        RemoteCertMismatchPayload {
+                            tab_id: tab_id.clone(),
+                            host_port,
+                            expected: format_colon_fingerprint(&expected),
+                            actual: format_colon_fingerprint(&actual),
+                            actual_sha256_hex: actual,
+                        },
+                    );
+                }
+                ViewerEvent::Connected { width, height } => {
+                    let _ = app.emit(
+                        "remote:connected",
+                        RemoteDimensionsPayload {
+                            tab_id: tab_id.clone(),
+                            width,
+                            height,
+                        },
+                    );
+                }
+                ViewerEvent::Resized { width, height } => {
+                    let _ = app.emit(
+                        "remote:resized",
+                        RemoteDimensionsPayload {
+                            tab_id: tab_id.clone(),
+                            width,
+                            height,
+                        },
+                    );
+                }
+                ViewerEvent::FrameUpdate {
+                    x,
+                    y,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    let _ = app.emit(
+                        "remote:frame",
+                        RemoteFramePayload {
+                            tab_id: tab_id.clone(),
+                            x,
+                            y,
+                            width,
+                            height,
+                            rgba_b64: B64.encode(&rgba),
+                        },
+                    );
+                }
+                ViewerEvent::FrameCopy {
+                    src_x,
+                    src_y,
+                    dst_x,
+                    dst_y,
+                    width,
+                    height,
+                } => {
+                    let _ = app.emit(
+                        "remote:frame_copy",
+                        RemoteFrameCopyPayload {
+                            tab_id: tab_id.clone(),
+                            src_x,
+                            src_y,
+                            dst_x,
+                            dst_y,
+                            width,
+                            height,
+                        },
+                    );
+                }
+                ViewerEvent::ClipboardText(text) => {
+                    let source_sync_enabled = viewer_auto_sync
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&tab_id).copied())
+                        .unwrap_or(true);
+                    if let Ok(mut clip) = shared_clipboard.lock() {
+                        *clip = text.clone();
+                    }
+                    let mut forwarded_tabs = Vec::new();
+                    if source_sync_enabled {
+                        let targets: Vec<(String, mpsc::Sender<ViewerInputEvent>)> = {
+                            if let Ok(sessions) = viewer_sessions.lock() {
+                                let sync_map = viewer_auto_sync.lock().ok();
+                                sessions
+                                    .iter()
+                                    .filter(|(tid, _)| tid.as_str() != tab_id.as_str())
+                                    .filter(|(tid, _)| {
+                                        sync_map
+                                            .as_ref()
+                                            .and_then(|m| m.get(tid.as_str()).copied())
+                                            .unwrap_or(true)
+                                    })
+                                    .map(|(tid, tx)| (tid.clone(), tx.clone()))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        for (tid, tx) in targets {
+                            if tx
+                                .try_send(ViewerInputEvent::ClipboardText(text.clone()))
+                                .is_ok()
+                            {
+                                forwarded_tabs.push(tid);
+                            }
+                        }
+                    }
+                    let _ = app.emit(
+                        "remote:clipboard",
+                        RemoteClipboardPayload {
+                            tab_id: tab_id.clone(),
+                            source_label: source_label.clone(),
+                            text,
+                            forwarded_tabs,
+                        },
+                    );
+                }
+                ViewerEvent::Error(message) => {
+                    let _ = app.emit(
+                        "remote:error",
+                        RemoteStatusPayload {
+                            tab_id: tab_id.clone(),
+                            message,
+                        },
+                    );
+                }
+                ViewerEvent::Disconnected => {
+                    if let Ok(mut guard) = viewer_sessions.lock() {
+                        let should_remove = guard
+                            .get(&tab_id)
+                            .is_some_and(|cur| cur.same_channel(&own_tx));
+                        if should_remove {
+                            guard.remove(&tab_id);
+                            if let Ok(mut sync_guard) = viewer_auto_sync.lock() {
+                                sync_guard.remove(&tab_id);
+                            }
+                        }
+                    }
+                    let _ = app.emit(
+                        "remote:disconnected",
+                        RemoteDisconnectedPayload {
+                            tab_id: tab_id.clone(),
+                        },
+                    );
+                    break;
+                }
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn open_rdp_viewer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut input: OpenRdpViewerInput,
+) -> Result<String, String> {
+    state.touch();
+    let host = input.host.trim().to_string();
+    if host.is_empty() {
+        return Err("RDP host is required".to_string());
+    }
+    let username = input.username.trim().to_string();
+    if username.is_empty() {
+        return Err("RDP username is required".to_string());
+    }
+
+    let password = resolve_saved_viewer_password(
+        &state,
+        &mut input.password,
+        input.saved_session_id.as_deref(),
+        "RDP",
+    )?;
+
+    let tid = input
+        .tab_id
+        .clone()
+        .unwrap_or_else(|| format!("rdp-{}", Uuid::new_v4()));
+    let host_port = format!("{host}:{}", input.port);
+
+    let trusted_cert_sha256 = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        if let Some(ref fp) = input.trust_cert_sha256 {
+            let norm = fp.replace(':', "").to_ascii_lowercase();
+            if !norm.is_empty() {
+                store
+                    .save_known_host(RDP_TLS_KNOWN_HOSTS_SCOPE, &host_port, "rdp-tls", &norm)
+                    .map_err(|e| e.to_string())?;
+                Some(norm)
+            } else {
+                store
+                    .get_known_host(RDP_TLS_KNOWN_HOSTS_SCOPE, &host_port)
+                    .map_err(|e| e.to_string())?
+                    .map(|r| r.fingerprint_sha256)
+            }
+        } else {
+            store
+                .get_known_host(RDP_TLS_KNOWN_HOSTS_SCOPE, &host_port)
+                .map_err(|e| e.to_string())?
+                .map(|r| r.fingerprint_sha256)
+        }
+    };
+
+    let auto_sync = input.auto_sync_clipboard.unwrap_or(true);
+    let source_label = input
+        .source_label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("RDP {host_port}"));
+
+    let (input_tx, input_rx) = mpsc::channel::<ViewerInputEvent>(256);
+    let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(64);
+    state.register_viewer(tid.clone(), input_tx.clone(), auto_sync);
+
+    let params = RdpViewerParams {
+        host,
+        port: input.port,
+        username,
+        password,
+        domain: input.domain,
+        width: input.width.unwrap_or(1280),
+        height: input.height.unwrap_or(800),
+        trusted_cert_sha256,
+    };
+
+    tokio::spawn(async move {
+        run_rdp_viewer(params, input_rx, event_tx).await;
+    });
+
+    spawn_viewer_event_pump(
+        app,
+        tid.clone(),
+        source_label,
+        input_tx,
+        Arc::clone(&state.viewer_sessions),
+        Arc::clone(&state.viewer_auto_sync),
+        Arc::clone(&state.shared_clipboard),
+        event_rx,
+    );
+
+    Ok(tid)
+}
+
+#[tauri::command]
+pub async fn open_vnc_viewer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut input: OpenVncViewerInput,
+) -> Result<String, String> {
+    state.touch();
+    let host = input.host.trim().to_string();
+    if host.is_empty() {
+        return Err("VNC host is required".to_string());
+    }
+
+    let password = resolve_saved_viewer_password(
+        &state,
+        &mut input.password,
+        input.saved_session_id.as_deref(),
+        "VNC",
+    )?;
+
+    let tid = input
+        .tab_id
+        .clone()
+        .unwrap_or_else(|| format!("vnc-{}", Uuid::new_v4()));
+    let host_port = format!("{host}:{}", input.port);
+    let auto_sync = input.auto_sync_clipboard.unwrap_or(true);
+    let source_label = input
+        .source_label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("VNC {host_port}"));
+
+    let (input_tx, input_rx) = mpsc::channel::<ViewerInputEvent>(256);
+    let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(64);
+    state.register_viewer(tid.clone(), input_tx.clone(), auto_sync);
+
+    let params = VncViewerParams {
+        host,
+        port: input.port,
+        password,
+    };
+
+    tokio::spawn(async move {
+        run_vnc_viewer(params, input_rx, event_tx).await;
+    });
+
+    spawn_viewer_event_pump(
+        app,
+        tid.clone(),
+        source_label,
+        input_tx,
+        Arc::clone(&state.viewer_sessions),
+        Arc::clone(&state.viewer_auto_sync),
+        Arc::clone(&state.shared_clipboard),
+        event_rx,
+    );
+
+    Ok(tid)
+}
+
+fn get_viewer_sender(
+    state: &AppState,
+    tab_id: &str,
+) -> Result<mpsc::Sender<ViewerInputEvent>, String> {
+    state
+        .viewer_sessions
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get(tab_id)
+        .cloned()
+        .ok_or_else(|| format!("Remote viewer '{tab_id}' is not connected"))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn remote_viewer_mouse(
+    state: State<'_, AppState>,
+    tab_id: String,
+    kind: String,
+    x: u16,
+    y: u16,
+    button: Option<ViewerMouseButton>,
+    delta_x: Option<i16>,
+    delta_y: Option<i16>,
+) -> Result<(), String> {
+    let tx = get_viewer_sender(&state, &tab_id)?;
+    match kind.as_str() {
+        "move" => {
+            let _ = tx.try_send(ViewerInputEvent::PointerMove { x, y });
+            Ok(())
+        }
+        "down" => {
+            let btn = button.unwrap_or(ViewerMouseButton::Left);
+            tx.send(ViewerInputEvent::PointerButton {
+                x,
+                y,
+                button: btn,
+                pressed: true,
+            })
+            .await
+            .map_err(|_| "Remote viewer disconnected".to_string())
+        }
+        "up" => {
+            let btn = button.unwrap_or(ViewerMouseButton::Left);
+            tx.send(ViewerInputEvent::PointerButton {
+                x,
+                y,
+                button: btn,
+                pressed: false,
+            })
+            .await
+            .map_err(|_| "Remote viewer disconnected".to_string())
+        }
+        "scroll" => tx
+            .send(ViewerInputEvent::Scroll {
+                x,
+                y,
+                delta_x: delta_x.unwrap_or(0),
+                delta_y: delta_y.unwrap_or(0),
+            })
+            .await
+            .map_err(|_| "Remote viewer disconnected".to_string()),
+        other => Err(format!("Unsupported mouse event kind: {other}")),
+    }
+}
+
+#[tauri::command]
+pub async fn remote_viewer_key(
+    state: State<'_, AppState>,
+    tab_id: String,
+    code: String,
+    key: String,
+    pressed: bool,
+) -> Result<(), String> {
+    let tx = get_viewer_sender(&state, &tab_id)?;
+    if let Some(mapped) = parse_dom_key(&code, &key) {
+        tx.send(ViewerInputEvent::Key {
+            code: mapped,
+            pressed,
+        })
+        .await
+        .map_err(|_| "Remote viewer disconnected".to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remote_viewer_special_key(
+    state: State<'_, AppState>,
+    tab_id: String,
+    combo: String,
+) -> Result<(), String> {
+    let tx = get_viewer_sender(&state, &tab_id)?;
+    let keys =
+        parse_special_combo(&combo).ok_or_else(|| format!("Unknown special key combo: {combo}"))?;
+    tx.send(ViewerInputEvent::KeyCombo(keys))
+        .await
+        .map_err(|_| "Remote viewer disconnected".to_string())
+}
+
+#[tauri::command]
+pub async fn remote_viewer_type_text(
+    state: State<'_, AppState>,
+    tab_id: String,
+    text: String,
+) -> Result<(), String> {
+    if text.chars().count() > 4096 {
+        return Err("Type-text payload exceeds 4,096 characters; use Clipboard Sync instead".into());
+    }
+    let tx = get_viewer_sender(&state, &tab_id)?;
+    tx.send(ViewerInputEvent::TypeText(text))
+        .await
+        .map_err(|_| "Remote viewer disconnected".to_string())
+}
+
+#[tauri::command]
+pub async fn remote_viewer_release_modifiers(
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> Result<(), String> {
+    let tx = get_viewer_sender(&state, &tab_id)?;
+    tx.send(ViewerInputEvent::ReleaseAllModifiers)
+        .await
+        .map_err(|_| "Remote viewer disconnected".to_string())
+}
+
+#[tauri::command]
+pub async fn remote_viewer_clipboard_push(
+    state: State<'_, AppState>,
+    tab_id: Option<String>,
+    text: String,
+    broadcast_all: bool,
+) -> Result<Vec<String>, String> {
+    state.touch();
+    if broadcast_all {
+        return Ok(state.broadcast_remote_clipboard(None, &text, true));
+    }
+    if let Ok(mut clip) = state.shared_clipboard.lock() {
+        *clip = text.clone();
+    }
+    let tid = tab_id.ok_or_else(|| "Target tab_id is required when broadcast_all is false".to_string())?;
+    let tx = get_viewer_sender(&state, &tid)?;
+    tx.send(ViewerInputEvent::ClipboardText(text))
+        .await
+        .map_err(|_| "Remote viewer disconnected".to_string())?;
+    Ok(vec![tid])
+}
+
+#[tauri::command]
+pub fn remote_viewer_set_auto_sync(
+    state: State<'_, AppState>,
+    tab_id: String,
+    enabled: bool,
+) -> Result<bool, String> {
+    state
+        .viewer_auto_sync
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(tab_id, enabled);
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub fn remote_viewer_disconnect(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
+    state.unregister_viewer(&tab_id);
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PackageCatalogItem {
     pub entry: CliPackageEntry,
@@ -2498,5 +3247,46 @@ mod tests {
         let cloned_ftp = state.clone_session_inner("ftp-1", None).unwrap();
         assert_eq!(cloned_ftp.protocol, Protocol::Ftp);
         assert!(cloned_ftp.has_secret);
+    }
+
+    #[test]
+    fn cross_remote_clipboard_bridge_forwards_only_to_auto_sync_siblings_or_all_on_force() {
+        let state = test_state();
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let (tx_c, mut rx_c) = mpsc::channel(8);
+
+        state.register_viewer("rdp-a".into(), tx_a, true);
+        state.register_viewer("vnc-b".into(), tx_b, true);
+        state.register_viewer("rdp-c".into(), tx_c, false);
+
+        // Automatic bridge from rdp-a -> delivers to vnc-b (auto_sync=true), skips rdp-a and rdp-c
+        let forwarded = state.broadcast_remote_clipboard(Some("rdp-a"), "copied-from-rdp-a", false);
+        assert_eq!(forwarded, vec!["vnc-b".to_string()]);
+        assert!(rx_a.try_recv().is_err());
+        assert!(matches!(
+            rx_b.try_recv().unwrap(),
+            ViewerInputEvent::ClipboardText(ref s) if s == "copied-from-rdp-a"
+        ));
+        assert!(rx_c.try_recv().is_err());
+        assert_eq!(*state.shared_clipboard.lock().unwrap(), "copied-from-rdp-a");
+
+        // Explicit "Sync to All Remotes" (force_all=true) -> delivers to every open remote tab
+        let mut all = state.broadcast_remote_clipboard(None, "sync-everywhere", true);
+        all.sort();
+        assert_eq!(all, vec!["rdp-a", "rdp-c", "vnc-b"]);
+        for rx in [&mut rx_a, &mut rx_b, &mut rx_c] {
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ViewerInputEvent::ClipboardText(ref s) if s == "sync-everywhere"
+            ));
+        }
+
+        // Unregister sends Disconnect cleanly
+        state.unregister_viewer("vnc-b");
+        assert!(matches!(
+            rx_b.try_recv().unwrap(),
+            ViewerInputEvent::Disconnect
+        ));
     }
 }

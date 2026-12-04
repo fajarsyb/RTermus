@@ -14,6 +14,7 @@ pub mod packages;
 pub mod platform;
 pub mod pty;
 pub mod remote_desktop;
+pub mod remote_viewer;
 pub mod rsh;
 pub mod serial;
 pub mod sftp;

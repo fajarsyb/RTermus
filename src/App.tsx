@@ -25,6 +25,7 @@ import { TerminalView } from "./components/TerminalView";
 import { isTauriRuntime, rusttermIpc, type SessionSummaryDto } from "./lib/ipc";
 import type {
   AuthType,
+  ClipboardHistoryItem,
   CommandSnippet,
   Folder,
   HostKeyModalState,
@@ -172,6 +173,7 @@ function mapSummaryToConfig(dto: SessionSummaryDto): SessionConfig {
     rdpResolution: str("rdpResolution"),
     rdpFullscreen: bool("rdpFullscreen"),
     vncViewOnly: bool("vncViewOnly"),
+    clipboardSync: bool("clipboardSync") ?? true,
     xdmcpMode: proto === "xdmcp" ? xdmcpMode : undefined,
     xdmcpDisplay: str("xdmcpDisplay"),
     xdmcpResolution: str("xdmcpResolution"),
@@ -215,6 +217,7 @@ export function App() {
     tabId: string;
   } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [clipboardHistory, setClipboardHistory] = useState<ClipboardHistoryItem[]>([]);
 
   const [injectedByTab, setInjectedByTab] = useState<Record<string, { seq: number; command: string }>>({});
   const pendingBackendOpenRef = useRef<Map<string, SessionConfig>>(new Map());
@@ -228,6 +231,23 @@ export function App() {
   const showToast = (msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
+  };
+
+  const recordClipboardHistory = (source: string, text: string) => {
+    const trimmed = text;
+    if (!trimmed) return;
+    setClipboardHistory((prev) => {
+      const deduped = prev.filter((item) => item.text !== trimmed);
+      return [
+        {
+          id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          text: trimmed,
+          source,
+          timestamp: Date.now(),
+        },
+        ...deduped,
+      ].slice(0, 12);
+    });
   };
 
   // Hydrate all real persisted state from SQLite + subscribe to Tauri events
@@ -359,6 +379,22 @@ export function App() {
               : d
           )
         );
+      })
+      .then((u) => (cancelled ? u() : cleanups.push(u)))
+      .catch(() => {});
+
+    rusttermIpc
+      .onRemoteClipboard((ev) => {
+        if (cancelled) return;
+        navigator.clipboard?.writeText(ev.text).catch(() => {});
+        recordClipboardHistory(ev.source_label, ev.text);
+        if (ev.forwarded_tabs.length > 0) {
+          showToast(
+            `Clipboard synced from ${ev.source_label} → local + ${ev.forwarded_tabs.length} open remote${ev.forwarded_tabs.length > 1 ? "s" : ""}`
+          );
+        } else {
+          showToast(`Clipboard received from ${ev.source_label}`);
+        }
       })
       .then((u) => (cancelled ? u() : cleanups.push(u)))
       .catch(() => {});
@@ -953,7 +989,18 @@ export function App() {
                   ) : paneTab.protocol === "rdp" || paneTab.protocol === "vnc" || paneTab.protocol === "xdmcp" ? (
                     <RemoteDesktopView
                       tab={paneTab}
-                      session={sessions.find((s) => s.id === paneTab.sessionId) ?? paneTab.sessionConfig}
+                      session={(() => {
+                        const saved = sessions.find((s) => s.id === paneTab.sessionId);
+                        if (!saved) return paneTab.sessionConfig;
+                        return paneTab.sessionConfig?.password
+                          ? { ...saved, password: paneTab.sessionConfig.password }
+                          : saved;
+                      })()}
+                      clipboardHistory={clipboardHistory}
+                      openRemoteCount={
+                        tabs.filter((t) => t.protocol === "rdp" || t.protocol === "vnc").length
+                      }
+                      onRecordClipboard={recordClipboardHistory}
                       onStatusChange={markTabStatus}
                       onEditSession={(sess) => {
                         setEditingSession(sess);
@@ -1052,6 +1099,7 @@ export function App() {
                     rdpResolution: newSess.rdpResolution,
                     rdpFullscreen: newSess.rdpFullscreen,
                     vncViewOnly: newSess.vncViewOnly,
+                    clipboardSync: newSess.clipboardSync,
                     xdmcpMode: newSess.xdmcpMode,
                     xdmcpDisplay: newSess.xdmcpDisplay,
                     xdmcpResolution: newSess.xdmcpResolution,
