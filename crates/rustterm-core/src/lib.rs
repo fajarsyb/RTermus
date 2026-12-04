@@ -4,13 +4,17 @@ pub mod crypto;
 pub mod highlighter;
 pub mod known_hosts;
 pub mod logger;
+pub mod macros;
 pub mod manager;
 pub mod monitor;
 pub mod platform;
 pub mod pty;
+pub mod serial;
 pub mod sftp;
 pub mod ssh;
 pub mod store;
+pub mod telnet;
+pub mod tunnels;
 
 pub fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")

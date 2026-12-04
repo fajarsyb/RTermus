@@ -125,7 +125,7 @@ enum SshCommand {
 
 pub struct SshHandle {
     cmd_tx: mpsc::UnboundedSender<SshCommand>,
-    session_handle: Arc<Handle<RustTermSshHandler>>,
+    session_handle: Arc<tokio::sync::Mutex<Handle<RustTermSshHandler>>>,
 }
 
 impl SshHandle {
@@ -151,7 +151,7 @@ impl SshHandle {
     /// Exposes the underlying russh session Handle so Phase 2 SFTP and Phase 3 Tunnels
     /// can multiplex additional channels (`open_channel_session` / `channel_open_direct_tcpip`)
     /// over the exact same authenticated SSH connection.
-    pub fn raw_handle(&self) -> Arc<Handle<RustTermSshHandler>> {
+    pub fn raw_handle(&self) -> Arc<tokio::sync::Mutex<Handle<RustTermSshHandler>>> {
         Arc::clone(&self.session_handle)
     }
 }
@@ -430,7 +430,7 @@ pub async fn connect_ssh(
     });
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let session_arc = Arc::new(session);
+    let session_arc = Arc::new(tokio::sync::Mutex::new(session));
 
     tokio::spawn(async move {
         loop {

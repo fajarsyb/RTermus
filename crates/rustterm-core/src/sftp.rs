@@ -54,6 +54,8 @@ impl SftpClient {
     pub async fn open_from_ssh(ssh: &SshHandle) -> Result<Self, SftpError> {
         let handle = ssh.raw_handle();
         let channel = handle
+            .lock()
+            .await
             .channel_open_session()
             .await
             .map_err(|e| SftpError::SubsystemFailed(e.to_string()))?;
