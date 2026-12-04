@@ -175,11 +175,43 @@ mod tests {
         .unwrap();
 
         handle.resize(120, 40).unwrap();
+
+        #[cfg(not(windows))]
         handle.write_input(cmd).unwrap();
 
+        #[cfg(windows)]
+        let mut cmd_sent = false;
         let mut collected = Vec::new();
-        let _ = timeout(Duration::from_secs(5), async {
-            while let Some(chunk) = rx.recv().await {
+        let _ = timeout(Duration::from_secs(10), async {
+            loop {
+                #[cfg(windows)]
+                let maybe_chunk = if !cmd_sent {
+                    match timeout(Duration::from_millis(500), rx.recv()).await {
+                        Ok(chunk) => chunk,
+                        Err(_) => {
+                            let _ = handle.write_input(cmd);
+                            cmd_sent = true;
+                            continue;
+                        }
+                    }
+                } else {
+                    rx.recv().await
+                };
+                #[cfg(not(windows))]
+                let maybe_chunk = rx.recv().await;
+
+                let Some(chunk) = maybe_chunk else {
+                    break;
+                };
+                // Windows ConPTY emits CSI 6n (DSR cursor query) on startup and waits for a reply
+                if chunk.windows(4).any(|w| w == b"\x1b[6n") {
+                    let _ = handle.write_input(b"\x1b[1;1R");
+                    #[cfg(windows)]
+                    if !cmd_sent {
+                        let _ = handle.write_input(cmd);
+                        cmd_sent = true;
+                    }
+                }
                 collected.extend_from_slice(&chunk);
                 if String::from_utf8_lossy(&collected).contains("RUSTTERM_PTY_OK") {
                     break;

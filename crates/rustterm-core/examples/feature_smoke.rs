@@ -118,8 +118,11 @@ async fn main() {
     assert!(bcast[0].1.is_ok());
 
     let mut pty_buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(4), async {
+    let _ = tokio::time::timeout(Duration::from_secs(8), async {
         while let Some(chunk) = pty_rx.recv().await {
+            if chunk.windows(4).any(|w| w == b"\x1b[6n") {
+                let _ = mgr.write("tab-pty", b"\x1b[1;1R");
+            }
             pty_buf.extend_from_slice(&chunk);
             if String::from_utf8_lossy(&pty_buf).contains("RUSTTERM_SMOKE_OK") {
                 break;

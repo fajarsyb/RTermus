@@ -744,8 +744,16 @@ mod tests {
 
     #[tokio::test]
     async fn serves_http_files_escapes_html_xss_and_rejects_traversal() {
+        assert_eq!(
+            html_escape("<img src=x onerror=alert(1)>"),
+            "&lt;img src=x onerror=alert(1)&gt;"
+        );
+
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.txt"), b"hostname R1").unwrap();
+        // Valid filename across macOS, Linux, and Windows NTFS containing HTML-escapable chars
+        std::fs::write(dir.path().join("ops&'cfg.txt"), b"escaped").unwrap();
+        #[cfg(unix)]
         std::fs::write(dir.path().join("<img src=x onerror=alert(1)>.txt"), b"xss").unwrap();
 
         let ok = build_http_response_async(dir.path(), "GET /config.txt HTTP/1.1").await;
@@ -754,8 +762,12 @@ mod tests {
 
         let index = build_http_response_async(dir.path(), "GET / HTTP/1.1").await;
         let body = String::from_utf8_lossy(&index);
-        assert!(!body.contains("<img src=x"));
-        assert!(body.contains("&lt;img src=x onerror=alert(1)&gt;.txt"));
+        assert!(body.contains("ops&amp;&#x27;cfg.txt"));
+        #[cfg(unix)]
+        {
+            assert!(!body.contains("<img src=x"));
+            assert!(body.contains("&lt;img src=x onerror=alert(1)&gt;.txt"));
+        }
 
         let bad = build_http_response_async(dir.path(), "GET /../../etc/passwd HTTP/1.1").await;
         assert!(String::from_utf8_lossy(&bad).contains("403 Forbidden"));
