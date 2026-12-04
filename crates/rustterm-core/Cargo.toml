@@ -1,0 +1,43 @@
+[package]
+name = "rustterm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+bytes = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+directories = "5"
+
+# Vault & Crypto (FR-104, NFR-002, FR-402)
+argon2 = "0.5"
+aes-gcm = "0.10"
+rand = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+sha2 = "0.10"
+base64 = "0.22"
+ssh-key = { version = "0.6", features = ["ed25519", "rsa", "rand_core", "encryption"] }
+rsa = "0.9"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+
+# SQLite Storage (FR-103, FR-106)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Terminal, SSH, SFTP & Serial (FR-102, FR-105, FR-201, FR-301)
+portable-pty = "0.9"
+russh = "0.50"
+russh-sftp = "2.1"
+serialport = "4"
+
+# Highlighting & Diff (FR-107, FR-406)
+regex = "1"
+similar = "2"
+
+[dev-dependencies]
+tempfile = "3"
