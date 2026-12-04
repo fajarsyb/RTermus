@@ -11,13 +11,17 @@ use ironrdp::cliprdr::pdu::{
     FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
 };
 use ironrdp::cliprdr::CliprdrClient;
+use ironrdp::connector::connection_activation::{
+    ConnectionActivationSequence, ConnectionActivationState,
+};
 use ironrdp::connector::credssp::CredsspSequence;
-use ironrdp::connector::{self, ClientConnector, Config, Credentials, DesktopSize, Sequence, State};
+use ironrdp::connector::{self, ClientConnector, Config, Credentials, DesktopSize, Sequence};
 use ironrdp::core::AsAny;
 use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp::pdu::input::mouse::PointerFlags;
 use ironrdp::pdu::input::MousePdu;
-use ironrdp::pdu::Action;
+use ironrdp::pdu::{Action, PduHint};
+use ironrdp::session::fast_path;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -716,6 +720,83 @@ pub fn take_next_rdp_pdu(buf: &mut Vec<u8>) -> Option<(Action, Vec<u8>)> {
     Some((info.action, frame))
 }
 
+/// Extracts the raw X.509 `SubjectPublicKeyInfo.subjectPublicKey` BIT STRING payload
+/// required by MS-CSSP Section 2.2.1.2 (`pubKeyAuth`) during CredSSP/NLA authentication.
+pub fn extract_tls_server_public_key(cert_der: &[u8]) -> Result<Vec<u8>, String> {
+    use x509_cert::der::Decode as _;
+    let cert = x509_cert::Certificate::from_der(cert_der)
+        .map_err(|e| format!("Failed to parse RDP server X.509 certificate: {e}"))?;
+    let bytes = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .raw_bytes();
+    if bytes.is_empty() {
+        return Err("RDP server X.509 certificate has empty SubjectPublicKey".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn read_next_hinted_pdu<S>(
+    stream: &mut S,
+    incoming: &mut Vec<u8>,
+    read_buf: &mut [u8],
+    hint: &dyn PduHint,
+    eof_msg: &str,
+) -> Result<Vec<u8>, String>
+where
+    S: AsyncReadExt + Unpin,
+{
+    loop {
+        if let Some((_, size)) = hint.find_size(incoming).map_err(|e| e.to_string())? {
+            if incoming.len() >= size {
+                return Ok(incoming.drain(..size).collect());
+            }
+        }
+        let n = stream
+            .read(read_buf)
+            .await
+            .map_err(|e| format!("{eof_msg}: {e}"))?;
+        if n == 0 {
+            return Err(eof_msg.to_string());
+        }
+        incoming.extend_from_slice(&read_buf[..n]);
+    }
+}
+
+async fn drive_sequence_until<S, Seq, F>(
+    stream: &mut S,
+    incoming: &mut Vec<u8>,
+    read_buf: &mut [u8],
+    buf: &mut ironrdp::core::WriteBuf,
+    seq: &mut Seq,
+    eof_msg: &str,
+    mut stop: F,
+) -> Result<(), String>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+    Seq: Sequence,
+    F: FnMut(&Seq) -> bool,
+{
+    while !stop(seq) && !seq.state().is_terminal() {
+        buf.clear();
+        let written = if let Some(hint) = seq.next_pdu_hint() {
+            let pdu = read_next_hinted_pdu(stream, incoming, read_buf, hint, eof_msg).await?;
+            seq.step(&pdu, buf).map_err(|e| e.to_string())?
+        } else {
+            seq.step_no_input(buf).map_err(|e| e.to_string())?
+        };
+        if let Some(size) = written.size() {
+            stream
+                .write_all(&buf[..size])
+                .await
+                .map_err(|e| format!("RDP write failed: {e}"))?;
+            let _ = stream.flush().await;
+        }
+    }
+    Ok(())
+}
+
 pub fn build_rdp_connector_config(params: &RdpViewerParams) -> Result<Config, String> {
     let username = params.username.trim();
     if username.is_empty() {
@@ -895,42 +976,20 @@ pub async fn run_rdp_viewer(
     let mut read_buf = vec![0u8; 32 * 1024];
     let mut incoming = Vec::new();
 
-    buf.clear();
-    if let Err(e) = connector.step(&[], &mut buf) {
-        let _ = event_tx.send(ViewerEvent::Error(e.to_string())).await;
+    if let Err(e) = drive_sequence_until(
+        &mut tcp,
+        &mut incoming,
+        &mut read_buf,
+        &mut buf,
+        &mut connector,
+        "RDP X.224 handshake closed by server",
+        |c| c.should_perform_security_upgrade(),
+    )
+    .await
+    {
+        let _ = event_tx.send(ViewerEvent::Error(e)).await;
         let _ = event_tx.send(ViewerEvent::Disconnected).await;
         return;
-    }
-    if !buf.filled().is_empty() && tcp.write_all(buf.filled()).await.is_err() {
-        let _ = event_tx.send(ViewerEvent::Disconnected).await;
-        return;
-    }
-
-    while !connector.should_perform_security_upgrade() && !connector.state.is_terminal() {
-        match tcp.read(&mut read_buf).await {
-            Ok(0) | Err(_) => {
-                let _ = event_tx
-                    .send(ViewerEvent::Error("RDP X.224 handshake closed by server".into()))
-                    .await;
-                let _ = event_tx.send(ViewerEvent::Disconnected).await;
-                return;
-            }
-            Ok(n) => {
-                incoming.extend_from_slice(&read_buf[..n]);
-                while let Some((_act, pdu)) = take_next_rdp_pdu(&mut incoming) {
-                    buf.clear();
-                    if let Err(e) = connector.step(&pdu, &mut buf) {
-                        let _ = event_tx.send(ViewerEvent::Error(e.to_string())).await;
-                        let _ = event_tx.send(ViewerEvent::Disconnected).await;
-                        return;
-                    }
-                    if !buf.filled().is_empty() && tcp.write_all(buf.filled()).await.is_err() {
-                        let _ = event_tx.send(ViewerEvent::Disconnected).await;
-                        return;
-                    }
-                }
-            }
-        }
     }
 
     let observed_cert = Arc::new(Mutex::new(None));
@@ -995,13 +1054,23 @@ pub async fn run_rdp_viewer(
         }
     };
 
-    let server_pubkey = tls_stream
+    let server_cert_der = tls_stream
         .get_ref()
         .1
         .peer_certificates()
         .and_then(|c| c.first())
-        .map(|c| c.as_ref().to_vec())
-        .unwrap_or_default();
+        .map(|c| c.as_ref());
+    let server_pubkey = match server_cert_der
+        .ok_or_else(|| "RDP server presented no TLS certificate".to_string())
+        .and_then(extract_tls_server_public_key)
+    {
+        Ok(pk) => pk,
+        Err(e) => {
+            let _ = event_tx.send(ViewerEvent::Error(e)).await;
+            let _ = event_tx.send(ViewerEvent::Disconnected).await;
+            return;
+        }
+    };
     connector.mark_security_upgrade_as_done();
 
     if connector.should_perform_credssp() {
@@ -1051,6 +1120,7 @@ pub async fn run_rdp_viewer(
                         let _ = event_tx.send(ViewerEvent::Disconnected).await;
                         return;
                     }
+                    let _ = tls_stream.flush().await;
                 }
             } else {
                 let _ = event_tx.send(ViewerEvent::Disconnected).await;
@@ -1066,12 +1136,21 @@ pub async fn run_rdp_viewer(
                     }
                 }
                 let n = match tls_stream.read(&mut read_buf).await {
-                    Ok(0) | Err(_) => {
+                    Ok(0) => {
                         let _ = event_tx
                             .send(ViewerEvent::Error(
-                                "Server closed connection during NLA login (check username/password)"
+                                "Server closed connection during NLA login (verify username, domain, and password)"
                                     .into(),
                             ))
+                            .await;
+                        let _ = event_tx.send(ViewerEvent::Disconnected).await;
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = event_tx
+                            .send(ViewerEvent::Error(format!(
+                                "NLA TLS read error: {e} (verify credentials or server NLA policy)"
+                            )))
                             .await;
                         let _ = event_tx.send(ViewerEvent::Disconnected).await;
                         return;
@@ -1095,50 +1174,25 @@ pub async fn run_rdp_viewer(
         connector.mark_credssp_as_done();
     }
 
-    while !connector.state.is_terminal() {
-        buf.clear();
-        match connector.step(&[], &mut buf) {
-            Ok(written) => {
-                if let Some(size) = written.size() {
-                    if tls_stream.write_all(&buf[..size]).await.is_err() {
-                        let _ = event_tx.send(ViewerEvent::Disconnected).await;
-                        return;
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = event_tx.send(ViewerEvent::Error(e.to_string())).await;
-                let _ = event_tx.send(ViewerEvent::Disconnected).await;
-                return;
-            }
-        }
-        if connector.state.is_terminal() {
-            break;
-        }
-        match tls_stream.read(&mut read_buf).await {
-            Ok(0) | Err(_) => {
-                let _ = event_tx
-                    .send(ViewerEvent::Error("RDP session closed during setup".into()))
-                    .await;
-                let _ = event_tx.send(ViewerEvent::Disconnected).await;
-                return;
-            }
-            Ok(n) => {
-                incoming.extend_from_slice(&read_buf[..n]);
-                while let Some((_act, pdu)) = take_next_rdp_pdu(&mut incoming) {
-                    buf.clear();
-                    if let Err(e) = connector.step(&pdu, &mut buf) {
-                        let _ = event_tx.send(ViewerEvent::Error(e.to_string())).await;
-                        let _ = event_tx.send(ViewerEvent::Disconnected).await;
-                        return;
-                    }
-                    if !buf.filled().is_empty() && tls_stream.write_all(buf.filled()).await.is_err() {
-                        let _ = event_tx.send(ViewerEvent::Disconnected).await;
-                        return;
-                    }
-                }
-            }
-        }
+    let _ = event_tx
+        .send(ViewerEvent::Status(
+            "Negotiating RDP channels & display capabilities...".into(),
+        ))
+        .await;
+    if let Err(e) = drive_sequence_until(
+        &mut tls_stream,
+        &mut incoming,
+        &mut read_buf,
+        &mut buf,
+        &mut connector,
+        "RDP session closed during setup",
+        |_| false,
+    )
+    .await
+    {
+        let _ = event_tx.send(ViewerEvent::Error(e)).await;
+        let _ = event_tx.send(ViewerEvent::Disconnected).await;
+        return;
     }
 
     let conn_result = match connector.state {
@@ -1152,6 +1206,8 @@ pub async fn run_rdp_viewer(
         }
     };
 
+    let io_channel_id = conn_result.io_channel_id;
+    let user_channel_id = conn_result.user_channel_id;
     let width = conn_result.desktop_size.width;
     let height = conn_result.desktop_size.height;
     let _ = event_tx
@@ -1168,8 +1224,8 @@ pub async fn run_rdp_viewer(
     );
     let mut active = ActiveStageBuilder {
         static_channels: conn_result.static_channels,
-        user_channel_id: conn_result.user_channel_id,
-        io_channel_id: conn_result.io_channel_id,
+        user_channel_id,
+        io_channel_id,
         message_channel_id: conn_result.message_channel_id,
         share_id: conn_result.share_id,
         compression_type: conn_result.compression_type,
@@ -1179,6 +1235,113 @@ pub async fn run_rdp_viewer(
     .build();
 
     'session: loop {
+        while let Some((action, pdu)) = take_next_rdp_pdu(&mut incoming) {
+            let outputs = match active.process(&mut image, action, &pdu) {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = event_tx.send(ViewerEvent::Error(e.to_string())).await;
+                    break 'session;
+                }
+            };
+            for out in outputs {
+                match out {
+                    ActiveStageOutput::ResponseFrame(frame) => {
+                        if !frame.is_empty() && tls_stream.write_all(&frame).await.is_err() {
+                            break 'session;
+                        }
+                    }
+                    ActiveStageOutput::GraphicsUpdate(rect) => {
+                        let img_w = usize::from(image.width());
+                        let img_h = usize::from(image.height());
+                        let x = usize::from(rect.left).min(img_w);
+                        let y = usize::from(rect.top).min(img_h);
+                        let right = (usize::from(rect.right) + 1).min(img_w);
+                        let bottom = (usize::from(rect.bottom) + 1).min(img_h);
+                        let w = right.saturating_sub(x);
+                        let h = bottom.saturating_sub(y);
+                        if w > 0 && h > 0 {
+                            let src = image.data();
+                            let src_stride = img_w * 4;
+                            let row_bytes = w * 4;
+                            let mut rgba = Vec::with_capacity(row_bytes * h);
+                            for row in y..bottom {
+                                let off = row * src_stride + x * 4;
+                                rgba.extend_from_slice(&src[off..off + row_bytes]);
+                            }
+                            let _ = event_tx
+                                .send(ViewerEvent::FrameUpdate {
+                                    x: x as u32,
+                                    y: y as u32,
+                                    width: w as u32,
+                                    height: h as u32,
+                                    rgba,
+                                })
+                                .await;
+                        }
+                    }
+                    ActiveStageOutput::DeactivateAll => {
+                        let mut activation = ConnectionActivationSequence::new(
+                            config.clone(),
+                            io_channel_id,
+                            user_channel_id,
+                        );
+                        if let Err(e) = drive_sequence_until(
+                            &mut tls_stream,
+                            &mut incoming,
+                            &mut read_buf,
+                            &mut buf,
+                            &mut activation,
+                            "RDP session closed during reactivation",
+                            |_| false,
+                        )
+                        .await
+                        {
+                            let _ = event_tx.send(ViewerEvent::Error(e)).await;
+                            break 'session;
+                        }
+                        if let ConnectionActivationState::Finalized {
+                            desktop_size,
+                            share_id,
+                            enable_server_pointer,
+                            pointer_software_rendering,
+                        } = activation.connection_activation_state()
+                        {
+                            active.set_share_id(share_id);
+                            active.set_enable_server_pointer(enable_server_pointer);
+                            active.set_fastpath_processor(
+                                fast_path::ProcessorBuilder {
+                                    io_channel_id,
+                                    user_channel_id,
+                                    share_id,
+                                    enable_server_pointer,
+                                    pointer_software_rendering,
+                                    bulk_decompressor: None,
+                                }
+                                .build(),
+                            );
+                            if desktop_size.width != image.width()
+                                || desktop_size.height != image.height()
+                            {
+                                image = DecodedImage::new(
+                                    ironrdp::graphics::image_processing::PixelFormat::RgbA32,
+                                    desktop_size.width,
+                                    desktop_size.height,
+                                );
+                                let _ = event_tx
+                                    .send(ViewerEvent::Resized {
+                                        width: u32::from(desktop_size.width),
+                                        height: u32::from(desktop_size.height),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    ActiveStageOutput::Terminate(_) => break 'session,
+                    _ => {}
+                }
+            }
+        }
+
         tokio::select! {
             read_res = tls_stream.read(&mut read_buf) => {
                 let n = match read_res {
@@ -1186,53 +1349,6 @@ pub async fn run_rdp_viewer(
                     Ok(n) => n,
                 };
                 incoming.extend_from_slice(&read_buf[..n]);
-                while let Some((action, pdu)) = take_next_rdp_pdu(&mut incoming) {
-                    let outputs = match active.process(&mut image, action, &pdu) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            let _ = event_tx.send(ViewerEvent::Error(e.to_string())).await;
-                            break 'session;
-                        }
-                    };
-                    for out in outputs {
-                        match out {
-                            ActiveStageOutput::ResponseFrame(frame) => {
-                                if tls_stream.write_all(&frame).await.is_err() {
-                                    break 'session;
-                                }
-                            }
-                            ActiveStageOutput::GraphicsUpdate(rect) => {
-                                let img_w = usize::from(image.width());
-                                let img_h = usize::from(image.height());
-                                let x = usize::from(rect.left).min(img_w);
-                                let y = usize::from(rect.top).min(img_h);
-                                let right = (usize::from(rect.right) + 1).min(img_w);
-                                let bottom = (usize::from(rect.bottom) + 1).min(img_h);
-                                let w = right.saturating_sub(x);
-                                let h = bottom.saturating_sub(y);
-                                if w > 0 && h > 0 {
-                                    let src = image.data();
-                                    let src_stride = img_w * 4;
-                                    let row_bytes = w * 4;
-                                    let mut rgba = Vec::with_capacity(row_bytes * h);
-                                    for row in y..bottom {
-                                        let off = row * src_stride + x * 4;
-                                        rgba.extend_from_slice(&src[off..off + row_bytes]);
-                                    }
-                                    let _ = event_tx.send(ViewerEvent::FrameUpdate {
-                                        x: x as u32,
-                                        y: y as u32,
-                                        width: w as u32,
-                                        height: h as u32,
-                                        rgba,
-                                    }).await;
-                                }
-                            }
-                            ActiveStageOutput::Terminate(_) => break 'session,
-                            _ => {}
-                        }
-                    }
-                }
             }
             Some(clip_msg) = clip_rx.recv() => {
                 if let Some(cliprdr) = active.get_svc_processor_mut::<CliprdrClient>() {
@@ -1639,5 +1755,7 @@ mod tests {
         assert_eq!(take_next_rdp_pdu(&mut buf).unwrap().1.len(), 5);
         assert_eq!(take_next_rdp_pdu(&mut buf).unwrap().1.len(), 4);
         assert!(take_next_rdp_pdu(&mut buf).is_none());
+
+        assert!(extract_tls_server_public_key(b"not-a-der-cert").is_err());
     }
 }
