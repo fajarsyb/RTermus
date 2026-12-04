@@ -206,6 +206,15 @@ function isCancelledMessage(err: unknown): boolean {
   return String(err).toLowerCase().includes("cancel");
 }
 
+function pruneSelectionSet(prev: Set<string>, validKeys: Set<string>): Set<string> {
+  if (prev.size === 0) return prev;
+  const next = new Set<string>();
+  for (const key of prev) {
+    if (validKeys.has(key)) next.add(key);
+  }
+  return next.size === prev.size ? prev : next;
+}
+
 async function deleteRemoteEntry(
   tabId: string,
   protocol: "sftp" | "ftp",
@@ -337,12 +346,15 @@ export function FileBrowserView({
       .localListDir(localDir)
       .then((rows) => {
         if (cancelled) return;
+        const validPaths = new Set(rows.filter((r) => !r.is_dir).map((r) => r.path));
         setLocalEntries(rows);
+        setSelectedLocalPaths((prev) => pruneSelectionSet(prev, validPaths));
         setLocalLoading(false);
       })
       .catch((err) => {
         if (cancelled) return;
         setLocalEntries([]);
+        setSelectedLocalPaths(new Set());
         setLocalError(String(err));
         setLocalLoading(false);
       });
@@ -489,6 +501,7 @@ export function FileBrowserView({
     listPromise
       .then((rows) => {
         if (cancelled) return;
+        const validNames = new Set(rows.map((r) => r.name));
         setEntries(
           rows.map((r) => ({
             name: r.name,
@@ -499,11 +512,21 @@ export function FileBrowserView({
             mode: r.mode,
           }))
         );
+        setSelectedRemoteNames((prev) => pruneSelectionSet(prev, validNames));
+        setSelectedName((prev) => (prev && validNames.has(prev) ? prev : ""));
+        setConfirmDelete((prev) => {
+          if (!prev) return null;
+          const remaining = prev.items.filter((item) => validNames.has(item.name));
+          return remaining.length > 0 ? { ...prev, items: remaining } : null;
+        });
         setStatusMessage("");
       })
       .catch((err) => {
         if (cancelled) return;
         setEntries([]);
+        setSelectedRemoteNames(new Set());
+        setSelectedName("");
+        setConfirmDelete(null);
         setStatusMessage(`List error: ${String(err)}`);
       });
 
@@ -989,11 +1012,19 @@ export function FileBrowserView({
         else await rusttermIpc.sftpWriteText(tab.id, target, "");
         onNotify(`Created file ${val}`);
       } else if (inlineAction.kind === "rename") {
-        const oldPath = joinRemote(currentDir, inlineAction.oldName);
+        const oldName = inlineAction.oldName;
+        const oldPath = joinRemote(currentDir, oldName);
         const newPath = joinRemote(currentDir, val);
         if (protocol === "ftp") await rusttermIpc.ftpRename(tab.id, oldPath, newPath);
         else await rusttermIpc.sftpRename(tab.id, oldPath, newPath);
-        onNotify(`Renamed ${inlineAction.oldName} → ${val}`);
+        setSelectedRemoteNames((prev) => {
+          if (!prev.has(oldName)) return prev;
+          const next = new Set(prev);
+          next.delete(oldName);
+          return next;
+        });
+        setSelectedName((prev) => (prev === oldName ? "" : prev));
+        onNotify(`Renamed ${oldName} → ${val}`);
       }
       setInlineAction(null);
       setInlineValue("");
@@ -1143,7 +1174,7 @@ export function FileBrowserView({
             <FilePlus size={12} /> New File
           </button>
 
-          {selectedRemoteNames.size > 0 && (
+          {selectedRemoteEntries.length > 0 && (
             <>
               <button
                 className="btn btn-primary"
@@ -1373,9 +1404,9 @@ export function FileBrowserView({
                 {visibleRemoteEntries.length}
                 {filterQuery.trim() ? ` / ${entries.length}` : ""} items
               </span>
-              {selectedRemoteNames.size > 0 && (
+              {selectedRemoteEntries.length > 0 && (
                 <span style={{ fontSize: 11, color: "var(--accent-rust)", fontWeight: 600 }}>
-                  {selectedRemoteNames.size} selected
+                  {selectedRemoteEntries.length} selected
                 </span>
               )}
             </div>
