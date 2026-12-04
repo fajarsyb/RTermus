@@ -5,8 +5,10 @@ pub mod highlighter;
 pub mod known_hosts;
 pub mod logger;
 pub mod manager;
+pub mod monitor;
 pub mod platform;
 pub mod pty;
+pub mod sftp;
 pub mod ssh;
 pub mod store;
 
