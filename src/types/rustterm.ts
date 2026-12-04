@@ -1,8 +1,19 @@
-export type Protocol = "ssh" | "local" | "serial" | "telnet";
+export type Protocol =
+  | "ssh"
+  | "sftp"
+  | "ftp"
+  | "telnet"
+  | "rsh"
+  | "serial"
+  | "local"
+  | "rdp"
+  | "vnc"
+  | "xdmcp";
 export type AuthType = "none" | "password" | "private_key" | "agent";
 export type SidebarMode = "sessions" | "sftp" | "tunnels" | "macros" | "servers" | "tools";
 export type SplitMode = "1" | "2v" | "2h" | "4";
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
+export type XdmcpMode = "query" | "indirect" | "broadcast";
 
 export interface Folder {
   id: string;
@@ -27,6 +38,16 @@ export interface SessionConfig {
   legacyCompat?: boolean;
   serialDevice?: string;
   baudRate?: number;
+  remotePath?: string;
+  rshLocalUser?: string;
+  rshCommand?: string;
+  rdpDomain?: string;
+  rdpResolution?: string;
+  rdpFullscreen?: boolean;
+  vncViewOnly?: boolean;
+  xdmcpMode?: XdmcpMode;
+  xdmcpDisplay?: string;
+  xdmcpResolution?: string;
   profile: "cisco" | "linux" | "local";
   syntaxHighlight: boolean;
   loggingEnabled: boolean;
@@ -42,6 +63,7 @@ export interface TerminalTab {
   status: ConnectionStatus;
   cwd: string;
   logFile: string;
+  sessionConfig?: SessionConfig;
 }
 
 export interface SftpEntry {

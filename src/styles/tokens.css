@@ -593,9 +593,15 @@ button {
 }
 
 .proto-badge.ssh { color: var(--status-cyan); }
+.proto-badge.sftp { color: #38bdf8; }
+.proto-badge.ftp { color: #f59e0b; }
 .proto-badge.serial { color: var(--status-yellow); }
 .proto-badge.local { color: var(--status-green); }
 .proto-badge.telnet { color: var(--status-red); }
+.proto-badge.rsh { color: #fb923c; }
+.proto-badge.rdp { color: #60a5fa; }
+.proto-badge.vnc { color: #c084fc; }
+.proto-badge.xdmcp { color: #34d399; }
 
 /* Sidebar Footer Card */
 .sidebar-footer-card {
@@ -777,6 +783,105 @@ button {
   min-height: 0;
   padding: 10px 14px;
   overflow: hidden;
+}
+
+/* Full-Tab File Browser (SFTP / FTP) & Remote Desktop Views (RDP / VNC / XDMCP) */
+.protocol-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-terminal);
+  overflow: hidden;
+}
+
+.protocol-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.protocol-path-row,
+.protocol-inline-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--bg-app);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.file-browser-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.file-browser-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.file-browser-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-sidebar);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.file-browser-table td {
+  padding: 7px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.file-browser-table tr:hover td {
+  background: var(--bg-elevated);
+}
+
+.file-browser-table tr.selected td {
+  background: var(--bg-hover);
+}
+
+.ftp-raw-bar {
+  padding: 10px 14px;
+  background: var(--bg-sidebar);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.rdp-hero-card,
+.rdp-panel-card {
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rdp-icon-box {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 /* Bottom Remote Monitoring Bar */

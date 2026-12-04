@@ -189,9 +189,9 @@ export function LeftSidebar({
       setSftpStatus("Native Tauri runtime required for SFTP.");
       return;
     }
-    if (!activeTab || activeTab.protocol !== "ssh") {
+    if (!activeTab || (activeTab.protocol !== "ssh" && activeTab.protocol !== "sftp")) {
       setSftpEntries([]);
-      setSftpStatus("Open or select an active SSH session tab to browse remote files.");
+      setSftpStatus("Open or select an active SSH or SFTP session tab to browse remote files.");
       return;
     }
 
@@ -233,12 +233,24 @@ export function LeftSidebar({
   const renderSessionRow = (sess: SessionConfig) => {
     const isActive = activeTab?.sessionId === sess.id;
     const isDragging = draggingSession?.id === sess.id;
+    const defaultPortMap: Partial<Record<SessionConfig["protocol"], number>> = {
+      ssh: 22,
+      sftp: 22,
+      ftp: 21,
+      telnet: 23,
+      rsh: 514,
+      rdp: 3389,
+      vnc: 5900,
+      xdmcp: 177,
+    };
     const sub =
-      sess.protocol === "ssh" || sess.protocol === "telnet"
-        ? `${sess.username ? `${sess.username}@` : ""}${sess.host ?? ""}:${sess.port ?? (sess.protocol === "telnet" ? 23 : 22)}`
+      sess.protocol === "local"
+        ? "Local Shell"
         : sess.protocol === "serial"
           ? `${sess.serialDevice ?? ""} (${sess.baudRate ?? 9600})`
-          : "Local Shell";
+          : sess.protocol === "xdmcp" && sess.xdmcpMode === "broadcast"
+            ? `Broadcast :${sess.port ?? 177}`
+            : `${sess.username ? `${sess.username}@` : ""}${sess.host ?? ""}:${sess.port ?? defaultPortMap[sess.protocol] ?? ""}`;
     return (
       <div
         key={sess.id}
@@ -263,7 +275,12 @@ export function LeftSidebar({
           <GripVertical size={11} color="#5c6982" style={{ flexShrink: 0 }} />
           <span className={`dot ${isActive ? "green" : sess.protocol === "local" ? "cyan" : "muted"}`} />
           <div className="session-meta">
-            <span className="session-name">{sess.name}</span>
+            <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+              <span className="session-name">{sess.name}</span>
+              <span className={`proto-badge ${sess.protocol}`} style={{ fontSize: 9, padding: "1px 4px" }}>
+                {sess.protocol.toUpperCase()}
+              </span>
+            </div>
             <span className="session-host">{sub}</span>
           </div>
         </div>
@@ -482,7 +499,7 @@ export function LeftSidebar({
       <div className="sidebar-section">
         <div className="sidebar-header">
           <span className="sidebar-title">
-            <span className={`dot ${activeTab?.protocol === "ssh" && !sftpStatus ? "green" : "muted"}`} />
+            <span className={`dot ${(activeTab?.protocol === "ssh" || activeTab?.protocol === "sftp") && !sftpStatus ? "green" : "muted"}`} />
             SFTP · {activeTab ? activeTab.title.replace(/\s*\(.*\)$/, "") : "No SSH"}
           </span>
         </div>
@@ -498,7 +515,7 @@ export function LeftSidebar({
           <button
             className="sftp-tool-btn"
             onClick={async () => {
-              if (!activeTab || activeTab.protocol !== "ssh") return;
+              if (!activeTab || (activeTab.protocol !== "ssh" && activeTab.protocol !== "sftp")) return;
               const target = `${currentPath.replace(/\/$/, "")}/new_folder_${Date.now() % 1000}`;
               try {
                 await rusttermIpc.sftpMkdir(activeTab.id, target);
@@ -545,7 +562,7 @@ export function LeftSidebar({
                           ? entry.name
                           : `${currentPath.replace(/\/$/, "")}/${entry.name}`;
                     onChangeSftpPath(next);
-                  } else if (activeTab?.protocol === "ssh") {
+                  } else if (activeTab?.protocol === "ssh" || activeTab?.protocol === "sftp") {
                     try {
                       const fullPath =
                         currentPath === "."

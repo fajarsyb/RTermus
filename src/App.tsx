@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { ActionRibbon } from "./components/ActionRibbon";
+import { FileBrowserView } from "./components/FileBrowserView";
 import { LeftSidebar } from "./components/LeftSidebar";
 import {
   HostKeyModal,
@@ -18,6 +19,7 @@ import {
   RemoteEditorModal,
   VaultUnlockModal,
 } from "./components/Modals";
+import { RemoteDesktopView } from "./components/RemoteDesktopView";
 import { SettingsModal, ToolsSuiteModal } from "./components/SettingsAndToolsModals";
 import { TerminalView } from "./components/TerminalView";
 import { isTauriRuntime, rusttermIpc, type SessionSummaryDto } from "./lib/ipc";
@@ -79,13 +81,26 @@ const BUILTIN_DAEMONS: LocalDaemon[] = [
   },
 ];
 
+const DEFAULT_PROTO_PORTS: Partial<Record<Protocol, number>> = {
+  ssh: 22,
+  sftp: 22,
+  ftp: 21,
+  telnet: 23,
+  rsh: 514,
+  rdp: 3389,
+  vnc: 5900,
+  xdmcp: 177,
+};
+
 function makeTabFromSession(s: SessionConfig): TerminalTab {
   const hostLabel =
-    s.protocol === "ssh" || s.protocol === "telnet"
-      ? `${s.host ?? ""}:${s.port ?? (s.protocol === "telnet" ? 23 : 22)}`
+    s.protocol === "local"
+      ? "Local Shell"
       : s.protocol === "serial"
         ? s.serialDevice ?? "Serial"
-        : "Local Shell";
+        : s.protocol === "xdmcp" && s.xdmcpMode === "broadcast"
+          ? `Broadcast:${s.port ?? 177}`
+          : `${s.host ?? ""}:${s.port ?? DEFAULT_PROTO_PORTS[s.protocol] ?? ""}`;
   return {
     id: `tab-${s.id}-${Date.now()}`,
     sessionId: s.id,
@@ -94,33 +109,47 @@ function makeTabFromSession(s: SessionConfig): TerminalTab {
     profile: s.profile,
     hostLabel,
     status: "connecting",
-    cwd: ".",
+    cwd: s.remotePath || (s.protocol === "ftp" ? "/" : "."),
     logFile: `${s.name.replace(/[^a-zA-Z0-9_-]/g, "_")}.log`,
+    sessionConfig: s,
   };
 }
 
 function mapSummaryToConfig(dto: SessionSummaryDto): SessionConfig {
+  const knownProtocols: Protocol[] = [
+    "ssh",
+    "sftp",
+    "ftp",
+    "telnet",
+    "rsh",
+    "serial",
+    "rdp",
+    "vnc",
+    "xdmcp",
+  ];
   const proto: Protocol =
     dto.protocol === "local_shell"
       ? "local"
-      : dto.protocol === "serial" || dto.protocol === "telnet"
-        ? dto.protocol
+      : knownProtocols.includes(dto.protocol as Protocol)
+        ? (dto.protocol as Protocol)
         : "ssh";
   const auth: AuthType =
     dto.auth_type === "password" || dto.auth_type === "private_key" || dto.auth_type === "agent"
       ? dto.auth_type
       : "none";
-  let keyPath: string | undefined;
-  let serialDevice: string | undefined;
-  let baudRate: number | undefined;
+  let opts: Record<string, unknown> = {};
   try {
-    const opts = JSON.parse(dto.options_json || "{}");
-    keyPath = opts.keyPath ?? opts.key_path;
-    serialDevice = opts.serialDevice;
-    baudRate = opts.baudRate;
+    opts = JSON.parse(dto.options_json || "{}") as Record<string, unknown>;
   } catch {
-    // ignore invalid json
+    opts = {};
   }
+  const str = (k: string) => (typeof opts[k] === "string" ? (opts[k] as string) : undefined);
+  const num = (k: string) => (typeof opts[k] === "number" ? (opts[k] as number) : undefined);
+  const bool = (k: string) => (typeof opts[k] === "boolean" ? (opts[k] as boolean) : undefined);
+  const xdmcpModeRaw = str("xdmcpMode");
+  const xdmcpMode =
+    xdmcpModeRaw === "indirect" || xdmcpModeRaw === "broadcast" ? xdmcpModeRaw : "query";
+
   return {
     id: dto.id,
     folderId: dto.folder_id,
@@ -131,11 +160,21 @@ function mapSummaryToConfig(dto: SessionSummaryDto): SessionConfig {
     username: dto.username ?? undefined,
     jumpHostId: dto.jump_host_id,
     authType: auth,
-    keyPath,
+    keyPath: str("keyPath") ?? str("key_path"),
     hasSecret: dto.has_secret,
     legacyCompat: dto.legacy_compat,
-    serialDevice,
-    baudRate,
+    serialDevice: str("serialDevice"),
+    baudRate: num("baudRate"),
+    remotePath: str("remotePath"),
+    rshLocalUser: str("rshLocalUser"),
+    rshCommand: str("rshCommand"),
+    rdpDomain: str("rdpDomain"),
+    rdpResolution: str("rdpResolution"),
+    rdpFullscreen: bool("rdpFullscreen"),
+    vncViewOnly: bool("vncViewOnly"),
+    xdmcpMode: proto === "xdmcp" ? xdmcpMode : undefined,
+    xdmcpDisplay: str("xdmcpDisplay"),
+    xdmcpResolution: str("xdmcpResolution"),
     profile: proto === "local" ? "local" : dto.legacy_compat ? "cisco" : "linux",
     syntaxHighlight: true,
     loggingEnabled: true,
@@ -169,7 +208,12 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showToolsSuite, setShowToolsSuite] = useState(false);
   const [hostKeyQueue, setHostKeyQueue] = useState<Exclude<HostKeyModalState, null>[]>([]);
-  const [editingFile, setEditingFile] = useState<{ entry: SftpEntry; path: string } | null>(null);
+  const [editingFile, setEditingFile] = useState<{
+    entry: SftpEntry;
+    path: string;
+    protocol: "sftp" | "ftp";
+    tabId: string;
+  } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const [injectedByTab, setInjectedByTab] = useState<Record<string, { seq: number; command: string }>>({});
@@ -365,11 +409,34 @@ export function App() {
         });
     } else if (sess.protocol === "telnet" && sess.host) {
       rusttermIpc
-        .openTelnetTab({ tabId, host: sess.host, port: sess.port ?? 23, syntaxHighlight })
+        .openTelnetTab({
+          tabId,
+          host: sess.host,
+          port: sess.port ?? 23,
+          syntaxHighlight,
+          loggingEnabled,
+        })
         .then(() => markTabStatus(tabId, "connected"))
         .catch((e) => {
           markTabStatus(tabId, "disconnected");
           showToast(`Telnet error: ${String(e)}`);
+        });
+    } else if (sess.protocol === "rsh" && sess.host) {
+      rusttermIpc
+        .openRshTab({
+          tab_id: tabId,
+          host: sess.host,
+          port: sess.port ?? 514,
+          local_user: sess.rshLocalUser,
+          remote_user: sess.username ?? "root",
+          command: sess.rshCommand,
+          syntax_highlight: syntaxHighlight,
+          logging_enabled: loggingEnabled,
+        })
+        .then(() => markTabStatus(tabId, "connected"))
+        .catch((e) => {
+          markTabStatus(tabId, "disconnected");
+          showToast(`RSH error: ${String(e)}`);
         });
     } else if (sess.protocol === "ssh" && sess.host) {
       rusttermIpc
@@ -652,7 +719,15 @@ export function App() {
               setShowNewSession(true);
             }}
             onToggleFollowFolder={() => setFollowFolder((f) => !f)}
-            onEditRemoteFile={(entry, path) => setEditingFile({ entry, path })}
+            onEditRemoteFile={(entry, path) => {
+              if (!activeTab) return;
+              setEditingFile({
+                entry,
+                path,
+                protocol: activeTab.protocol === "ftp" ? "ftp" : "sftp",
+                tabId: activeTab.id,
+              });
+            }}
             onSftpAction={showToast}
             onChangeSftpPath={(newPath) => {
               if (!activeTab) return;
@@ -856,23 +931,59 @@ export function App() {
                     </div>
                   )}
 
-                  <TerminalView
-                    tab={paneTab}
-                    multiExec={multiExec}
-                    multiExecTargetIds={allTabIds}
-                    externalCommand={injectedByTab[paneTab.id] ?? null}
-                    onReady={(tabId, cols, rows) => {
-                      const pending = pendingBackendOpenRef.current.get(tabId);
-                      if (pending) {
-                        pendingBackendOpenRef.current.delete(tabId);
-                        spawnBackendForTab(tabId, pending, cols, rows);
+                  {paneTab.protocol === "sftp" || paneTab.protocol === "ftp" ? (
+                    <FileBrowserView
+                      tab={paneTab}
+                      session={(() => {
+                        const saved = sessions.find((s) => s.id === paneTab.sessionId);
+                        if (!saved) return paneTab.sessionConfig;
+                        return paneTab.sessionConfig?.password
+                          ? { ...saved, password: paneTab.sessionConfig.password }
+                          : saved;
+                      })()}
+                      onStatusChange={markTabStatus}
+                      onCwdChange={(tabId, newCwd) => {
+                        setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
+                      }}
+                      onEditRemoteFile={(entry, path, protocol, tabId) =>
+                        setEditingFile({ entry, path, protocol, tabId })
                       }
-                    }}
-                    onCwdChange={(tabId, newCwd) => {
-                      if (!followFolder) return;
-                      setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
-                    }}
-                  />
+                      onNotify={showToast}
+                    />
+                  ) : paneTab.protocol === "rdp" || paneTab.protocol === "vnc" || paneTab.protocol === "xdmcp" ? (
+                    <RemoteDesktopView
+                      tab={paneTab}
+                      session={sessions.find((s) => s.id === paneTab.sessionId) ?? paneTab.sessionConfig}
+                      onStatusChange={markTabStatus}
+                      onEditSession={(sess) => {
+                        setEditingSession(sess);
+                        setShowNewSession(true);
+                      }}
+                      onCopyText={(label, value) => {
+                        navigator.clipboard?.writeText(value).catch(() => {});
+                        showToast(`${label} copied to clipboard`);
+                      }}
+                      onNotify={showToast}
+                    />
+                  ) : (
+                    <TerminalView
+                      tab={paneTab}
+                      multiExec={multiExec}
+                      multiExecTargetIds={allTabIds}
+                      externalCommand={injectedByTab[paneTab.id] ?? null}
+                      onReady={(tabId, cols, rows) => {
+                        const pending = pendingBackendOpenRef.current.get(tabId);
+                        if (pending) {
+                          pendingBackendOpenRef.current.delete(tabId);
+                          spawnBackendForTab(tabId, pending, cols, rows);
+                        }
+                      }}
+                      onCwdChange={(tabId, newCwd) => {
+                        if (!followFolder) return;
+                        setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
+                      }}
+                    />
+                  )}
                 </div>
               );
             })}
@@ -934,6 +1045,16 @@ export function App() {
                     keyPath: newSess.keyPath,
                     serialDevice: newSess.serialDevice,
                     baudRate: newSess.baudRate,
+                    remotePath: newSess.remotePath,
+                    rshLocalUser: newSess.rshLocalUser,
+                    rshCommand: newSess.rshCommand,
+                    rdpDomain: newSess.rdpDomain,
+                    rdpResolution: newSess.rdpResolution,
+                    rdpFullscreen: newSess.rdpFullscreen,
+                    vncViewOnly: newSess.vncViewOnly,
+                    xdmcpMode: newSess.xdmcpMode,
+                    xdmcpDisplay: newSess.xdmcpDisplay,
+                    xdmcpResolution: newSess.xdmcpResolution,
                   }),
                 });
               } catch (e) {
@@ -1009,18 +1130,27 @@ export function App() {
       <RemoteEditorModal
         file={editingFile}
         onClose={() => setEditingFile(null)}
-        onSaveUpload={async (path, filename, content) => {
-          if (native && activeTab?.protocol === "ssh") {
+        onSaveUpload={async (path, filename, content, protocol, tabId) => {
+          if (native) {
             try {
-              const fullPath = path === "." ? filename : `${path.replace(/\/$/, "")}/${filename}`;
-              await rusttermIpc.sftpWriteText(activeTab.id, fullPath, content);
+              const fullPath =
+                path === "."
+                  ? filename
+                  : path === "/"
+                    ? `/${filename}`
+                    : `${path.replace(/\/$/, "")}/${filename}`;
+              if (protocol === "ftp") {
+                await rusttermIpc.ftpWriteText(tabId, fullPath, content);
+              } else {
+                await rusttermIpc.sftpWriteText(tabId, fullPath, content);
+              }
             } catch (e) {
-              showToast(`SFTP upload error: ${String(e)}`);
+              showToast(`${protocol.toUpperCase()} upload error: ${String(e)}`);
               return;
             }
           }
           setEditingFile(null);
-          showToast(`Saved & uploaded ${filename} via SFTP`);
+          showToast(`Saved & uploaded ${filename} via ${protocol.toUpperCase()}`);
         }}
       />
 

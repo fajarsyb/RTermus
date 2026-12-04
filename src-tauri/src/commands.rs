@@ -24,18 +24,27 @@ use rustterm_core::daemons::{
     start_ftp_server, start_http_server, start_syslog_receiver, start_tftp_server, DaemonLogEvent,
     RunningDaemon,
 };
+use rustterm_core::ftp::{FtpClient, FtpConnectParams};
 use rustterm_core::highlighter::highlight_line;
 use rustterm_core::logger::SessionLogger;
 use rustterm_core::manager::{ActiveSession, SessionManager};
 use rustterm_core::packages::{build_install_command, curated_network_packages, CliPackageEntry};
 use rustterm_core::platform::{app_data_dir, default_logs_dir, vault_db_path};
 use rustterm_core::pty::{spawn_local_pty, PtyConfig};
-use rustterm_core::remote_desktop::{detect_local_x11, ExternalCommandSpec, X11Environment};
+use rustterm_core::remote_desktop::{
+    build_external_xdmcp_command, build_rdp_command_with_options, build_vnc_command_with_options,
+    detect_local_x11, probe_rdp, probe_vnc, probe_xdmcp, spawn_external_command,
+    ExternalCommandSpec, RdpLaunchOptions, RemoteProbeResult, VncLaunchOptions, X11Environment,
+    XdmcpLaunchOptions, XdmcpMode,
+};
+use rustterm_core::rsh::{connect_rsh, RshConfig};
 use rustterm_core::serial::{
     list_serial_ports as core_list_serial_ports, open_serial, SerialConfig, SerialPortInfo,
 };
 use rustterm_core::sftp::{parse_osc7_cwd, RemoteEntry, SftpClient};
-use rustterm_core::ssh::{connect_ssh, expand_tilde, SshAuth, SshConnectParams, SshEvent};
+use rustterm_core::ssh::{
+    connect_ssh, connect_ssh_sftp_only, expand_tilde, SshAuth, SshConnectParams, SshEvent,
+};
 use rustterm_core::store::{
     AuthType, Folder, KnownHostRecord, Protocol, SessionRecord, Store, StoredSnippet, StoredTunnel,
 };
@@ -67,6 +76,7 @@ pub struct AppState {
     pub autolock_minutes: Arc<Mutex<u64>>,
     pub sessions: Arc<SessionManager>,
     pub sftp_clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<SftpClient>>>>,
+    pub ftp_clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<FtpClient>>>>,
     pub pending_trust: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<bool>>>>,
     pub running_tunnels: Arc<Mutex<HashMap<String, TrackedTunnel>>>,
     pub running_daemons: Arc<Mutex<HashMap<String, RunningDaemon>>>,
@@ -92,6 +102,7 @@ impl AppState {
             autolock_minutes: Arc::new(Mutex::new(15)),
             sessions: Arc::new(SessionManager::new()),
             sftp_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ftp_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             pending_trust: Arc::new(Mutex::new(HashMap::new())),
             running_tunnels: Arc::new(Mutex::new(HashMap::new())),
             running_daemons: Arc::new(Mutex::new(HashMap::new())),
@@ -890,6 +901,83 @@ pub fn resolve_jump_host_chain(
     Ok(chain)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenFileTabResponse {
+    pub tab_id: String,
+    pub initial_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FtpRawReplyDto {
+    pub code: u16,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LaunchRemoteDesktopResult {
+    pub command_preview: String,
+    pub launched: bool,
+    pub message: String,
+}
+
+fn resolve_ssh_params(
+    state: &AppState,
+    input: &OpenSshTabInput,
+    cols: u16,
+    rows: u16,
+) -> Result<SshConnectParams, String> {
+    let store_guard = state.store.lock().map_err(|e| e.to_string())?;
+    let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+    let saved_rec = match input.saved_session_id {
+        Some(ref sid) => store_guard.get_session(sid).map_err(|e| e.to_string())?,
+        None => None,
+    };
+
+    let resolved_auth = if input.use_agent.unwrap_or(false) {
+        SshAuth::Agent
+    } else if let Some(ref key_path) = input.private_key_path {
+        SshAuth::PrivateKeyFile {
+            path: PathBuf::from(key_path),
+            passphrase: input.private_key_passphrase.clone(),
+        }
+    } else if let Some(ref pw) = input.password {
+        SshAuth::Password(pw.clone())
+    } else if let Some(ref rec) = saved_rec {
+        build_auth_from_record(&store_guard, dek_guard.as_ref(), rec)?
+    } else {
+        return Err("Provide password, private_key_path, use_agent, or saved_session_id".into());
+    };
+
+    let resolved_jumps = if let Some(ref rec) = saved_rec {
+        resolve_jump_host_chain(
+            &store_guard,
+            dek_guard.as_ref(),
+            rec.jump_host_id.as_deref(),
+            cols,
+            rows,
+        )?
+    } else {
+        vec![]
+    };
+
+    let legacy = input
+        .legacy_compat
+        .or_else(|| saved_rec.as_ref().map(|r| r.legacy_compat))
+        .unwrap_or(false);
+
+    Ok(SshConnectParams {
+        host: input.host.clone(),
+        port: input.port,
+        username: input.username.clone(),
+        auth: resolved_auth,
+        cols,
+        rows,
+        keepalive_secs: 30,
+        legacy_compat: legacy,
+        jump_hosts: resolved_jumps,
+    })
+}
+
 #[tauri::command]
 pub async fn open_ssh_tab(
     app: AppHandle,
@@ -899,58 +987,11 @@ pub async fn open_ssh_tab(
     state.touch();
     let tid = input
         .tab_id
+        .clone()
         .unwrap_or_else(|| format!("ssh-{}", Uuid::new_v4()));
     let cols = input.cols.unwrap_or(100);
     let rows = input.rows.unwrap_or(30);
-
-    let (auth, jump_hosts, legacy_compat) = {
-        let store_guard = state.store.lock().map_err(|e| e.to_string())?;
-        let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
-        let saved_rec = match input.saved_session_id {
-            Some(ref sid) => store_guard.get_session(sid).map_err(|e| e.to_string())?,
-            None => None,
-        };
-
-        let resolved_auth = if input.use_agent.unwrap_or(false) {
-            SshAuth::Agent
-        } else if let Some(ref key_path) = input.private_key_path {
-            SshAuth::PrivateKeyFile {
-                path: PathBuf::from(key_path),
-                passphrase: input.private_key_passphrase.clone(),
-            }
-        } else if let Some(ref pw) = input.password {
-            SshAuth::Password(pw.clone())
-        } else if let Some(ref rec) = saved_rec {
-            build_auth_from_record(&store_guard, dek_guard.as_ref(), rec)?
-        } else {
-            return Err("Provide password, private_key_path, use_agent, or saved_session_id".into());
-        };
-
-        let resolved_jumps = if let Some(ref rec) = saved_rec {
-            resolve_jump_host_chain(&store_guard, dek_guard.as_ref(), rec.jump_host_id.as_deref(), cols, rows)?
-        } else {
-            vec![]
-        };
-
-        let legacy = input
-            .legacy_compat
-            .or_else(|| saved_rec.as_ref().map(|r| r.legacy_compat))
-            .unwrap_or(false);
-
-        (resolved_auth, resolved_jumps, legacy)
-    };
-
-    let params = SshConnectParams {
-        host: input.host.clone(),
-        port: input.port,
-        username: input.username.clone(),
-        auth,
-        cols,
-        rows,
-        keepalive_secs: 30,
-        legacy_compat,
-        jump_hosts,
-    };
+    let params = resolve_ssh_params(&state, &input, cols, rows)?;
 
     let (trust_tx, trust_rx) = mpsc::unbounded_channel();
     state
@@ -1123,19 +1164,227 @@ pub async fn open_serial_tab(
 }
 
 #[tauri::command]
-pub async fn open_telnet_tab(
+pub async fn open_sftp_tab(
     app: AppHandle,
     state: State<'_, AppState>,
-    tab_id: Option<String>,
-    host: String,
-    port: u16,
-    syntax_highlight: Option<bool>,
-) -> Result<String, String> {
-    let tid = tab_id.unwrap_or_else(|| format!("telnet-{}", Uuid::new_v4()));
-    let (tx, rx) = mpsc::unbounded_channel();
-    let handle = connect_telnet(&host, port, tx)
+    input: OpenSshTabInput,
+) -> Result<OpenFileTabResponse, String> {
+    state.touch();
+    let tid = input
+        .tab_id
+        .clone()
+        .unwrap_or_else(|| format!("sftp-{}", Uuid::new_v4()));
+    let params = resolve_ssh_params(&state, &input, 80, 24)?;
+
+    let (trust_tx, trust_rx) = mpsc::unbounded_channel();
+    state
+        .pending_trust
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(tid.clone(), trust_tx);
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let app_events = app.clone();
+    let tab_events = tid.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                SshEvent::HostKeyPrompt {
+                    jump_chain_hash,
+                    host_port,
+                    key_type,
+                    fingerprint,
+                } => {
+                    let _ = app_events.emit(
+                        "ssh:host_key_prompt",
+                        HostKeyPromptPayload {
+                            tab_id: tab_events.clone(),
+                            jump_chain_hash,
+                            host_port,
+                            key_type,
+                            fingerprint,
+                        },
+                    );
+                }
+                SshEvent::HostKeyMismatch {
+                    jump_chain_hash,
+                    host_port,
+                    expected,
+                    actual,
+                } => {
+                    let _ = app_events.emit(
+                        "ssh:host_key_mismatch",
+                        HostKeyMismatchPayload {
+                            tab_id: tab_events.clone(),
+                            jump_chain_hash,
+                            host_port,
+                            expected,
+                            actual,
+                        },
+                    );
+                }
+                SshEvent::Disconnected { .. } => break,
+                _ => {}
+            }
+        }
+    });
+
+    let res = connect_ssh_sftp_only(params, Arc::clone(&state.store), trust_rx, ev_tx).await;
+    let _ = state.pending_trust.lock().map(|mut m| m.remove(&tid));
+    let handle = res.map_err(|e| e.to_string())?;
+
+    let client = Arc::new(
+        SftpClient::open_from_raw(handle.raw_handle())
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let initial_path = client
+        .canonicalize(".")
         .await
-        .map_err(|e| e.to_string())?;
+        .unwrap_or_else(|_| ".".into());
+
+    state
+        .sessions
+        .insert(tid.clone(), ActiveSession::Ssh(handle));
+    state
+        .sftp_clients
+        .lock()
+        .await
+        .insert(tid.clone(), client);
+
+    Ok(OpenFileTabResponse {
+        tab_id: tid,
+        initial_path,
+    })
+}
+
+#[derive(Clone, Deserialize)]
+pub struct OpenFtpTabInput {
+    pub tab_id: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub saved_session_id: Option<String>,
+}
+
+impl std::fmt::Debug for OpenFtpTabInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenFtpTabInput")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[tauri::command]
+pub async fn open_ftp_tab(
+    state: State<'_, AppState>,
+    mut input: OpenFtpTabInput,
+) -> Result<OpenFileTabResponse, String> {
+    state.touch();
+    let tid = input
+        .tab_id
+        .clone()
+        .unwrap_or_else(|| format!("ftp-{}", Uuid::new_v4()));
+
+    let password = if let Some(ref mut pw) = input.password {
+        let val = pw.clone();
+        pw.zeroize();
+        val
+    } else if let Some(ref sid) = input.saved_session_id {
+        let store_guard = state.store.lock().map_err(|e| e.to_string())?;
+        let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+        if let Some(rec) = store_guard.get_session(sid).map_err(|e| e.to_string())? {
+            if let Some(ref blob) = rec.encrypted_secret {
+                let dek = dek_guard
+                    .as_ref()
+                    .ok_or_else(|| "Vault is locked; unlock to use saved FTP credentials".to_string())?;
+                let plain = decrypt_secret(dek, blob).map_err(|e| e.to_string())?;
+                String::from_utf8_lossy(&plain).into_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let client = FtpClient::connect(FtpConnectParams {
+        host: input.host,
+        port: input.port,
+        username: input.username.unwrap_or_default(),
+        password,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let initial_path = client.pwd().await.unwrap_or_else(|_| "/".into());
+    state
+        .ftp_clients
+        .lock()
+        .await
+        .insert(tid.clone(), Arc::new(client));
+
+    Ok(OpenFileTabResponse {
+        tab_id: tid,
+        initial_path,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenRshTabInput {
+    pub tab_id: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub local_user: Option<String>,
+    pub remote_user: String,
+    pub command: Option<String>,
+    pub syntax_highlight: Option<bool>,
+    pub logging_enabled: Option<bool>,
+}
+
+#[tauri::command]
+pub async fn open_rsh_tab(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: OpenRshTabInput,
+) -> Result<String, String> {
+    state.touch();
+    let tid = input
+        .tab_id
+        .unwrap_or_else(|| format!("rsh-{}", Uuid::new_v4()));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let local_user = input
+        .local_user
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| std::env::var("USER").ok())
+        .or_else(|| std::env::var("USERNAME").ok())
+        .unwrap_or_else(|| input.remote_user.clone());
+
+    let handle = connect_rsh(
+        RshConfig {
+            host: input.host.clone(),
+            port: input.port,
+            local_user,
+            remote_user: input.remote_user,
+            command: input.command,
+        },
+        tx,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let logger = if input.logging_enabled.unwrap_or(false) {
+        SessionLogger::open(&state.logs_dir, &format!("rsh-{}", input.host)).ok()
+    } else {
+        None
+    };
+
     state.sessions.insert(
         tid.clone(),
         ActiveSession::Channel {
@@ -1143,7 +1392,45 @@ pub async fn open_telnet_tab(
             resize_tx: None,
         },
     );
-    spawn_output_pump(app, tid.clone(), rx, syntax_highlight.unwrap_or(true), None);
+    spawn_output_pump(
+        app,
+        tid.clone(),
+        rx,
+        input.syntax_highlight.unwrap_or(true),
+        logger,
+    );
+    Ok(tid)
+}
+
+#[tauri::command]
+pub async fn open_telnet_tab(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab_id: Option<String>,
+    host: String,
+    port: u16,
+    syntax_highlight: Option<bool>,
+    logging_enabled: Option<bool>,
+) -> Result<String, String> {
+    state.touch();
+    let tid = tab_id.unwrap_or_else(|| format!("telnet-{}", Uuid::new_v4()));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let handle = connect_telnet(&host, port, tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let logger = if logging_enabled.unwrap_or(false) {
+        SessionLogger::open(&state.logs_dir, &format!("telnet-{host}")).ok()
+    } else {
+        None
+    };
+    state.sessions.insert(
+        tid.clone(),
+        ActiveSession::Channel {
+            write_tx: handle.into_channel(),
+            resize_tx: None,
+        },
+    );
+    spawn_output_pump(app, tid.clone(), rx, syntax_highlight.unwrap_or(true), logger);
     Ok(tid)
 }
 
@@ -1188,7 +1475,11 @@ pub fn tab_resize(
 pub async fn tab_close(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
     state.stop_tunnels_for_tab(&tab_id);
     state.sftp_clients.lock().await.remove(&tab_id);
-    state.sessions.close(&tab_id).map_err(|e| e.to_string())
+    if let Some(ftp) = state.ftp_clients.lock().await.remove(&tab_id) {
+        ftp.quit().await;
+    }
+    let _ = state.sessions.close(&tab_id);
+    Ok(())
 }
 
 // =========================================================================
@@ -1318,6 +1609,121 @@ pub async fn sftp_chmod(
         .chmod(&remote_path, mode)
         .await
         .map_err(|e| e.to_string())
+}
+
+// =========================================================================
+// 4B. FTP Client Commands (RFC 959 / RFC 2428)
+// =========================================================================
+
+async fn get_ftp_client(state: &AppState, tab_id: &str) -> Result<Arc<FtpClient>, String> {
+    state
+        .ftp_clients
+        .lock()
+        .await
+        .get(tab_id)
+        .cloned()
+        .ok_or_else(|| format!("FTP tab '{tab_id}' is not connected"))
+}
+
+#[tauri::command]
+pub async fn ftp_list_dir(
+    state: State<'_, AppState>,
+    tab_id: String,
+    path: String,
+) -> Result<Vec<RemoteEntry>, String> {
+    let client = get_ftp_client(&state, &tab_id).await?;
+    client.list_dir(&path).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ftp_read_text(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+) -> Result<String, String> {
+    let client = get_ftp_client(&state, &tab_id).await?;
+    client
+        .read_text(&remote_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ftp_write_text(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+    content: String,
+) -> Result<(), String> {
+    let client = get_ftp_client(&state, &tab_id).await?;
+    client
+        .write_text(&remote_path, &content)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ftp_mkdir(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+) -> Result<(), String> {
+    let client = get_ftp_client(&state, &tab_id).await?;
+    client.mkdir(&remote_path).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ftp_rename(
+    state: State<'_, AppState>,
+    tab_id: String,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    let client = get_ftp_client(&state, &tab_id).await?;
+    client
+        .rename(&old_path, &new_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ftp_delete_file(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+) -> Result<(), String> {
+    let client = get_ftp_client(&state, &tab_id).await?;
+    client
+        .delete_file(&remote_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ftp_delete_dir(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+) -> Result<(), String> {
+    let client = get_ftp_client(&state, &tab_id).await?;
+    client
+        .delete_dir(&remote_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ftp_raw_command(
+    state: State<'_, AppState>,
+    tab_id: String,
+    command: String,
+) -> Result<FtpRawReplyDto, String> {
+    let client = get_ftp_client(&state, &tab_id).await?;
+    let (code, message) = client
+        .raw_command(&command)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(FtpRawReplyDto { code, message })
 }
 
 // =========================================================================
@@ -1583,6 +1989,115 @@ pub fn diff_text_cmd(old_text: String, new_text: String) -> Vec<DiffLine> {
 #[tauri::command]
 pub fn detect_x11() -> X11Environment {
     detect_local_x11()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LaunchRemoteDesktopInput {
+    pub protocol: String,
+    pub host: Option<String>,
+    pub port: u16,
+    pub username: Option<String>,
+    pub domain: Option<String>,
+    pub resolution: Option<String>,
+    pub fullscreen: Option<bool>,
+    pub view_only: Option<bool>,
+    pub xdmcp_mode: Option<String>,
+    pub xdmcp_display: Option<String>,
+    pub dry_run: Option<bool>,
+}
+
+fn parse_xdmcp_mode(mode: Option<&str>) -> XdmcpMode {
+    match mode.unwrap_or("query").to_lowercase().as_str() {
+        "indirect" => XdmcpMode::Indirect,
+        "broadcast" => XdmcpMode::Broadcast,
+        _ => XdmcpMode::Query,
+    }
+}
+
+#[tauri::command]
+pub async fn probe_remote_desktop(
+    protocol: String,
+    host: Option<String>,
+    port: u16,
+    xdmcp_mode: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<RemoteProbeResult, String> {
+    let ms = timeout_ms.unwrap_or(3000);
+    match protocol.to_lowercase().as_str() {
+        "rdp" => {
+            let h = host.ok_or_else(|| "RDP host is required".to_string())?;
+            probe_rdp(&h, port, ms).await.map_err(|e| e.to_string())
+        }
+        "vnc" => {
+            let h = host.ok_or_else(|| "VNC host is required".to_string())?;
+            probe_vnc(&h, port, ms).await.map_err(|e| e.to_string())
+        }
+        "xdmcp" => {
+            let mode = parse_xdmcp_mode(xdmcp_mode.as_deref());
+            probe_xdmcp(host.as_deref(), port, mode, ms)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        other => Err(format!("Unsupported remote desktop protocol: {other}")),
+    }
+}
+
+#[tauri::command]
+pub fn launch_remote_desktop(
+    input: LaunchRemoteDesktopInput,
+) -> Result<LaunchRemoteDesktopResult, String> {
+    let spec = match input.protocol.to_lowercase().as_str() {
+        "rdp" => {
+            let h = input
+                .host
+                .ok_or_else(|| "RDP host is required".to_string())?;
+            build_rdp_command_with_options(&RdpLaunchOptions {
+                host: h,
+                port: input.port,
+                username: input.username,
+                domain: input.domain,
+                resolution: input.resolution,
+                fullscreen: input.fullscreen.unwrap_or(false),
+            })
+            .map_err(|e| e.to_string())?
+        }
+        "vnc" => {
+            let h = input
+                .host
+                .ok_or_else(|| "VNC host is required".to_string())?;
+            build_vnc_command_with_options(&VncLaunchOptions {
+                host: h,
+                port: input.port,
+                view_only: input.view_only.unwrap_or(false),
+            })
+            .map_err(|e| e.to_string())?
+        }
+        "xdmcp" => build_external_xdmcp_command(&XdmcpLaunchOptions {
+            host: input.host,
+            port: input.port,
+            mode: parse_xdmcp_mode(input.xdmcp_mode.as_deref()),
+            display: input.xdmcp_display,
+            resolution: input.resolution,
+        })
+        .map_err(|e| e.to_string())?,
+        other => return Err(format!("Unsupported remote desktop protocol: {other}")),
+    };
+
+    let command_preview = spec.display_preview();
+    if input.dry_run.unwrap_or(false) {
+        return Ok(LaunchRemoteDesktopResult {
+            command_preview,
+            launched: false,
+            message: "Command preview ready".into(),
+        });
+    }
+
+    let message = spawn_external_command(&spec).map_err(|e| e.to_string())?;
+    Ok(LaunchRemoteDesktopResult {
+        command_preview,
+        launched: true,
+        message,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1903,5 +2418,58 @@ mod tests {
         let all = state.store.lock().unwrap().list_sessions().unwrap();
         assert_eq!(all.len(), 2);
         assert!(all.iter().all(|s| s.folder_id.is_none()));
+    }
+
+    #[test]
+    fn saves_and_clones_ftp_telnet_sftp_rsh_vnc_rdp_xdmcp_sessions() {
+        let state = test_state();
+        let dek = state
+            .store
+            .lock()
+            .unwrap()
+            .initialize_vault("ProtoVault#2026")
+            .unwrap();
+        *state.dek.lock().unwrap() = Some(dek);
+
+        let protos = [
+            ("ftp-1", Protocol::Ftp, 21, true),
+            ("tel-1", Protocol::Telnet, 23, false),
+            ("sftp-1", Protocol::Sftp, 22, true),
+            ("rsh-1", Protocol::Rsh, 514, false),
+            ("vnc-1", Protocol::Vnc, 5900, false),
+            ("rdp-1", Protocol::Rdp, 3389, true),
+            ("xdmcp-1", Protocol::Xdmcp, 177, false),
+        ];
+
+        for (id, proto, port, with_secret) in protos {
+            let saved = state
+                .upsert_session_inner(UpsertSessionInput {
+                    id: Some(id.into()),
+                    folder_id: None,
+                    name: format!("Host-{id}"),
+                    protocol: proto,
+                    host: Some("192.0.2.50".into()),
+                    port: Some(port),
+                    username: Some("ops".into()),
+                    jump_host_id: None,
+                    auth_type: if with_secret { AuthType::Password } else { AuthType::None },
+                    ssh_key_id: None,
+                    plaintext_secret: if with_secret { Some("Secret#77".into()) } else { None },
+                    clear_secret: None,
+                    legacy_compat: None,
+                    options_json: Some("{\"xdmcpMode\":\"query\"}".into()),
+                })
+                .unwrap();
+            assert_eq!(saved.protocol, proto);
+            assert_eq!(saved.port, Some(port));
+            assert_eq!(saved.has_secret, with_secret);
+        }
+
+        let listed = state.store.lock().unwrap().list_sessions().unwrap();
+        assert_eq!(listed.len(), 7);
+
+        let cloned_ftp = state.clone_session_inner("ftp-1", None).unwrap();
+        assert_eq!(cloned_ftp.protocol, Protocol::Ftp);
+        assert!(cloned_ftp.has_secret);
     }
 }

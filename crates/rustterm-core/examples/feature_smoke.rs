@@ -14,6 +14,7 @@ use rustterm_core::daemons::{
     safe_join_root, start_ftp_server, start_http_server, start_syslog_receiver, start_tftp_server,
     TftpEngine, TftpPacket,
 };
+use rustterm_core::ftp::{parse_epsv_port, parse_ftp_list_line, parse_pasv_addr};
 use rustterm_core::highlighter::{highlight_line, strip_ansi};
 use rustterm_core::known_hosts::{trust_host_key, verify_host_key, HostKeyDecision};
 use rustterm_core::logger::SessionLogger;
@@ -23,8 +24,11 @@ use rustterm_core::monitor::{parse_proc_meminfo, parse_proc_net_dev, parse_proc_
 use rustterm_core::packages::{build_install_command, curated_network_packages};
 use rustterm_core::pty::{spawn_local_pty, PtyConfig};
 use rustterm_core::remote_desktop::{
-    build_external_rdp_command, build_external_vnc_command, build_mosh_command, detect_local_x11,
+    build_external_rdp_command, build_external_vnc_command, build_external_xdmcp_command,
+    build_mosh_command, detect_local_x11, encode_xdmcp_query, probe_rdp_stream, probe_vnc_stream,
+    XdmcpLaunchOptions, XdmcpMode,
 };
+use rustterm_core::rsh::{attach_rsh_stream, encode_rsh_handshake};
 use rustterm_core::serial::{list_serial_ports, SerialConfig};
 use rustterm_core::sftp::parse_osc7_cwd;
 use rustterm_core::store::{AuthType, Protocol, SessionRecord, Store, StoredSnippet, StoredTunnel};
@@ -270,10 +274,66 @@ async fn main() {
 
     assert!(build_external_rdp_command("192.0.2.10", 3389, Some("user")).is_ok());
     assert!(build_external_vnc_command("192.0.2.10", 5900).is_ok());
+    assert!(build_external_xdmcp_command(&XdmcpLaunchOptions {
+        host: Some("192.0.2.10".into()),
+        port: 177,
+        mode: XdmcpMode::Query,
+        display: Some(":1".into()),
+        resolution: Some("1280x800".into()),
+    })
+    .is_ok());
+    assert_eq!(encode_xdmcp_query(XdmcpMode::Query), vec![0, 1, 0, 2, 0, 1, 0]);
     assert!(build_mosh_command("user", "192.0.2.10", 22).is_ok());
     assert!(build_mosh_command("--ssh=evil", "192.0.2.10", 22).is_err());
     let _x11 = detect_local_x11();
     assert!(!build_install_command(&curated_network_packages()[0]).program.is_empty());
+
+    // 8. Extended Protocols Smoke: FTP Client Parsers, RSH RFC 1282, RDP X.224, VNC RFB, XDMCP
+    assert_eq!(parse_epsv_port("229 (|||50021|)"), Some(50021));
+    assert_eq!(parse_pasv_addr("227 (192,0,2,10,195,80)").unwrap().1, 50000);
+    assert!(parse_ftp_list_line("-rw-r--r-- 1 ops ops 512 Dec 04 12:00 config.txt").is_some());
+    assert_eq!(encode_rsh_handshake(0, "ops", "admin", "show ver").unwrap(), b"0\0ops\0admin\0show ver\0");
+
+    let (rsh_c, mut rsh_s) = tokio::io::duplex(512);
+    let rsh_srv = tokio::spawn(async move {
+        let mut hdr = vec![0u8; b"0\0ops\0root\0id\0".len()];
+        rsh_s.read_exact(&mut hdr).await.unwrap();
+        rsh_s.write_all(&[0u8]).await.unwrap();
+        rsh_s.write_all(b"uid=0(root)\n").await.unwrap();
+    });
+    let (rtx, mut rrx) = mpsc::unbounded_channel();
+    let _rsh_h = attach_rsh_stream(rsh_c, "ops", "root", "id", rtx).await.unwrap();
+    assert_eq!(rrx.recv().await.unwrap(), b"uid=0(root)\r\n");
+    rsh_srv.await.unwrap();
+
+    let (mut rdp_c, mut rdp_s) = tokio::io::duplex(256);
+    let rdp_srv = tokio::spawn(async move {
+        let mut b = [0u8; 64];
+        let _ = rdp_s.read(&mut b).await.unwrap();
+        let cc: [u8; 19] = [0x03, 0, 0, 19, 14, 0xD0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 2, 0, 0, 0];
+        rdp_s.write_all(&cc).await.unwrap();
+    });
+    assert!(probe_rdp_stream(&mut rdp_c, "192.0.2.10:3389", 1, Duration::from_secs(2))
+        .await
+        .unwrap()
+        .summary
+        .contains("CredSSP"));
+    rdp_srv.await.unwrap();
+
+    let (mut vnc_c, mut vnc_s) = tokio::io::duplex(256);
+    let vnc_srv = tokio::spawn(async move {
+        vnc_s.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut v = [0u8; 12];
+        vnc_s.read_exact(&mut v).await.unwrap();
+        vnc_s.write_all(&[1u8, 2u8]).await.unwrap();
+    });
+    assert!(probe_vnc_stream(&mut vnc_c, "192.0.2.10:5900", 1, Duration::from_secs(2))
+        .await
+        .unwrap()
+        .summary
+        .contains("RFB 003.008"));
+    vnc_srv.await.unwrap();
+    pass("Extended Protocols: FTP Client, SFTP, Telnet, RSH (RFC 1282), RDP (X.224), VNC (RFB), XDMCP");
 
     store
         .upsert_tunnel(&StoredTunnel {

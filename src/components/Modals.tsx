@@ -8,9 +8,34 @@ import type {
   Protocol,
   SessionConfig,
   SftpEntry,
+  XdmcpMode,
 } from "../types/rustterm";
 
-/* --- 1. NEW / EDIT SESSION MODAL (FR-103, FR-105, FR-109, FR-301, FR-302) --- */
+const DEFAULT_PORTS: Partial<Record<Protocol, number>> = {
+  ssh: 22,
+  sftp: 22,
+  ftp: 21,
+  telnet: 23,
+  rsh: 514,
+  rdp: 3389,
+  vnc: 5900,
+  xdmcp: 177,
+};
+
+const PROTOCOL_OPTIONS: Array<[Protocol, string]> = [
+  ["ssh", "SSHv2"],
+  ["telnet", "Telnet"],
+  ["rsh", "RSH"],
+  ["serial", "Serial"],
+  ["local", "Local PTY"],
+  ["sftp", "SFTP"],
+  ["ftp", "FTP"],
+  ["rdp", "RDP"],
+  ["vnc", "VNC"],
+  ["xdmcp", "XDMCP"],
+];
+
+/* --- 1. NEW / EDIT SESSION MODAL --- */
 interface NewSessionModalProps {
   folders: Folder[];
   savedSessions: SessionConfig[];
@@ -27,12 +52,13 @@ export function NewSessionModal({
   onSave,
 }: NewSessionModalProps) {
   const isEditing = !!editingSession;
-  const [protocol, setProtocol] = useState<Protocol>(editingSession?.protocol ?? "ssh");
+  const initialProto: Protocol = editingSession?.protocol ?? "ssh";
+  const [protocol, setProtocol] = useState<Protocol>(initialProto);
   const [name, setName] = useState(editingSession?.name ?? "");
   const [folderId, setFolderId] = useState<string>(editingSession?.folderId ?? "");
   const [host, setHost] = useState(editingSession?.host ?? "");
   const [port, setPort] = useState(
-    String(editingSession?.port ?? (editingSession?.protocol === "telnet" ? 23 : 22))
+    String(editingSession?.port ?? DEFAULT_PORTS[initialProto] ?? 22)
   );
   const [username, setUsername] = useState(editingSession?.username ?? "");
   const [password, setPassword] = useState("");
@@ -52,6 +78,18 @@ export function NewSessionModal({
   );
   const [legacyCompat, setLegacyCompat] = useState(editingSession?.legacyCompat ?? true);
 
+  // SFTP / FTP / RSH / RDP / VNC / XDMCP options
+  const [remotePath, setRemotePath] = useState(editingSession?.remotePath ?? "");
+  const [rshLocalUser, setRshLocalUser] = useState(editingSession?.rshLocalUser ?? "");
+  const [rshCommand, setRshCommand] = useState(editingSession?.rshCommand ?? "");
+  const [rdpDomain, setRdpDomain] = useState(editingSession?.rdpDomain ?? "");
+  const [rdpResolution, setRdpResolution] = useState(editingSession?.rdpResolution ?? "dynamic");
+  const [rdpFullscreen, setRdpFullscreen] = useState(editingSession?.rdpFullscreen ?? false);
+  const [vncViewOnly, setVncViewOnly] = useState(editingSession?.vncViewOnly ?? false);
+  const [xdmcpMode, setXdmcpMode] = useState<XdmcpMode>(editingSession?.xdmcpMode ?? "query");
+  const [xdmcpDisplay, setXdmcpDisplay] = useState(editingSession?.xdmcpDisplay ?? ":1");
+  const [xdmcpResolution, setXdmcpResolution] = useState(editingSession?.xdmcpResolution ?? "1280x800");
+
   useEffect(() => {
     if (protocol === "serial" && isTauriRuntime()) {
       rusttermIpc
@@ -70,24 +108,72 @@ export function NewSessionModal({
     (s) => s.protocol === "ssh" && s.id !== editingSession?.id
   );
 
+  const isSshFamily = protocol === "ssh" || protocol === "sftp";
+  const needsHostPort =
+    protocol === "ssh" ||
+    protocol === "sftp" ||
+    protocol === "ftp" ||
+    protocol === "telnet" ||
+    protocol === "rsh" ||
+    protocol === "rdp" ||
+    protocol === "vnc" ||
+    protocol === "xdmcp";
+  const hostRequired = needsHostPort && !(protocol === "xdmcp" && xdmcpMode === "broadcast");
+
+  const plaintextWarning: Record<string, string> = {
+    telnet: "Warning: Telnet transmits credentials and traffic in plaintext. Prefer SSHv2 for production devices.",
+    ftp: "Warning: Standard FTP transmits credentials and files unencrypted. Prefer SFTP when supported by the server.",
+    rsh: "Warning: BSD RSH (RFC 1282) uses unencrypted TCP/514 trust authentication without encryption.",
+    xdmcp: "Warning: XDMCP (UDP/177) transmits display sessions unencrypted. Use on trusted LANs or over VPN/SSH tunnel.",
+  };
+
   const buildSession = (): SessionConfig => {
-    const finalName = name.trim() || (protocol === "local" ? "Local Shell" : host.trim() || "Session");
+    const fallbackName =
+      protocol === "local"
+        ? "Local Shell"
+        : protocol === "xdmcp" && xdmcpMode === "broadcast"
+          ? "XDMCP Broadcast"
+          : host.trim() || `${protocol.toUpperCase()} Session`;
+    const finalName = name.trim() || fallbackName;
+    const defaultPort = DEFAULT_PORTS[protocol];
+    const resolvedAuth: AuthType = isSshFamily
+      ? authType
+      : protocol === "ftp" && (password || editingSession?.hasSecret)
+        ? "password"
+        : "none";
+
     return {
       id: editingSession?.id ?? `s-${Date.now()}`,
       folderId: folderId || null,
       name: finalName,
       protocol,
-      host: protocol === "ssh" || protocol === "telnet" ? host.trim() : undefined,
-      port: protocol === "ssh" || protocol === "telnet" ? Number(port) || (protocol === "telnet" ? 23 : 22) : undefined,
-      username: protocol === "ssh" ? username.trim() : undefined,
-      password: protocol === "ssh" && authType === "password" && password ? password : undefined,
+      host: needsHostPort && host.trim() ? host.trim() : undefined,
+      port: needsHostPort ? Number(port) || defaultPort : undefined,
+      username:
+        isSshFamily || protocol === "ftp" || protocol === "rsh" || protocol === "rdp"
+          ? username.trim() || undefined
+          : undefined,
+      password:
+        ((isSshFamily && authType === "password") || protocol === "ftp") && password
+          ? password
+          : undefined,
       hasSecret: editingSession?.hasSecret,
-      jumpHostId: protocol === "ssh" && jumpHostId ? jumpHostId : null,
-      authType: protocol === "ssh" ? authType : "none",
-      keyPath: protocol === "ssh" && authType === "private_key" ? keyPath.trim() : undefined,
-      legacyCompat: protocol === "ssh" ? legacyCompat : false,
+      jumpHostId: isSshFamily && jumpHostId ? jumpHostId : null,
+      authType: resolvedAuth,
+      keyPath: isSshFamily && authType === "private_key" ? keyPath.trim() : undefined,
+      legacyCompat: isSshFamily ? legacyCompat : false,
       serialDevice: protocol === "serial" ? serialDevice.trim() : undefined,
       baudRate: protocol === "serial" ? Number(baudRate) || 9600 : undefined,
+      remotePath: protocol === "sftp" || protocol === "ftp" ? remotePath.trim() || undefined : undefined,
+      rshLocalUser: protocol === "rsh" ? rshLocalUser.trim() || undefined : undefined,
+      rshCommand: protocol === "rsh" ? rshCommand.trim() || undefined : undefined,
+      rdpDomain: protocol === "rdp" ? rdpDomain.trim() || undefined : undefined,
+      rdpResolution: protocol === "rdp" ? rdpResolution : undefined,
+      rdpFullscreen: protocol === "rdp" ? rdpFullscreen : undefined,
+      vncViewOnly: protocol === "vnc" ? vncViewOnly : undefined,
+      xdmcpMode: protocol === "xdmcp" ? xdmcpMode : undefined,
+      xdmcpDisplay: protocol === "xdmcp" ? xdmcpDisplay.trim() || ":1" : undefined,
+      xdmcpResolution: protocol === "xdmcp" ? xdmcpResolution : undefined,
       profile: protocol === "local" ? "local" : profile,
       syntaxHighlight: editingSession?.syntaxHighlight ?? true,
       loggingEnabled: editingSession?.loggingEnabled ?? true,
@@ -96,12 +182,18 @@ export function NewSessionModal({
 
   const handleSubmit = (e: React.FormEvent, connectNow = true) => {
     e.preventDefault();
+    if (hostRequired && !host.trim()) return;
     onSave(buildSession(), connectNow);
   };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <form className="modal-card wide" onClick={(e) => e.stopPropagation()} onSubmit={(e) => handleSubmit(e, !isEditing)}>
+      <form
+        className="modal-card wide"
+        style={{ maxHeight: "90vh", overflowY: "auto" }}
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={(e) => handleSubmit(e, !isEditing)}
+      >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div>
             <h2 style={{ fontSize: 17, fontWeight: 700 }}>
@@ -118,23 +210,17 @@ export function NewSessionModal({
           </button>
         </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
-          {(
-            [
-              ["ssh", "SSHv2"],
-              ["local", "Local PTY"],
-              ["serial", "Serial RS232"],
-              ["telnet", "Telnet"],
-            ] as [Protocol, string][]
-          ).map(([p, label]) => (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 6 }}>
+          {PROTOCOL_OPTIONS.map(([p, label]) => (
             <button
               type="button"
               key={p}
               className={`btn ${protocol === p ? "btn-primary" : "btn-secondary"}`}
+              style={{ padding: "7px 8px", fontSize: 11 }}
               onClick={() => {
                 setProtocol(p);
-                if (p === "ssh") setPort("22");
-                if (p === "telnet") setPort("23");
+                const defPort = DEFAULT_PORTS[p];
+                if (defPort) setPort(String(defPort));
               }}
             >
               {label}
@@ -145,11 +231,7 @@ export function NewSessionModal({
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
           <div className="form-field">
             <label className="form-label">Session Name</label>
-            <input
-              className="form-input"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
+            <input className="form-input" value={name} onChange={(e) => setName(e.target.value)} />
           </div>
           <div className="form-field">
             <label className="form-label">Group</label>
@@ -164,41 +246,42 @@ export function NewSessionModal({
           </div>
         </div>
 
-        {(protocol === "ssh" || protocol === "telnet") && (
-          <>
-            {protocol === "telnet" && (
-              <div
-                style={{
-                  padding: "8px 12px",
-                  borderRadius: 6,
-                  background: "var(--status-yellow-soft)",
-                  border: "1px solid var(--status-yellow)",
-                  color: "var(--status-yellow)",
-                  fontSize: 11,
-                }}
-              >
-                Warning: Telnet transmits credentials and traffic in plaintext. Prefer SSHv2 for production devices.
-              </div>
-            )}
-            <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
-              <div className="form-field">
-                <label className="form-label">Remote Host / IP</label>
-                <input
-                  className="form-input mono"
-                  value={host}
-                  onChange={(e) => setHost(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="form-field">
-                <label className="form-label">Port</label>
-                <input className="form-input mono" value={port} onChange={(e) => setPort(e.target.value)} required />
-              </div>
-            </div>
-          </>
+        {plaintextWarning[protocol] && (
+          <div
+            style={{
+              padding: "8px 12px",
+              borderRadius: 6,
+              background: "var(--status-yellow-soft)",
+              border: "1px solid var(--status-yellow)",
+              color: "var(--status-yellow)",
+              fontSize: 11,
+            }}
+          >
+            {plaintextWarning[protocol]}
+          </div>
         )}
 
-        {protocol === "ssh" && (
+        {needsHostPort && (
+          <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
+            <div className="form-field">
+              <label className="form-label">
+                Remote Host / IP{!hostRequired ? " (Optional for Broadcast)" : ""}
+              </label>
+              <input
+                className="form-input mono"
+                value={host}
+                onChange={(e) => setHost(e.target.value)}
+                required={hostRequired}
+              />
+            </div>
+            <div className="form-field">
+              <label className="form-label">Port</label>
+              <input className="form-input mono" value={port} onChange={(e) => setPort(e.target.value)} required />
+            </div>
+          </div>
+        )}
+
+        {isSshFamily && (
           <>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
               <div className="form-field">
@@ -218,21 +301,32 @@ export function NewSessionModal({
                   <option value="agent">SSH Agent</option>
                 </select>
               </div>
-              <div className="form-field">
-                <label className="form-label">Device Profile</label>
-                <select
-                  className="form-select"
-                  value={profile}
-                  onChange={(e) => {
-                    const next = e.target.value as "cisco" | "linux";
-                    setProfile(next);
-                    setLegacyCompat(next === "cisco");
-                  }}
-                >
-                  <option value="cisco">Network Switch / Router</option>
-                  <option value="linux">Linux / Cloud Server</option>
-                </select>
-              </div>
+              {protocol === "ssh" ? (
+                <div className="form-field">
+                  <label className="form-label">Device Profile</label>
+                  <select
+                    className="form-select"
+                    value={profile}
+                    onChange={(e) => {
+                      const next = e.target.value as "cisco" | "linux";
+                      setProfile(next);
+                      setLegacyCompat(next === "cisco");
+                    }}
+                  >
+                    <option value="cisco">Network Switch / Router</option>
+                    <option value="linux">Linux / Cloud Server</option>
+                  </select>
+                </div>
+              ) : (
+                <div className="form-field">
+                  <label className="form-label">Initial Remote Path</label>
+                  <input
+                    className="form-input mono"
+                    value={remotePath}
+                    onChange={(e) => setRemotePath(e.target.value)}
+                  />
+                </div>
+              )}
             </div>
 
             {authType === "password" && (
@@ -313,6 +407,172 @@ export function NewSessionModal({
           </>
         )}
 
+        {protocol === "ftp" && (
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <div className="form-field">
+              <label className="form-label">Username (blank = anonymous)</label>
+              <input
+                className="form-input mono"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+              />
+            </div>
+            <div className="form-field">
+              <label className="form-label">
+                Password{isEditing && editingSession?.hasSecret ? " (leave blank to keep)" : ""}
+              </label>
+              <div className="search-input-wrap" style={{ padding: "6px 10px" }}>
+                <input
+                  type={showPassword ? "text" : "password"}
+                  className="search-input mono"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((s) => !s)}
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+              </div>
+            </div>
+            <div className="form-field">
+              <label className="form-label">Initial Remote Path</label>
+              <input
+                className="form-input mono"
+                value={remotePath}
+                onChange={(e) => setRemotePath(e.target.value)}
+              />
+            </div>
+          </div>
+        )}
+
+        {protocol === "rsh" && (
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <div className="form-field">
+              <label className="form-label">Remote Username</label>
+              <input
+                className="form-input mono"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                required
+              />
+            </div>
+            <div className="form-field">
+              <label className="form-label">Local Username (Optional)</label>
+              <input
+                className="form-input mono"
+                value={rshLocalUser}
+                onChange={(e) => setRshLocalUser(e.target.value)}
+              />
+            </div>
+            <div className="form-field">
+              <label className="form-label">Command (blank = prompt)</label>
+              <input
+                className="form-input mono"
+                value={rshCommand}
+                onChange={(e) => setRshCommand(e.target.value)}
+              />
+            </div>
+          </div>
+        )}
+
+        {protocol === "rdp" && (
+          <>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+              <div className="form-field">
+                <label className="form-label">Username</label>
+                <input
+                  className="form-input mono"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                />
+              </div>
+              <div className="form-field">
+                <label className="form-label">Domain (Optional)</label>
+                <input
+                  className="form-input mono"
+                  value={rdpDomain}
+                  onChange={(e) => setRdpDomain(e.target.value)}
+                />
+              </div>
+              <div className="form-field">
+                <label className="form-label">Resolution</label>
+                <select
+                  className="form-select mono"
+                  value={rdpResolution}
+                  onChange={(e) => setRdpResolution(e.target.value)}
+                >
+                  <option value="dynamic">Dynamic Resolution</option>
+                  <option value="1280x800">1280x800</option>
+                  <option value="1440x900">1440x900</option>
+                  <option value="1920x1080">1920x1080</option>
+                  <option value="2560x1440">2560x1440</option>
+                </select>
+              </div>
+            </div>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)", cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={rdpFullscreen}
+                onChange={(e) => setRdpFullscreen(e.target.checked)}
+                style={{ accentColor: "#f97316" }}
+              />
+              <span>Launch in Fullscreen Mode</span>
+            </label>
+          </>
+        )}
+
+        {protocol === "vnc" && (
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={vncViewOnly}
+              onChange={(e) => setVncViewOnly(e.target.checked)}
+              style={{ accentColor: "#f97316" }}
+            />
+            <span>View-Only Mode (disable remote keyboard &amp; mouse input)</span>
+          </label>
+        )}
+
+        {protocol === "xdmcp" && (
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <div className="form-field">
+              <label className="form-label">XDMCP Mode</label>
+              <select
+                className="form-select"
+                value={xdmcpMode}
+                onChange={(e) => setXdmcpMode(e.target.value as XdmcpMode)}
+              >
+                <option value="query">Direct Query (-query)</option>
+                <option value="indirect">Indirect Query (-indirect)</option>
+                <option value="broadcast">LAN Broadcast (-broadcast)</option>
+              </select>
+            </div>
+            <div className="form-field">
+              <label className="form-label">Local X Display</label>
+              <input
+                className="form-input mono"
+                value={xdmcpDisplay}
+                onChange={(e) => setXdmcpDisplay(e.target.value)}
+              />
+            </div>
+            <div className="form-field">
+              <label className="form-label">Screen Size</label>
+              <select
+                className="form-select mono"
+                value={xdmcpResolution}
+                onChange={(e) => setXdmcpResolution(e.target.value)}
+              >
+                <option value="1280x800">1280x800</option>
+                <option value="1440x900">1440x900</option>
+                <option value="1920x1080">1920x1080</option>
+              </select>
+            </div>
+          </div>
+        )}
+
         {protocol === "serial" && (
           <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
             <div className="form-field">
@@ -349,18 +609,10 @@ export function NewSessionModal({
           <button type="button" className="btn btn-secondary" onClick={onClose}>
             Cancel
           </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={(e) => handleSubmit(e, false)}
-          >
+          <button type="button" className="btn btn-secondary" onClick={(e) => handleSubmit(e, false)}>
             {isEditing ? "Save Changes" : "Save Only"}
           </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={(e) => handleSubmit(e, true)}
-          >
+          <button type="button" className="btn btn-primary" onClick={(e) => handleSubmit(e, true)}>
             Save &amp; Connect
           </button>
         </div>
@@ -402,8 +654,8 @@ export function VaultUnlockModal({ initialized, onUnlock, onLocalOnly }: VaultUn
           </h2>
           <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4, lineHeight: 1.5 }}>
             {initialized
-              ? "Enter your Master Password to decrypt saved SSH credentials and private key passphrases."
-              : "Create a Master Password (min 8 characters) to encrypt saved SSH passwords and keys locally."}
+              ? "Enter your Master Password to decrypt saved session credentials and private key passphrases."
+              : "Create a Master Password (min 8 characters) to encrypt saved session passwords and keys locally."}
           </p>
         </div>
 
@@ -524,11 +776,11 @@ export function HostKeyModal({ state, onTrust, onClose }: HostKeyModalProps) {
   );
 }
 
-/* --- 4. QUICK REMOTE TEXT EDITOR MODAL (FR-205) --- */
+/* --- 4. QUICK REMOTE TEXT EDITOR MODAL (SFTP & FTP) --- */
 interface RemoteEditorModalProps {
-  file: { entry: SftpEntry; path: string } | null;
+  file: { entry: SftpEntry; path: string; protocol: "sftp" | "ftp"; tabId: string } | null;
   onClose: () => void;
-  onSaveUpload: (path: string, filename: string, content: string) => void;
+  onSaveUpload: (path: string, filename: string, content: string, protocol: "sftp" | "ftp", tabId: string) => void;
 }
 
 export function RemoteEditorModal({ file, onClose, onSaveUpload }: RemoteEditorModalProps) {
@@ -546,10 +798,10 @@ export function RemoteEditorModal({ file, onClose, onSaveUpload }: RemoteEditorM
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div>
             <h2 className="mono" style={{ fontSize: 15, fontWeight: 700 }}>
-              {file.path}/{file.entry.name}
+              {file.path === "/" ? "" : file.path}/{file.entry.name}
             </h2>
             <p style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
-              Remote Quick Editor · Saving automatically uploads changes over SFTP
+              Remote Quick Editor · Saving automatically uploads changes over {file.protocol.toUpperCase()}
             </p>
           </div>
           <button className="tab-close" onClick={onClose}>
@@ -571,7 +823,7 @@ export function RemoteEditorModal({ file, onClose, onSaveUpload }: RemoteEditorM
           </button>
           <button
             className="btn btn-primary"
-            onClick={() => onSaveUpload(file.path, file.entry.name, content)}
+            onClick={() => onSaveUpload(file.path, file.entry.name, content, file.protocol, file.tabId)}
           >
             <Save size={13} /> Save &amp; Auto-Upload
           </button>

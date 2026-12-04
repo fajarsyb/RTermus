@@ -3,6 +3,7 @@
 pub mod crypto;
 pub mod customizer;
 pub mod daemons;
+pub mod ftp;
 pub mod highlighter;
 pub mod known_hosts;
 pub mod logger;
@@ -13,6 +14,7 @@ pub mod packages;
 pub mod platform;
 pub mod pty;
 pub mod remote_desktop;
+pub mod rsh;
 pub mod serial;
 pub mod sftp;
 pub mod ssh;

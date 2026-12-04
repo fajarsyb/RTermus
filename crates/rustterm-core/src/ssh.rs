@@ -487,14 +487,21 @@ async fn authenticate_session(
     }
 }
 
-/// Establishes a direct or multi-hop (Jump Host) SSHv2 session, opens an interactive PTY shell,
-/// and spawns an isolated tokio task for bidirectional I/O.
-pub async fn connect_ssh(
-    params: SshConnectParams,
+/// Authenticates a direct or multi-hop (Jump Host) SSHv2 transport session without
+/// opening a PTY/shell channel (shared by interactive SSH and standalone SFTP).
+async fn establish_ssh_transport(
+    params: &SshConnectParams,
     store: Arc<Mutex<Store>>,
     trust_rx: mpsc::UnboundedReceiver<bool>,
     events: mpsc::UnboundedSender<SshEvent>,
-) -> Result<SshHandle, SshError> {
+) -> Result<
+    (
+        Handle<RustTermSshHandler>,
+        Vec<Handle<RustTermSshHandler>>,
+        RemoteForwardTable,
+    ),
+    SshError,
+> {
     params.validate()?;
 
     let shared_trust_rx = Arc::new(tokio::sync::Mutex::new(trust_rx));
@@ -578,6 +585,59 @@ pub async fn connect_ssh(
     };
 
     authenticate_session(&mut session, &params.username, &params.auth).await?;
+    Ok((session, jump_handles, remote_forwards))
+}
+
+/// Establishes an SSHv2 transport session dedicated to SFTP (does not request a PTY/shell),
+/// allowing connections to `ForceCommand internal-sftp` / SFTP-only accounts as well as standard hosts.
+pub async fn connect_ssh_sftp_only(
+    params: SshConnectParams,
+    store: Arc<Mutex<Store>>,
+    trust_rx: mpsc::UnboundedReceiver<bool>,
+    events: mpsc::UnboundedSender<SshEvent>,
+) -> Result<SshHandle, SshError> {
+    let (session, jump_handles, remote_forwards) =
+        establish_ssh_transport(&params, store, trust_rx, events.clone()).await?;
+
+    let _ = events.send(SshEvent::Connected {
+        host_port: params.host_port(),
+    });
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let session_arc = Arc::new(RwLock::new(session));
+    let session_for_close = Arc::clone(&session_arc);
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            if matches!(cmd, SshCommand::Disconnect) {
+                let _ = session_for_close
+                    .write()
+                    .await
+                    .disconnect(russh::Disconnect::ByApplication, "closed", "en")
+                    .await;
+                break;
+            }
+        }
+    });
+
+    Ok(SshHandle {
+        cmd_tx,
+        session_handle: session_arc,
+        remote_forwards,
+        _jump_handles: jump_handles,
+    })
+}
+
+/// Establishes a direct or multi-hop (Jump Host) SSHv2 session, opens an interactive PTY shell,
+/// and spawns an isolated tokio task for bidirectional I/O.
+pub async fn connect_ssh(
+    params: SshConnectParams,
+    store: Arc<Mutex<Store>>,
+    trust_rx: mpsc::UnboundedReceiver<bool>,
+    events: mpsc::UnboundedSender<SshEvent>,
+) -> Result<SshHandle, SshError> {
+    let (session, jump_handles, remote_forwards) =
+        establish_ssh_transport(&params, store, trust_rx, events.clone()).await?;
 
     let mut channel = session
         .channel_open_session()

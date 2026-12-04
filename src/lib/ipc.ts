@@ -88,6 +88,30 @@ export interface X11EnvDto {
   extensions: string[];
 }
 
+export interface OpenFileTabResponseDto {
+  tab_id: string;
+  initial_path: string;
+}
+
+export interface FtpRawReplyDto {
+  code: number;
+  message: string;
+}
+
+export interface RemoteProbeResultDto {
+  protocol: string;
+  reachable: boolean;
+  rtt_ms: number;
+  summary: string;
+  details: string[];
+}
+
+export interface LaunchRemoteDesktopResultDto {
+  command_preview: string;
+  launched: boolean;
+  message: string;
+}
+
 export interface KnownHostDto {
   jump_chain_hash: string;
   host_port: string;
@@ -235,6 +259,36 @@ export const rusttermIpc = {
     syntax_highlight?: boolean;
     logging_enabled?: boolean;
   }) => invoke<string>("open_ssh_tab", { input }),
+  openSftpTab: (input: {
+    tab_id?: string;
+    host: string;
+    port: number;
+    username: string;
+    password?: string;
+    private_key_path?: string;
+    private_key_passphrase?: string;
+    use_agent?: boolean;
+    saved_session_id?: string;
+    legacy_compat?: boolean;
+  }) => invoke<OpenFileTabResponseDto>("open_sftp_tab", { input }),
+  openFtpTab: (input: {
+    tab_id?: string;
+    host: string;
+    port: number;
+    username?: string;
+    password?: string;
+    saved_session_id?: string;
+  }) => invoke<OpenFileTabResponseDto>("open_ftp_tab", { input }),
+  openRshTab: (input: {
+    tab_id?: string;
+    host: string;
+    port: number;
+    local_user?: string;
+    remote_user: string;
+    command?: string;
+    syntax_highlight?: boolean;
+    logging_enabled?: boolean;
+  }) => invoke<string>("open_rsh_tab", { input }),
   respondHostKey: (tabId: string, trust: boolean) =>
     invoke<boolean>("respond_host_key", { tabId, trust }),
   listSerialPorts: () => invoke<SerialPortInfoDto[]>("list_serial_ports"),
@@ -255,6 +309,7 @@ export const rusttermIpc = {
     host: string;
     port: number;
     syntaxHighlight?: boolean;
+    loggingEnabled?: boolean;
   }) => invoke<string>("open_telnet_tab", opts),
   tabWrite: (tabId: string, data: string) =>
     invoke<void>("tab_write", { tabId, data }),
@@ -284,6 +339,27 @@ export const rusttermIpc = {
     invoke<void>("sftp_delete_dir", { tabId, remotePath }),
   sftpChmod: (tabId: string, remotePath: string, mode: number) =>
     invoke<void>("sftp_chmod", { tabId, remotePath, mode }),
+
+  // FTP Client
+  ftpListDir: (tabId: string, path: string) =>
+    invoke<Array<{ name: string; is_dir: boolean; size: number; permissions: string; mode: number }>>(
+      "ftp_list_dir",
+      { tabId, path }
+    ),
+  ftpReadText: (tabId: string, remotePath: string) =>
+    invoke<string>("ftp_read_text", { tabId, remotePath }),
+  ftpWriteText: (tabId: string, remotePath: string, content: string) =>
+    invoke<void>("ftp_write_text", { tabId, remotePath, content }),
+  ftpMkdir: (tabId: string, remotePath: string) =>
+    invoke<void>("ftp_mkdir", { tabId, remotePath }),
+  ftpRename: (tabId: string, oldPath: string, newPath: string) =>
+    invoke<void>("ftp_rename", { tabId, oldPath, newPath }),
+  ftpDeleteFile: (tabId: string, remotePath: string) =>
+    invoke<void>("ftp_delete_file", { tabId, remotePath }),
+  ftpDeleteDir: (tabId: string, remotePath: string) =>
+    invoke<void>("ftp_delete_dir", { tabId, remotePath }),
+  ftpRawCommand: (tabId: string, command: string) =>
+    invoke<FtpRawReplyDto>("ftp_raw_command", { tabId, command }),
 
   // Tunnels & Snippets
   listTunnels: () => invoke<StoredTunnelDto[]>("list_tunnels"),
@@ -317,6 +393,33 @@ export const rusttermIpc = {
   diffText: (oldText: string, newText: string) =>
     invoke<DiffLineDto[]>("diff_text_cmd", { oldText, newText }),
   detectX11: () => invoke<X11EnvDto>("detect_x11"),
+  probeRemoteDesktop: (opts: {
+    protocol: "rdp" | "vnc" | "xdmcp";
+    host?: string;
+    port: number;
+    xdmcpMode?: "query" | "indirect" | "broadcast";
+    timeoutMs?: number;
+  }) =>
+    invoke<RemoteProbeResultDto>("probe_remote_desktop", {
+      protocol: opts.protocol,
+      host: opts.host ?? null,
+      port: opts.port,
+      xdmcpMode: opts.xdmcpMode ?? null,
+      timeoutMs: opts.timeoutMs ?? 3000,
+    }),
+  launchRemoteDesktop: (input: {
+    protocol: "rdp" | "vnc" | "xdmcp";
+    host?: string;
+    port: number;
+    username?: string;
+    domain?: string;
+    resolution?: string;
+    fullscreen?: boolean;
+    view_only?: boolean;
+    xdmcp_mode?: "query" | "indirect" | "broadcast";
+    xdmcp_display?: string;
+    dry_run?: boolean;
+  }) => invoke<LaunchRemoteDesktopResultDto>("launch_remote_desktop", { input }),
   listPackages: () => invoke<PackageCatalogItemDto[]>("list_packages"),
   exportProfileBundle: (profileName: string, passphrase: string, stripSecrets: boolean) =>
     invoke<string>("export_profile_bundle", { profileName, passphrase, stripSecrets }),
