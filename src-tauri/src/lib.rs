@@ -57,7 +57,10 @@ pub fn run() {
             commands::sftp_read_text,
             commands::sftp_write_text,
             commands::sftp_mkdir,
+            commands::sftp_rename,
             commands::sftp_delete_file,
+            commands::sftp_delete_dir,
+            commands::sftp_chmod,
             // Phase 3: Serial, Telnet, Tunnels, Snippets
             commands::list_serial_ports,
             commands::open_serial_tab,

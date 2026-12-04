@@ -7,7 +7,7 @@ use aes_gcm::{
 use argon2::Argon2;
 use rand::{rngs::OsRng, RngCore};
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const NONCE_LEN: usize = 12;
 const SALT_LEN: usize = 16;
@@ -51,20 +51,20 @@ pub fn generate_salt() -> [u8; SALT_LEN] {
 }
 
 pub fn generate_dek() -> DataEncryptionKey {
-    let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
-    DataEncryptionKey(key)
+    let mut dek = DataEncryptionKey([0u8; 32]);
+    OsRng.fill_bytes(&mut dek.0);
+    dek
 }
 
 pub fn derive_master_key(password: &str, salt: &[u8; SALT_LEN]) -> Result<MasterKey, VaultError> {
     if password.is_empty() {
         return Err(VaultError::InvalidMasterPassword);
     }
-    let mut out = [0u8; 32];
+    let mut mk = MasterKey([0u8; 32]);
     Argon2::default()
-        .hash_password_into(password.as_bytes(), salt, &mut out)
+        .hash_password_into(password.as_bytes(), salt, &mut mk.0)
         .map_err(|e| VaultError::CryptoFailure(e.to_string()))?;
-    Ok(MasterKey(out))
+    Ok(mk)
 }
 
 fn aes_encrypt(raw_key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
@@ -105,18 +105,21 @@ pub fn unwrap_dek(kek: &MasterKey, wrapped_blob: &[u8]) -> Result<DataEncryption
         plain.zeroize();
         return Err(VaultError::InvalidMasterPassword);
     }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&plain);
+    let mut dek = DataEncryptionKey([0u8; 32]);
+    dek.0.copy_from_slice(&plain);
     plain.zeroize();
-    Ok(DataEncryptionKey(out))
+    Ok(dek)
 }
 
 pub fn encrypt_secret(dek: &DataEncryptionKey, plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
     aes_encrypt(dek.as_bytes(), plaintext)
 }
 
-pub fn decrypt_secret(dek: &DataEncryptionKey, blob: &[u8]) -> Result<Vec<u8>, VaultError> {
-    aes_decrypt(dek.as_bytes(), blob)
+pub fn decrypt_secret(
+    dek: &DataEncryptionKey,
+    blob: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    aes_decrypt(dek.as_bytes(), blob).map(Zeroizing::new)
 }
 
 /// Portable encrypted bundle format (`RTB1 || 16-byte salt || 12-byte nonce || ciphertext`)
@@ -132,7 +135,10 @@ pub fn encrypt_export_bundle(passphrase: &str, payload: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 
-pub fn decrypt_export_bundle(passphrase: &str, bundle: &[u8]) -> Result<Vec<u8>, VaultError> {
+pub fn decrypt_export_bundle(
+    passphrase: &str,
+    bundle: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     if bundle.len() < EXPORT_MAGIC.len() + SALT_LEN + NONCE_LEN + 16 {
         return Err(VaultError::InvalidBundleFormat);
     }
@@ -142,7 +148,7 @@ pub fn decrypt_export_bundle(passphrase: &str, bundle: &[u8]) -> Result<Vec<u8>,
     let mut salt = [0u8; SALT_LEN];
     salt.copy_from_slice(&bundle[4..4 + SALT_LEN]);
     let kek = derive_master_key(passphrase, &salt)?;
-    aes_decrypt(kek.as_bytes(), &bundle[4 + SALT_LEN..])
+    aes_decrypt(kek.as_bytes(), &bundle[4 + SALT_LEN..]).map(Zeroizing::new)
 }
 
 #[cfg(test)]
@@ -160,7 +166,7 @@ mod tests {
         let blob = encrypt_secret(&unwrapped, b"ssh-password-123").unwrap();
         assert_ne!(&blob, b"ssh-password-123");
         let plain = decrypt_secret(&dek, &blob).unwrap();
-        assert_eq!(plain, b"ssh-password-123");
+        assert_eq!(&*plain, b"ssh-password-123");
     }
 
     #[test]
@@ -177,7 +183,7 @@ mod tests {
 
         let recovered_dek = unwrap_dek(&kek2, &wrapped2).unwrap();
         assert_eq!(
-            decrypt_secret(&recovered_dek, &secret_blob).unwrap(),
+            &*decrypt_secret(&recovered_dek, &secret_blob).unwrap(),
             b"cisco-enable-secret"
         );
     }
@@ -216,7 +222,7 @@ mod tests {
         let payload = br#"{"sessions": [{"name": "SW-Core-01"}]}"#;
         let bundle = encrypt_export_bundle("team-export-2026", payload).unwrap();
         assert_eq!(
-            decrypt_export_bundle("team-export-2026", &bundle).unwrap(),
+            &*decrypt_export_bundle("team-export-2026", &bundle).unwrap(),
             payload
         );
         assert!(matches!(

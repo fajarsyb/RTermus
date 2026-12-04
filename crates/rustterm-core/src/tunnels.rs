@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::ssh::SshHandle;
+use crate::ssh::{RemoteForwardTable, SharedSshClientHandle, SshHandle};
 
 #[derive(Debug, Error)]
 pub enum TunnelError {
@@ -127,7 +127,7 @@ pub async fn start_local_tunnel(
 }
 
 pub async fn start_local_tunnel_raw(
-    handle: std::sync::Arc<tokio::sync::Mutex<russh::client::Handle<crate::ssh::RustTermSshHandler>>>,
+    handle: SharedSshClientHandle,
     local_bind: &str,
     remote_host: String,
     remote_port: u16,
@@ -153,7 +153,7 @@ pub async fn start_local_tunnel_raw(
                     let rhost = remote_host.clone();
                     tokio::spawn(async move {
                         let ch_res = {
-                            let guard = h.lock().await;
+                            let guard = h.read().await;
                             guard.channel_open_direct_tcpip(rhost, u32::from(remote_port), peer.ip().to_string(), u32::from(peer.port())).await
                         };
                         if let Ok(ch) = ch_res {
@@ -181,7 +181,7 @@ pub async fn start_dynamic_socks5_tunnel(
 }
 
 pub async fn start_dynamic_socks5_raw(
-    handle: std::sync::Arc<tokio::sync::Mutex<russh::client::Handle<crate::ssh::RustTermSshHandler>>>,
+    handle: SharedSshClientHandle,
     local_bind: &str,
 ) -> Result<RunningTunnel, TunnelError> {
     let listener = TcpListener::bind(local_bind)
@@ -219,7 +219,7 @@ pub async fn start_dynamic_socks5_raw(
 async fn serve_socks5_client(
     mut client: TcpStream,
     peer: SocketAddr,
-    ssh: std::sync::Arc<tokio::sync::Mutex<russh::client::Handle<crate::ssh::RustTermSshHandler>>>,
+    ssh: SharedSshClientHandle,
 ) -> Result<(), TunnelError> {
     let mut greet = [0u8; 257];
     let n = client
@@ -243,7 +243,7 @@ async fn serve_socks5_client(
     let target = parse_socks5_connect_request(&req[..rn])?;
 
     let ch = {
-        let guard = ssh.lock().await;
+        let guard = ssh.read().await;
         guard
             .channel_open_direct_tcpip(
                 target.host,
@@ -266,25 +266,59 @@ async fn serve_socks5_client(
     Ok(())
 }
 
-/// Requests a Remote (`-R`) port forward on the remote SSH server.
+/// Requests a Remote (`-R`) port forward on the remote SSH server and registers `local_target`
+/// in the SSH handler's routing table so incoming `forwarded-tcpip` channels bridge directly.
 pub async fn start_remote_tunnel(
     ssh: &SshHandle,
     remote_bind: &str,
     remote_port: u16,
+    local_target: String,
 ) -> Result<RunningTunnel, TunnelError> {
-    let handle = ssh.raw_handle();
-    handle
-        .lock()
-        .await
-        .tcpip_forward(remote_bind.to_string(), u32::from(remote_port))
-        .await
-        .map_err(|e| TunnelError::SshFailed(e.to_string()))?;
+    start_remote_tunnel_raw(
+        ssh.raw_handle(),
+        ssh.remote_forwards(),
+        remote_bind,
+        remote_port,
+        local_target,
+    )
+    .await
+}
+
+pub async fn start_remote_tunnel_raw(
+    handle: SharedSshClientHandle,
+    remote_forwards: RemoteForwardTable,
+    remote_bind: &str,
+    remote_port: u16,
+    local_target: String,
+) -> Result<RunningTunnel, TunnelError> {
+    let bound_port = {
+        let mut guard = handle.write().await;
+        guard
+            .tcpip_forward(remote_bind.to_string(), u32::from(remote_port))
+            .await
+            .map_err(|e| TunnelError::SshFailed(e.to_string()))?
+    };
+    let effective_port = if bound_port == 0 {
+        u32::from(remote_port)
+    } else {
+        bound_port
+    };
+    if let Ok(mut table) = remote_forwards.lock() {
+        table.insert(effective_port, local_target);
+    }
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let rbind = remote_bind.to_string();
     tokio::spawn(async move {
-        let _ = stop_rx.changed().await;
-        let _ = handle.lock().await.cancel_tcpip_forward(rbind, u32::from(remote_port)).await;
+        while stop_rx.changed().await.is_ok() {
+            if *stop_rx.borrow() {
+                if let Ok(mut table) = remote_forwards.lock() {
+                    table.remove(&effective_port);
+                }
+                let _ = handle.write().await.cancel_tcpip_forward(rbind, effective_port).await;
+                break;
+            }
+        }
     });
 
     Ok(RunningTunnel {

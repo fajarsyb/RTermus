@@ -352,7 +352,7 @@ impl Store {
         let kek = derive_master_key(master_password, &salt)?;
         let dek = unwrap_dek(&kek, &wrapped_dek)?;
         let check = crate::crypto::decrypt_secret(&dek, &verifier)?;
-        if check != b"RUSTTERM_VAULT_V1" {
+        if &*check != b"RUSTTERM_VAULT_V1" {
             return Err(StoreError::Vault(VaultError::InvalidMasterPassword));
         }
         Ok(dek)
@@ -459,11 +459,27 @@ impl Store {
             name: name.to_string(),
             sort_order,
         };
+        self.upsert_folder(&folder)?;
+        Ok(folder)
+    }
+
+    pub fn upsert_folder(&self, folder: &Folder) -> Result<(), StoreError> {
+        if let Some(ref pid) = folder.parent_id {
+            if pid == &folder.id {
+                return Err(StoreError::InvalidFolderHierarchy(
+                    "folder cannot be its own parent".into(),
+                ));
+            }
+        }
         self.conn.execute(
-            "INSERT INTO folders (id, parent_id, name, sort_order) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO folders (id, parent_id, name, sort_order) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                parent_id = excluded.parent_id,
+                name = excluded.name,
+                sort_order = excluded.sort_order",
             params![folder.id, folder.parent_id, folder.name, folder.sort_order],
         )?;
-        Ok(folder)
+        Ok(())
     }
 
     pub fn list_folders(&self) -> Result<Vec<Folder>, StoreError> {
@@ -528,6 +544,26 @@ impl Store {
                 return Err(StoreError::InvalidFolderHierarchy(
                     "session cannot use itself as jump host".into(),
                 ));
+            }
+            // Walk jump-host ancestors to prevent multi-hop cycles (A -> B -> A)
+            let mut cur = Some(jid.clone());
+            let mut hops = 0usize;
+            while let Some(cid) = cur {
+                if cid == s.id || hops > 32 {
+                    return Err(StoreError::InvalidFolderHierarchy(
+                        "circular jump-host chain detected".into(),
+                    ));
+                }
+                hops += 1;
+                cur = self
+                    .conn
+                    .query_row(
+                        "SELECT jump_host_id FROM sessions WHERE id = ?1",
+                        params![cid],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten();
             }
         }
         self.conn.execute(
@@ -812,7 +848,7 @@ mod tests {
         store.rotate_master_password(&dek, "RotatedPass!2").unwrap();
         assert!(store.unlock_vault("MasterPass!1").is_err());
         let dek2 = store.unlock_vault("RotatedPass!2").unwrap();
-        assert_eq!(crate::crypto::decrypt_secret(&dek2, &secret).unwrap(), b"router-pw");
+        assert_eq!(&*crate::crypto::decrypt_secret(&dek2, &secret).unwrap(), b"router-pw");
     }
 
     #[test]

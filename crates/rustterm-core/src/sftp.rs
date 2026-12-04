@@ -55,12 +55,12 @@ impl SftpClient {
         Self::open_from_raw(ssh.raw_handle()).await
     }
 
-    /// Opens an SFTP subsystem channel from a cloned raw `russh` session handle.
+    /// Opens an SFTP subsystem channel from a cloned raw `russh` session handle (read lock, non-blocking for sibling tunnels).
     pub async fn open_from_raw(
-        handle: Arc<tokio::sync::Mutex<russh::client::Handle<crate::ssh::RustTermSshHandler>>>,
+        handle: crate::ssh::SharedSshClientHandle,
     ) -> Result<Self, SftpError> {
         let channel = handle
-            .lock()
+            .read()
             .await
             .channel_open_session()
             .await

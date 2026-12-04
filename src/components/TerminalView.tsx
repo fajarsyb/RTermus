@@ -14,6 +14,8 @@ import {
 interface TerminalViewProps {
   tab: TerminalTab;
   syntaxHighlight: boolean;
+  multiExec?: boolean;
+  multiExecTargetIds?: string[];
   externalCommand?: { seq: number; command: string } | null;
   onCwdChange?: (tabId: string, newCwd: string) => void;
   onCommandSubmitted?: (tabId: string, command: string) => void;
@@ -22,6 +24,8 @@ interface TerminalViewProps {
 export function TerminalView({
   tab,
   syntaxHighlight,
+  multiExec = false,
+  multiExecTargetIds = [],
   externalCommand,
   onCwdChange,
   onCommandSubmitted,
@@ -31,9 +35,13 @@ export function TerminalView({
   const lineBufRef = useRef<string>("");
   const tabRef = useRef(tab);
   const highlightRef = useRef(syntaxHighlight);
+  const multiExecRef = useRef(multiExec);
+  const multiTargetsRef = useRef(multiExecTargetIds);
 
   tabRef.current = tab;
   highlightRef.current = syntaxHighlight;
+  multiExecRef.current = multiExec;
+  multiTargetsRef.current = multiExecTargetIds;
 
   const runMockCommand = (rawCmd: string, echo = false) => {
     const term = termRef.current;
@@ -61,6 +69,8 @@ export function TerminalView({
     if (!el) return;
 
     const native = isTauriRuntime();
+    let cancelled = false;
+    let unlistenOutput: (() => void) | null = null;
 
     const term = new Terminal({
       cursorBlink: true,
@@ -88,27 +98,31 @@ export function TerminalView({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(el);
-    fit.fit();
+    try {
+      fit.fit();
+    } catch {
+      // ignore initial hidden pane fit
+    }
     termRef.current = term;
 
-    let unlistenOutput: (() => void) | null = null;
-
     if (native) {
-      // Stream live PTY/SSH/Serial/Telnet output from Rust backend
       rusttermIpc
         .onTerminalOutput((ev) => {
-          if (ev.tab_id !== tabRef.current.id) return;
+          if (cancelled || ev.tab_id !== tabRef.current.id) return;
           term.write(ev.data);
           if (ev.cwd && onCwdChange) {
             onCwdChange(tabRef.current.id, ev.cwd);
           }
         })
         .then((fn) => {
-          unlistenOutput = fn;
+          if (cancelled) {
+            fn();
+          } else {
+            unlistenOutput = fn;
+          }
         })
         .catch(() => {});
     } else {
-      // Standalone browser preview welcome & sample output
       const banner =
         tab.protocol === "ssh"
           ? `[RustTerm] Connected to ${tab.hostLabel} via SSHv2 (ssh-ed25519 · TOFU Verified)`
@@ -139,14 +153,10 @@ export function TerminalView({
 
     const disposeData = term.onData((data) => {
       if (native) {
-        rusttermIpc.tabWrite(tabRef.current.id, data).catch(() => {});
-        if (data === "\r" && lineBufRef.current.trim() && onCommandSubmitted) {
-          onCommandSubmitted(tabRef.current.id, lineBufRef.current);
-          lineBufRef.current = "";
-        } else if (data === "\u007f") {
-          lineBufRef.current = lineBufRef.current.slice(0, -1);
-        } else if (data >= " ") {
-          lineBufRef.current += data;
+        if (multiExecRef.current && multiTargetsRef.current.length > 0) {
+          rusttermIpc.tabBroadcast(multiTargetsRef.current, data).catch(() => {});
+        } else {
+          rusttermIpc.tabWrite(tabRef.current.id, data).catch(() => {});
         }
         return;
       }
@@ -174,9 +184,11 @@ export function TerminalView({
 
     const ro = new ResizeObserver(() => {
       try {
-        fit.fit();
-        if (native && term.cols > 1 && term.rows > 0) {
-          rusttermIpc.tabResize(tabRef.current.id, term.cols, term.rows).catch(() => {});
+        if (el.offsetWidth > 0 && el.offsetHeight > 0) {
+          fit.fit();
+          if (native && term.cols > 1 && term.rows > 0) {
+            rusttermIpc.tabResize(tabRef.current.id, term.cols, term.rows).catch(() => {});
+          }
         }
       } catch {
         // ignore hidden container fit
@@ -185,6 +197,7 @@ export function TerminalView({
     ro.observe(el);
 
     return () => {
+      cancelled = true;
       ro.disconnect();
       disposeData.dispose();
       if (unlistenOutput) unlistenOutput();
@@ -194,7 +207,7 @@ export function TerminalView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.id]);
 
-  // Execute injected command (from Macros or MultiExec broadcast)
+  // Execute injected command (from Macros or preview MultiExec)
   useEffect(() => {
     if (!externalCommand) return;
     if (isTauriRuntime()) {

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Calculator,
   FileDiff,
@@ -7,9 +7,17 @@ import {
   Radar,
   Settings2,
   Sliders,
+  Trash2,
   X,
 } from "lucide-react";
-import { isTauriRuntime, rusttermIpc, type DiffLineDto, type GeneratedKeyPairDto } from "../lib/ipc";
+import {
+  isTauriRuntime,
+  rusttermIpc,
+  type DiffLineDto,
+  type GeneratedKeyPairDto,
+  type KnownHostDto,
+  type X11EnvDto,
+} from "../lib/ipc";
 
 /* --- CIDR / Subnet Calculator Helper (real math!) --- */
 function computeSubnet(cidrInput: string) {
@@ -69,6 +77,29 @@ export function SettingsModal({
   const [copyOnSelect, setCopyOnSelect] = useState(true);
   const [strictTofu, setStrictTofu] = useState(true);
   const [x11Bridge, setX11Bridge] = useState(false);
+  const [knownHosts, setKnownHosts] = useState<KnownHostDto[]>([
+    {
+      jump_chain_hash: "direct",
+      host_port: "10.0.0.1:22",
+      key_type: "ssh-ed25519",
+      fingerprint_sha256: "SHA256:9xK4mP2vL8qR7tN3wB6yH1jD5fC0aE8uI4oZ2sV1cX",
+      trusted_at: "2026-12-04T08:00:00Z",
+    },
+  ]);
+  const [newMasterPw, setNewMasterPw] = useState("");
+  const [x11Info, setX11Info] = useState<X11EnvDto | null>(null);
+  const [bundleName, setBundleName] = useState("NetOps Team Profile");
+  const [bundlePass, setBundlePass] = useState("");
+  const [stripSecrets, setStripSecrets] = useState(true);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    if (section === "ssh") {
+      rusttermIpc.listKnownHosts().then(setKnownHosts).catch(() => {});
+    } else if (section === "x11") {
+      rusttermIpc.detectX11().then(setX11Info).catch(() => {});
+    }
+  }, [section]);
 
   const navItems = [
     ["general", "General & Startup"],
@@ -128,97 +159,277 @@ export function SettingsModal({
           </div>
 
           <div style={{ flex: 1, padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr 1fr", gap: 10 }}>
-              <div className="form-field">
-                <label className="form-label">Terminal Font</label>
-                <input className="form-input mono" defaultValue="JetBrains Mono" />
-              </div>
-              <div className="form-field">
-                <label className="form-label">Font Size (px)</label>
-                <input className="form-input mono" value={fontSize} onChange={(e) => setFontSize(e.target.value)} />
-              </div>
-              <div className="form-field">
-                <label className="form-label">Scrollback</label>
-                <input className="form-input mono" value={scrollback} onChange={(e) => setScrollback(e.target.value)} />
-              </div>
-            </div>
-
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <div className="form-field">
-                <label className="form-label">Vault Auto-Lock (minutes)</label>
-                <select className="form-select" value={vaultTimeout} onChange={(e) => setVaultTimeout(e.target.value)}>
-                  <option value="5">5 minutes</option>
-                  <option value="15">15 minutes (default)</option>
-                  <option value="60">60 minutes</option>
-                </select>
-              </div>
-              <div className="form-field">
-                <label className="form-label">Custom Syntax Rules Profile</label>
-                <select className="form-select">
-                  <option>Cisco IOS / Network + Linux</option>
-                  <option>Juniper Junos</option>
-                  <option>MikroTik RouterOS</option>
-                </select>
-              </div>
-            </div>
-
-            {[
-              {
-                label: "Terminal Syntax Highlighting (Custom Rules)",
-                desc: "Colorize IPv4, interface up/down, OSPF states, and custom regex rules",
-                checked: syntaxHighlight,
-                toggle: onToggleHighlight,
-              },
-              {
-                label: "Automatic Session Logging",
-                desc: "Write clean session logs to ~/.rustterm/logs/<session>_<timestamp>.log",
-                checked: loggingEnabled,
-                toggle: onToggleLogging,
-              },
-              {
-                label: "Copy on Select & Right-Click Paste",
-                desc: "Classic MobaXterm / PuTTY terminal mouse behavior",
-                checked: copyOnSelect,
-                toggle: () => setCopyOnSelect((v) => !v),
-              },
-              {
-                label: "Strict Host Key Verification (TOFU + MITM Block)",
-                desc: "Verify SHA-256 fingerprint on first connect and block changed keys",
-                checked: strictTofu,
-                toggle: () => setStrictTofu((v) => !v),
-              },
-              {
-                label: "X11 Forwarding Bridge (XQuartz / X.org)",
-                desc: "Auto-export DISPLAY with OpenGL, Composite, and RandR extensions",
-                checked: x11Bridge,
-                toggle: () => setX11Bridge((v) => !v),
-              },
-            ].map((item) => (
-              <label
-                key={item.label}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  padding: "9px 12px",
-                  borderRadius: 6,
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                  cursor: "pointer",
-                }}
-              >
-                <div>
-                  <div style={{ fontSize: 12, fontWeight: 600 }}>{item.label}</div>
-                  <div style={{ fontSize: 10, color: "var(--text-muted)" }}>{item.desc}</div>
+            {(section === "general" || section === "terminal" || section === "sftp") && (
+              <>
+                <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr 1fr", gap: 10 }}>
+                  <div className="form-field">
+                    <label className="form-label">Terminal Font</label>
+                    <input className="form-input mono" defaultValue="JetBrains Mono" />
+                  </div>
+                  <div className="form-field">
+                    <label className="form-label">Font Size (px)</label>
+                    <input className="form-input mono" value={fontSize} onChange={(e) => setFontSize(e.target.value)} />
+                  </div>
+                  <div className="form-field">
+                    <label className="form-label">Scrollback</label>
+                    <input className="form-input mono" value={scrollback} onChange={(e) => setScrollback(e.target.value)} />
+                  </div>
                 </div>
-                <input
-                  type="checkbox"
-                  checked={item.checked}
-                  onChange={item.toggle}
-                  style={{ accentColor: "#f97316", width: 15, height: 15 }}
-                />
-              </label>
-            ))}
+
+                {[
+                  {
+                    label: "Terminal Syntax Highlighting (Custom Rules)",
+                    desc: "Colorize IPv4, interface up/down, OSPF states, and custom regex rules (ANSI-safe)",
+                    checked: syntaxHighlight,
+                    toggle: onToggleHighlight,
+                  },
+                  {
+                    label: "Automatic Session Logging",
+                    desc: "Write clean ANSI-stripped logs to OS app data logs directory",
+                    checked: loggingEnabled,
+                    toggle: onToggleLogging,
+                  },
+                  {
+                    label: "Copy on Select & Right-Click Paste",
+                    desc: "Classic MobaXterm / PuTTY terminal mouse behavior",
+                    checked: copyOnSelect,
+                    toggle: () => setCopyOnSelect((v) => !v),
+                  },
+                ].map((item) => (
+                  <label
+                    key={item.label}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      padding: "9px 12px",
+                      borderRadius: 6,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 12, fontWeight: 600 }}>{item.label}</div>
+                      <div style={{ fontSize: 10, color: "var(--text-muted)" }}>{item.desc}</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={item.checked}
+                      onChange={item.toggle}
+                      style={{ accentColor: "#f97316", width: 15, height: 15 }}
+                    />
+                  </label>
+                ))}
+              </>
+            )}
+
+            {section === "ssh" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <label
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "9px 12px",
+                    borderRadius: 6,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>Strict Host Key Verification (TOFU + MITM Block)</div>
+                    <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                      Verify SHA-256 fingerprint on every hop and block changed keys automatically.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={strictTofu}
+                    onChange={() => setStrictTofu((v) => !v)}
+                    style={{ accentColor: "#f97316", width: 15, height: 15 }}
+                  />
+                </label>
+
+                <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-secondary)" }}>
+                  Trusted Known Hosts ({knownHosts.length}) — Remove entry here for legitimate key rotation:
+                </div>
+                {knownHosts.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>No trusted host keys recorded yet.</div>
+                ) : (
+                  knownHosts.map((kh) => (
+                    <div
+                      key={`${kh.jump_chain_hash}:${kh.host_port}`}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        padding: "8px 10px",
+                        borderRadius: 6,
+                        background: "var(--bg-terminal)",
+                        border: "1px solid var(--border-subtle)",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div className="mono" style={{ fontSize: 12, fontWeight: 700 }}>
+                          {kh.host_port} <span style={{ color: "var(--text-muted)", fontWeight: 400 }}>({kh.key_type})</span>
+                        </div>
+                        <div className="mono" style={{ fontSize: 10, color: "var(--status-cyan)", wordBreak: "break-all" }}>
+                          {kh.fingerprint_sha256}
+                        </div>
+                      </div>
+                      <button
+                        className="btn btn-danger"
+                        style={{ padding: "4px 8px", fontSize: 11, flexShrink: 0 }}
+                        onClick={async () => {
+                          if (isTauriRuntime()) {
+                            await rusttermIpc.removeKnownHost(kh.jump_chain_hash, kh.host_port).catch(() => {});
+                          }
+                          setKnownHosts((prev) =>
+                            prev.filter((k) => !(k.jump_chain_hash === kh.jump_chain_hash && k.host_port === kh.host_port))
+                          );
+                          onSaved(`Removed known host ${kh.host_port}`);
+                        }}
+                      >
+                        <Trash2 size={11} /> Remove
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {section === "vault" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div className="form-field">
+                  <label className="form-label">Vault Auto-Lock (minutes)</label>
+                  <select className="form-select" value={vaultTimeout} onChange={(e) => setVaultTimeout(e.target.value)}>
+                    <option value="5">5 minutes</option>
+                    <option value="15">15 minutes (default)</option>
+                    <option value="60">60 minutes</option>
+                  </select>
+                </div>
+                <div className="form-field">
+                  <label className="form-label">Rotate Master Password (O(1) DEK re-wrap)</label>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      type="password"
+                      className="form-input mono"
+                      placeholder="New master password (min 8 chars)..."
+                      value={newMasterPw}
+                      onChange={(e) => setNewMasterPw(e.target.value)}
+                    />
+                    <button
+                      className="btn btn-primary"
+                      onClick={async () => {
+                        if (newMasterPw.length < 8) {
+                          onSaved("Master password must be at least 8 characters");
+                          return;
+                        }
+                        if (isTauriRuntime()) {
+                          try {
+                            await rusttermIpc.vaultRotatePassword(newMasterPw);
+                            setNewMasterPw("");
+                            onSaved("Master password rotated successfully");
+                          } catch (e) {
+                            onSaved(`Rotate failed: ${String(e)}`);
+                          }
+                        } else {
+                          setNewMasterPw("");
+                          onSaved("Master password rotated (preview)");
+                        }
+                      }}
+                    >
+                      Rotate Password
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {section === "x11" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <label
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "9px 12px",
+                    borderRadius: 6,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>X11 Forwarding Bridge (XQuartz / X.org / WSLg)</div>
+                    <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                      {x11Info?.provider_hint ?? "Auto-detects host display server for remote GUI apps"}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={x11Bridge}
+                    onChange={() => setX11Bridge((v) => !v)}
+                    style={{ accentColor: "#f97316", width: 15, height: 15 }}
+                  />
+                </label>
+                <div className="mono" style={{ fontSize: 11, color: "var(--text-secondary)", padding: 10, borderRadius: 6, background: "var(--bg-terminal)" }}>
+                  Status: {x11Info ? (x11Info.available ? "Available" : "Not detected") : "Ready"} · DISPLAY: {x11Info?.display ?? "(unset)"}
+                </div>
+              </div>
+            )}
+
+            {section === "customizer" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div className="form-field">
+                  <label className="form-label">Profile Bundle Name</label>
+                  <input className="form-input" value={bundleName} onChange={(e) => setBundleName(e.target.value)} />
+                </div>
+                <div className="form-field">
+                  <label className="form-label">Bundle Encryption Passphrase (.rustterm.enc)</label>
+                  <input
+                    type="password"
+                    className="form-input mono"
+                    placeholder="Passphrase to encrypt exported bundle..."
+                    value={bundlePass}
+                    onChange={(e) => setBundlePass(e.target.value)}
+                  />
+                </div>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={stripSecrets}
+                    onChange={() => setStripSecrets((v) => !v)}
+                    style={{ accentColor: "#f97316" }}
+                  />
+                  Strip saved passwords &amp; SSH keys (safe for team distribution)
+                </label>
+                <button
+                  className="btn btn-primary"
+                  style={{ width: "fit-content" }}
+                  onClick={async () => {
+                    if (!bundlePass) {
+                      onSaved("Enter an export passphrase first");
+                      return;
+                    }
+                    if (isTauriRuntime()) {
+                      try {
+                        const b64 = await rusttermIpc.exportProfileBundle(bundleName, bundlePass, stripSecrets);
+                        await navigator.clipboard?.writeText(b64).catch(() => {});
+                        onSaved(`Exported encrypted bundle (${b64.length} chars) to clipboard`);
+                      } catch (e) {
+                        onSaved(`Export error: ${String(e)}`);
+                      }
+                    } else {
+                      onSaved(`Prepared encrypted bundle '${bundleName}'`);
+                    }
+                  }}
+                >
+                  Export Encrypted .rustterm.enc Bundle
+                </button>
+              </div>
+            )}
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: "auto" }}>
               <button className="btn btn-secondary" onClick={onClose}>

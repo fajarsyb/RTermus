@@ -42,12 +42,23 @@ pub enum KeyAlgorithm {
     Rsa4096,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct GeneratedKeyPair {
     pub algorithm: KeyAlgorithm,
     pub public_key_openssh: String,
     pub private_key_pem: String,
     pub fingerprint_sha256: String,
+}
+
+impl std::fmt::Debug for GeneratedKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedKeyPair")
+            .field("algorithm", &self.algorithm)
+            .field("public_key_openssh", &self.public_key_openssh)
+            .field("private_key_pem", &"[REDACTED]")
+            .field("fingerprint_sha256", &self.fingerprint_sha256)
+            .finish()
+    }
 }
 
 pub fn generate_ssh_keypair(
@@ -191,14 +202,18 @@ pub async fn scan_subnet_ports(
     max_concurrency: usize,
 ) -> Result<Vec<HostScanResult>, ToolsError> {
     let hosts = expand_cidr_hosts(cidr, 256)?;
-    let sem = Arc::new(Semaphore::new(max_concurrency.max(1)));
+    let bounded_ports: Vec<u16> = ports.iter().copied().take(64).collect();
+    let sem = Arc::new(Semaphore::new(max_concurrency.clamp(1, 256)));
     let mut handles = Vec::new();
 
     for ip in hosts {
-        for &port in ports {
-            let permit_sem = Arc::clone(&sem);
+        for &port in &bounded_ports {
+            // Acquire permit BEFORE spawning to strictly bound in-flight tasks and prevent OOM.
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                break;
+            };
             handles.push(tokio::spawn(async move {
-                let _permit = permit_sem.acquire().await.ok()?;
+                let _permit = permit;
                 let t0 = Instant::now();
                 let res = tokio::time::timeout(
                     Duration::from_millis(timeout_ms),
@@ -290,11 +305,18 @@ pub struct FolderDiffEntry {
 fn collect_rel_files(root: &Path, cur: &Path, out: &mut BTreeSet<String>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(cur)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            // Never traverse symlinks so symlink cycles cannot stack-overflow or escape directory bounds.
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             collect_rel_files(root, &p, out)?;
-        } else if let Ok(rel) = p.strip_prefix(root) {
-            out.insert(rel.to_string_lossy().replace('\\', "/"));
+        } else if ft.is_file() {
+            if let Ok(rel) = p.strip_prefix(root) {
+                out.insert(rel.to_string_lossy().replace('\\', "/"));
+            }
         }
     }
     Ok(())

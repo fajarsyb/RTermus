@@ -4,8 +4,58 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::platform::{current_os, HostOs};
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RemoteDesktopError {
+    #[error("invalid {field}: {reason}")]
+    InvalidInput { field: &'static str, reason: String },
+}
+
+fn validate_safe_token(field: &'static str, value: &str, allow_colon_ipv6: bool) -> Result<(), RemoteDesktopError> {
+    if value.is_empty() {
+        return Err(RemoteDesktopError::InvalidInput {
+            field,
+            reason: "must not be empty".into(),
+        });
+    }
+    if value.starts_with('-') {
+        return Err(RemoteDesktopError::InvalidInput {
+            field,
+            reason: "must not start with '-' (flag injection blocked)".into(),
+        });
+    }
+    for ch in value.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            return Err(RemoteDesktopError::InvalidInput {
+                field,
+                reason: "must not contain whitespace or control characters".into(),
+            });
+        }
+        let forbidden = matches!(ch, '&' | '?' | '/' | '@' | '\\' | '=' | ';' | '|' | '`' | '$' | '\'' | '"' | '#');
+        if forbidden || (!allow_colon_ipv6 && ch == ':') {
+            return Err(RemoteDesktopError::InvalidInput {
+                field,
+                reason: format!("contains forbidden character '{ch}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn percent_encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct X11Environment {
@@ -55,21 +105,40 @@ pub struct ExternalCommandSpec {
     pub args: Vec<String>,
 }
 
-/// Builds a safe, injection-free OS command to open an external RDP/VNC client as fallback (FR-405).
-pub fn build_external_rdp_command(host: &str, port: u16, username: Option<&str>) -> ExternalCommandSpec {
-    match current_os() {
+/// Builds a strictly validated, injection-free OS command to open an external RDP client as fallback (FR-405).
+pub fn build_external_rdp_command(
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+) -> Result<ExternalCommandSpec, RemoteDesktopError> {
+    validate_safe_token("host", host, true)?;
+    if port == 0 {
+        return Err(RemoteDesktopError::InvalidInput {
+            field: "port",
+            reason: "port must be non-zero".into(),
+        });
+    }
+    if let Some(u) = username.filter(|u| !u.is_empty()) {
+        validate_safe_token("username", u, false)?;
+    }
+
+    Ok(match current_os() {
         HostOs::Windows => ExternalCommandSpec {
             program: "mstsc.exe".into(),
             args: vec![format!("/v:{host}:{port}")],
         },
         HostOs::MacOs => {
-            let uri = match username {
-                Some(u) if !u.is_empty() => format!("rdp://full%20address=s:{host}:{port}&username=s:{u}"),
-                _ => format!("rdp://full%20address=s:{host}:{port}"),
+            let enc_host = percent_encode_uri_component(&format!("{host}:{port}"));
+            let uri = match username.filter(|u| !u.is_empty()) {
+                Some(u) => {
+                    let enc_user = percent_encode_uri_component(u);
+                    format!("rdp://full%20address=s:{enc_host}&username=s:{enc_user}")
+                }
+                None => format!("rdp://full%20address=s:{enc_host}"),
             };
             ExternalCommandSpec {
                 program: "open".into(),
-                args: vec![uri],
+                args: vec!["--".into(), uri],
             }
         }
         _ => {
@@ -82,31 +151,60 @@ pub fn build_external_rdp_command(host: &str, port: u16, username: Option<&str>)
                 args,
             }
         }
-    }
+    })
 }
 
-pub fn build_external_vnc_command(host: &str, port: u16) -> ExternalCommandSpec {
-    match current_os() {
+pub fn build_external_vnc_command(
+    host: &str,
+    port: u16,
+) -> Result<ExternalCommandSpec, RemoteDesktopError> {
+    validate_safe_token("host", host, true)?;
+    if port == 0 {
+        return Err(RemoteDesktopError::InvalidInput {
+            field: "port",
+            reason: "port must be non-zero".into(),
+        });
+    }
+
+    Ok(match current_os() {
         HostOs::MacOs => ExternalCommandSpec {
             program: "open".into(),
-            args: vec![format!("vnc://{host}:{port}")],
+            args: vec![
+                "--".into(),
+                format!("vnc://{}:{port}", percent_encode_uri_component(host)),
+            ],
         },
         _ => ExternalCommandSpec {
             program: "vncviewer".into(),
-            args: vec![format!("{host}:{port}")],
+            args: vec!["--".into(), format!("{host}:{port}")],
         },
-    }
+    })
 }
 
-/// Safe argument-list builder for wrapped OS network CLI utilities (Mosh, iperf3, traceroute).
-pub fn build_mosh_command(user: &str, host: &str, ssh_port: u16) -> ExternalCommandSpec {
-    ExternalCommandSpec {
+/// Safe argument-list builder for wrapped OS network CLI utilities (Mosh).
+/// Rejects flag/delimiter injection and terminates option parsing with `--`.
+pub fn build_mosh_command(
+    user: &str,
+    host: &str,
+    ssh_port: u16,
+) -> Result<ExternalCommandSpec, RemoteDesktopError> {
+    validate_safe_token("user", user, false)?;
+    validate_safe_token("host", host, true)?;
+    if ssh_port == 0 {
+        return Err(RemoteDesktopError::InvalidInput {
+            field: "ssh_port",
+            reason: "port must be non-zero".into(),
+        });
+    }
+
+    Ok(ExternalCommandSpec {
         program: "mosh".into(),
         args: vec![
             format!("--ssh=ssh -p {ssh_port}"),
+            "--".into(),
             format!("{user}@{host}"),
         ],
-    }
+    })
 }
 
 #[cfg(test)]
@@ -115,18 +213,28 @@ mod tests {
 
     #[test]
     fn builds_safe_rdp_vnc_and_mosh_commands_without_shell_interpolation() {
-        let rdp = build_external_rdp_command("10.20.1.5", 3389, Some("admin"));
+        let rdp = build_external_rdp_command("10.20.1.5", 3389, Some("admin")).unwrap();
         assert!(!rdp.program.is_empty());
-        assert!(rdp.args.iter().any(|a| a.contains("10.20.1.5:3389")));
+        assert!(rdp.args.iter().any(|a| a.contains("10.20.1.5") && a.contains("3389")));
 
-        let vnc = build_external_vnc_command("10.20.1.6", 5900);
-        assert!(vnc.args.iter().any(|a| a.contains("10.20.1.6:5900")));
+        let vnc = build_external_vnc_command("10.20.1.6", 5900).unwrap();
+        assert!(vnc.args.iter().any(|a| a.contains("10.20.1.6")));
 
-        let mosh = build_mosh_command("ubuntu", "203.0.113.10", 2222);
+        let mosh = build_mosh_command("ubuntu", "203.0.113.10", 2222).unwrap();
         assert_eq!(mosh.program, "mosh");
-        assert_eq!(mosh.args[1], "ubuntu@203.0.113.10");
+        assert_eq!(mosh.args[1], "--");
+        assert_eq!(mosh.args[2], "ubuntu@203.0.113.10");
 
         let x11 = detect_local_x11();
         assert!(x11.extensions.contains(&"OpenGL".to_string()));
+    }
+
+    #[test]
+    fn rejects_option_and_uri_injection_in_external_commands() {
+        assert!(build_mosh_command("--ssh=evil", "10.0.0.1", 22).is_err());
+        assert!(build_mosh_command("ubuntu", "-oProxyCommand=id", 22).is_err());
+        assert!(build_external_rdp_command("10.0.0.1&drive=all", 3389, Some("admin")).is_err());
+        assert!(build_external_rdp_command("10.0.0.1", 3389, Some("admin&extra=1")).is_err());
+        assert!(build_external_vnc_command("-passwd", 5900).is_err());
     }
 }

@@ -1,12 +1,14 @@
 //! Tauri v2 IPC Command Layer bridging the React/xterm.js UI to `rustterm-core`.
 //!
-//! Covers all 4 PRD phases:
-//! - Phase 1: Vault (Argon2id + AES-256-GCM DEK + Auto-Lock), Folders/Sessions/KnownHosts, Local PTY, SSHv2 + Jump Hosts
-//! - Phase 2: Multiplexed SFTP (list, read/write remote text, mkdir, delete, chmod) & OSC 7 CWD sync
-//! - Phase 3: Serial RS232, Telnet, SSH Tunnels (-L / -D), MultiExec Broadcast, Snippets/Macros
-//! - Phase 4: Built-in Daemons (TFTP/HTTP/Syslog), SSH KeyGen, Subnet Calc & Scanner, Text Diff, X11, Packages, Customizer
+//! Hardened against audit findings:
+//! - Non-blocking async `spawn_blocking` for Argon2id & RSA KeyGen (never freezes UI thread)
+//! - Redacted `Debug` + `Zeroize` on all secret-bearing inputs
+//! - Preserves encrypted credentials on session edit unless explicitly cleared
+//! - Full multi-hop `jump_host_id` resolution & `AuthType` dispatch (Password, KeyFile, ImportedKey, Agent, KbdInt)
+//! - Cached multiplexed `SftpClient` per SSH tab + Local (`-L`), Remote (`-R`), Dynamic (`-D`) tunnels
+//! - Stateful UTF-8 stream decoder + ~12ms terminal frame coalescing + unified `terminal:closed` event
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,7 +21,8 @@ use rustterm_core::customizer::{
     export_encrypted_profile, import_encrypted_profile, WorkspaceProfileBundle, WorkspaceSettings,
 };
 use rustterm_core::daemons::{
-    start_http_server, start_syslog_receiver, start_tftp_server, DaemonLogEvent, RunningDaemon,
+    start_ftp_server, start_http_server, start_syslog_receiver, start_tftp_server, DaemonLogEvent,
+    RunningDaemon,
 };
 use rustterm_core::highlighter::highlight_line;
 use rustterm_core::logger::SessionLogger;
@@ -32,7 +35,7 @@ use rustterm_core::serial::{
     list_serial_ports as core_list_serial_ports, open_serial, SerialConfig, SerialPortInfo,
 };
 use rustterm_core::sftp::{parse_osc7_cwd, RemoteEntry, SftpClient};
-use rustterm_core::ssh::{connect_ssh, SshAuth, SshConnectParams, SshEvent};
+use rustterm_core::ssh::{connect_ssh, expand_tilde, SshAuth, SshConnectParams, SshEvent};
 use rustterm_core::store::{
     AuthType, Folder, KnownHostRecord, Protocol, SessionRecord, Store, StoredSnippet, StoredTunnel,
 };
@@ -41,11 +44,19 @@ use rustterm_core::tools::{
     calculate_ipv4_subnet, diff_text, generate_ssh_keypair, scan_subnet_ports, DiffLine,
     GeneratedKeyPair, HostScanResult, KeyAlgorithm, SubnetCalculation,
 };
-use rustterm_core::tunnels::{start_dynamic_socks5_raw, start_local_tunnel_raw, RunningTunnel};
+use rustterm_core::tunnels::{
+    start_dynamic_socks5_raw, start_local_tunnel_raw, start_remote_tunnel_raw, RunningTunnel,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::mpsc;
 use uuid::Uuid;
+use zeroize::Zeroize;
+
+pub struct TrackedTunnel {
+    pub ssh_tab_id: String,
+    pub _handle: RunningTunnel,
+}
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -55,8 +66,9 @@ pub struct AppState {
     pub last_activity: Arc<Mutex<Instant>>,
     pub autolock_minutes: Arc<Mutex<u64>>,
     pub sessions: Arc<SessionManager>,
+    pub sftp_clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<SftpClient>>>>,
     pub pending_trust: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<bool>>>>,
-    pub running_tunnels: Arc<Mutex<HashMap<String, RunningTunnel>>>,
+    pub running_tunnels: Arc<Mutex<HashMap<String, TrackedTunnel>>>,
     pub running_daemons: Arc<Mutex<HashMap<String, RunningDaemon>>>,
 }
 
@@ -79,6 +91,7 @@ impl AppState {
             last_activity: Arc::new(Mutex::new(Instant::now())),
             autolock_minutes: Arc::new(Mutex::new(15)),
             sessions: Arc::new(SessionManager::new()),
+            sftp_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             pending_trust: Arc::new(Mutex::new(HashMap::new())),
             running_tunnels: Arc::new(Mutex::new(HashMap::new())),
             running_daemons: Arc::new(Mutex::new(HashMap::new())),
@@ -116,10 +129,115 @@ impl AppState {
         }
         false
     }
+
+    /// Stops all tunnels associated with `tab_id`.
+    pub fn stop_tunnels_for_tab(&self, tab_id: &str) {
+        if let Ok(mut guard) = self.running_tunnels.lock() {
+            guard.retain(|_, t| t.ssh_tab_id != tab_id);
+        }
+    }
+
+    /// Helper used by both `upsert_session` command and unit tests so credential preservation is verified directly.
+    pub fn upsert_session_inner(&self, mut input: UpsertSessionInput) -> Result<SessionSummaryDto, String> {
+        self.touch();
+
+        let existing = if let Some(ref id) = input.id {
+            self.store
+                .lock()
+                .map_err(|e| e.to_string())?
+                .get_session(id)
+                .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+
+        let encrypted_secret = if input.clear_secret.unwrap_or(false) {
+            None
+        } else if let Some(ref mut secret) = input.plaintext_secret {
+            if secret.is_empty() {
+                existing.as_ref().and_then(|e| e.encrypted_secret.clone())
+            } else {
+                let dek_guard = self.dek.lock().map_err(|e| e.to_string())?;
+                let dek = dek_guard
+                    .as_ref()
+                    .ok_or_else(|| "Vault must be unlocked to store session credentials".to_string())?;
+                let ct = encrypt_secret(dek, secret.as_bytes()).map_err(|e| e.to_string())?;
+                secret.zeroize();
+                Some(ct)
+            }
+        } else {
+            existing.as_ref().and_then(|e| e.encrypted_secret.clone())
+        };
+
+        let now = Utc::now();
+        let rec = SessionRecord {
+            id: input.id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+            folder_id: input.folder_id,
+            name: input.name,
+            protocol: input.protocol,
+            host: input.host,
+            port: input.port,
+            username: input.username,
+            jump_host_id: input.jump_host_id,
+            auth_type: input.auth_type,
+            ssh_key_id: input.ssh_key_id,
+            encrypted_secret,
+            legacy_compat: input.legacy_compat.unwrap_or(false),
+            options_json: input.options_json.unwrap_or_else(|| "{}".into()),
+            created_at: existing.map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+
+        self.store
+            .lock()
+            .map_err(|e| e.to_string())?
+            .upsert_session(&rec)
+            .map_err(|e| e.to_string())?;
+        Ok(SessionSummaryDto::from(rec))
+    }
+}
+
+/// Incremental UTF-8 decoder that carries trailing incomplete multi-byte sequences across chunk boundaries.
+#[derive(Default)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn push(&mut self, incoming: &[u8]) -> String {
+        self.pending.extend_from_slice(incoming);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or_default(),
+                        );
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..valid_up_to + invalid_len);
+                    } else {
+                        // Incomplete multi-byte sequence at tail: retain for next chunk
+                        self.pending.drain(..valid_up_to);
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 // =========================================================================
-// Event Payloads emitted to Frontend
+// Event Payloads & DTOs
 // =========================================================================
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,6 +245,12 @@ pub struct TerminalOutputPayload {
     pub tab_id: String,
     pub data: String,
     pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TerminalClosedPayload {
+    pub tab_id: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,8 +278,46 @@ pub struct VaultStatusResponse {
     pub autolock_minutes: u64,
 }
 
+/// Safe session summary returned to WebView (never sends encrypted ciphertext blobs over IPC).
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionSummaryDto {
+    pub id: String,
+    pub folder_id: Option<String>,
+    pub name: String,
+    pub protocol: Protocol,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub jump_host_id: Option<String>,
+    pub auth_type: AuthType,
+    pub ssh_key_id: Option<String>,
+    pub has_secret: bool,
+    pub legacy_compat: bool,
+    pub options_json: String,
+}
+
+impl From<SessionRecord> for SessionSummaryDto {
+    fn from(r: SessionRecord) -> Self {
+        Self {
+            id: r.id,
+            folder_id: r.folder_id,
+            name: r.name,
+            protocol: r.protocol,
+            host: r.host,
+            port: r.port,
+            username: r.username,
+            jump_host_id: r.jump_host_id,
+            auth_type: r.auth_type,
+            ssh_key_id: r.ssh_key_id,
+            has_secret: r.encrypted_secret.is_some(),
+            legacy_compat: r.legacy_compat,
+            options_json: r.options_json,
+        }
+    }
+}
+
 // =========================================================================
-// 1. Vault Lifecycle Commands (FR-104, NFR-002)
+// 1. Vault Lifecycle Commands (Async spawn_blocking for Argon2id — I6)
 // =========================================================================
 
 #[tauri::command]
@@ -176,29 +338,50 @@ pub fn vault_status(state: State<'_, AppState>) -> Result<VaultStatusResponse, S
 }
 
 #[tauri::command]
-pub fn vault_init(state: State<'_, AppState>, master_password: String) -> Result<bool, String> {
+pub async fn vault_init(
+    state: State<'_, AppState>,
+    mut master_password: String,
+) -> Result<bool, String> {
     if master_password.len() < 8 {
+        master_password.zeroize();
         return Err("Master password must be at least 8 characters".into());
     }
-    let dek = state
-        .store
-        .lock()
-        .map_err(|e| e.to_string())?
-        .initialize_vault(&master_password)
-        .map_err(|e| e.to_string())?;
+    let store = Arc::clone(&state.store);
+    let dek = tokio::task::spawn_blocking(move || {
+        let res = store
+            .lock()
+            .map_err(|e| e.to_string())?
+            .initialize_vault(&master_password)
+            .map_err(|e| e.to_string());
+        master_password.zeroize();
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     *state.dek.lock().map_err(|e| e.to_string())? = Some(dek);
     state.touch();
     Ok(true)
 }
 
 #[tauri::command]
-pub fn vault_unlock(state: State<'_, AppState>, master_password: String) -> Result<bool, String> {
-    let dek = state
-        .store
-        .lock()
-        .map_err(|e| e.to_string())?
-        .unlock_vault(&master_password)
-        .map_err(|e| e.to_string())?;
+pub async fn vault_unlock(
+    state: State<'_, AppState>,
+    mut master_password: String,
+) -> Result<bool, String> {
+    let store = Arc::clone(&state.store);
+    let dek = tokio::task::spawn_blocking(move || {
+        let res = store
+            .lock()
+            .map_err(|e| e.to_string())?
+            .unlock_vault(&master_password)
+            .map_err(|e| e.to_string());
+        master_password.zeroize();
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     *state.dek.lock().map_err(|e| e.to_string())? = Some(dek);
     state.touch();
     Ok(true)
@@ -212,23 +395,32 @@ pub fn vault_lock(app: AppHandle, state: State<'_, AppState>) -> Result<bool, St
 }
 
 #[tauri::command]
-pub fn vault_rotate_password(
+pub async fn vault_rotate_password(
     state: State<'_, AppState>,
-    new_password: String,
+    mut new_password: String,
 ) -> Result<bool, String> {
     if new_password.len() < 8 {
+        new_password.zeroize();
         return Err("New master password must be at least 8 characters".into());
     }
-    let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
-    let dek = dek_guard
-        .as_ref()
-        .ok_or_else(|| "Vault is locked; unlock before rotating master password".to_string())?;
-    state
-        .store
-        .lock()
-        .map_err(|e| e.to_string())?
-        .rotate_master_password(dek, &new_password)
-        .map_err(|e| e.to_string())?;
+    let store = Arc::clone(&state.store);
+    let dek_arc = Arc::clone(&state.dek);
+    tokio::task::spawn_blocking(move || {
+        let dek_guard = dek_arc.lock().map_err(|e| e.to_string())?;
+        let dek = dek_guard
+            .as_ref()
+            .ok_or_else(|| "Vault is locked; unlock before rotating master password".to_string())?;
+        let res = store
+            .lock()
+            .map_err(|e| e.to_string())?
+            .rotate_master_password(dek, &new_password)
+            .map_err(|e| e.to_string());
+        new_password.zeroize();
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     state.touch();
     Ok(true)
 }
@@ -279,7 +471,7 @@ pub fn delete_folder(state: State<'_, AppState>, id: String) -> Result<(), Strin
         .map_err(|e| e.to_string())
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct UpsertSessionInput {
     pub id: Option<String>,
     pub folder_id: Option<String>,
@@ -292,76 +484,58 @@ pub struct UpsertSessionInput {
     pub auth_type: AuthType,
     pub ssh_key_id: Option<String>,
     pub plaintext_secret: Option<String>,
+    pub clear_secret: Option<bool>,
     pub legacy_compat: Option<bool>,
     pub options_json: Option<String>,
 }
 
+impl std::fmt::Debug for UpsertSessionInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpsertSessionInput")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("host", &self.host)
+            .field("plaintext_secret", &self.plaintext_secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 #[tauri::command]
-pub fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionRecord>, String> {
-    state
+pub fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionSummaryDto>, String> {
+    Ok(state
         .store
         .lock()
         .map_err(|e| e.to_string())?
         .list_sessions()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(SessionSummaryDto::from)
+        .collect())
 }
 
 #[tauri::command]
 pub fn search_sessions(
     state: State<'_, AppState>,
     query: String,
-) -> Result<Vec<SessionRecord>, String> {
-    state
+) -> Result<Vec<SessionSummaryDto>, String> {
+    Ok(state
         .store
         .lock()
         .map_err(|e| e.to_string())?
         .search_sessions(&query)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(SessionSummaryDto::from)
+        .collect())
 }
 
 #[tauri::command]
 pub fn upsert_session(
     state: State<'_, AppState>,
     input: UpsertSessionInput,
-) -> Result<SessionRecord, String> {
-    state.touch();
-    let encrypted_secret = match input.plaintext_secret {
-        Some(secret) if !secret.is_empty() => {
-            let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
-            let dek = dek_guard
-                .as_ref()
-                .ok_or_else(|| "Vault must be unlocked to store session credentials".to_string())?;
-            Some(encrypt_secret(dek, secret.as_bytes()).map_err(|e| e.to_string())?)
-        }
-        _ => None,
-    };
-
-    let now = Utc::now();
-    let rec = SessionRecord {
-        id: input.id.unwrap_or_else(|| Uuid::new_v4().to_string()),
-        folder_id: input.folder_id,
-        name: input.name,
-        protocol: input.protocol,
-        host: input.host,
-        port: input.port,
-        username: input.username,
-        jump_host_id: input.jump_host_id,
-        auth_type: input.auth_type,
-        ssh_key_id: input.ssh_key_id,
-        encrypted_secret,
-        legacy_compat: input.legacy_compat.unwrap_or(false),
-        options_json: input.options_json.unwrap_or_else(|| "{}".into()),
-        created_at: now,
-        updated_at: now,
-    };
-
-    state
-        .store
-        .lock()
-        .map_err(|e| e.to_string())?
-        .upsert_session(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
+) -> Result<SessionSummaryDto, String> {
+    state.upsert_session_inner(input)
 }
 
 #[tauri::command]
@@ -410,52 +584,94 @@ fn spawn_output_pump(
     mut logger: Option<SessionLogger>,
 ) {
     tokio::spawn(async move {
-        while let Some(chunk) = rx.recv().await {
-            if let Some(ref mut log) = logger {
-                let _ = log.write_chunk(&chunk);
+        let mut utf8 = Utf8StreamDecoder::default();
+        let mut batch = Vec::<u8>::new();
+        let mut ticker = tokio::time::interval(Duration::from_millis(12));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                maybe_chunk = rx.recv() => {
+                    match maybe_chunk {
+                        Some(chunk) => batch.extend_from_slice(&chunk),
+                        None => {
+                            if !batch.is_empty() {
+                                if let Some(ref mut log) = logger {
+                                    let _ = log.write_chunk(&batch);
+                                }
+                                let cwd = parse_osc7_cwd(&batch);
+                                let text = utf8.push(&batch);
+                                let rendered = highlight_line(&text, syntax_highlight);
+                                let _ = app.emit(
+                                    "terminal:output",
+                                    TerminalOutputPayload { tab_id: tab_id.clone(), data: rendered, cwd },
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ = ticker.tick() => {
+                    if !batch.is_empty() {
+                        if let Some(ref mut log) = logger {
+                            let _ = log.write_chunk(&batch);
+                        }
+                        let cwd = parse_osc7_cwd(&batch);
+                        let text = utf8.push(&batch);
+                        batch.clear();
+                        if !text.is_empty() || cwd.is_some() {
+                            let rendered = highlight_line(&text, syntax_highlight);
+                            let _ = app.emit(
+                                "terminal:output",
+                                TerminalOutputPayload { tab_id: tab_id.clone(), data: rendered, cwd },
+                            );
+                        }
+                    }
+                }
             }
-            let cwd = parse_osc7_cwd(&chunk);
-            let text = String::from_utf8_lossy(&chunk);
-            let rendered = highlight_line(&text, syntax_highlight);
-            let _ = app.emit(
-                "terminal:output",
-                TerminalOutputPayload {
-                    tab_id: tab_id.clone(),
-                    data: rendered,
-                    cwd,
-                },
-            );
         }
-        let _ = app.emit("terminal:closed", tab_id);
+        let _ = app.emit(
+            "terminal:closed",
+            TerminalClosedPayload {
+                tab_id,
+                reason: "process exited".into(),
+            },
+        );
     });
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct OpenLocalTabInput {
+    pub tab_id: Option<String>,
+    pub shell: Option<String>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    pub syntax_highlight: Option<bool>,
+    pub logging_enabled: Option<bool>,
 }
 
 #[tauri::command]
 pub fn open_local_tab(
     app: AppHandle,
     state: State<'_, AppState>,
-    tab_id: Option<String>,
-    shell: Option<String>,
-    cols: Option<u16>,
-    rows: Option<u16>,
-    syntax_highlight: Option<bool>,
-    logging_enabled: Option<bool>,
+    input: Option<OpenLocalTabInput>,
 ) -> Result<String, String> {
-    let tid = tab_id.unwrap_or_else(|| format!("pty-{}", Uuid::new_v4()));
+    let opts = input.unwrap_or_default();
+    let tid = opts.tab_id.unwrap_or_else(|| format!("pty-{}", Uuid::new_v4()));
     let (tx, rx) = mpsc::unbounded_channel();
 
     let handle = spawn_local_pty(
         PtyConfig {
-            shell,
-            cols: cols.unwrap_or(100),
-            rows: rows.unwrap_or(30),
+            shell: opts.shell,
+            cols: opts.cols.unwrap_or(100),
+            rows: opts.rows.unwrap_or(30),
             cwd: None,
         },
         tx,
     )
     .map_err(|e| e.to_string())?;
 
-    let logger = if logging_enabled.unwrap_or(false) {
+    let logger = if opts.logging_enabled.unwrap_or(false) {
         SessionLogger::open(&state.logs_dir, &tid).ok()
     } else {
         None
@@ -464,11 +680,11 @@ pub fn open_local_tab(
     state
         .sessions
         .insert(tid.clone(), ActiveSession::Pty(handle));
-    spawn_output_pump(app, tid.clone(), rx, syntax_highlight.unwrap_or(true), logger);
+    spawn_output_pump(app, tid.clone(), rx, opts.syntax_highlight.unwrap_or(true), logger);
     Ok(tid)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct OpenSshTabInput {
     pub tab_id: Option<String>,
     pub host: String,
@@ -477,12 +693,140 @@ pub struct OpenSshTabInput {
     pub password: Option<String>,
     pub private_key_path: Option<String>,
     pub private_key_passphrase: Option<String>,
+    pub use_agent: Option<bool>,
     pub saved_session_id: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
     pub legacy_compat: Option<bool>,
     pub syntax_highlight: Option<bool>,
     pub logging_enabled: Option<bool>,
+}
+
+impl std::fmt::Debug for OpenSshTabInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenSshTabInput")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("private_key_path", &self.private_key_path)
+            .field("private_key_passphrase", &self.private_key_passphrase.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+fn build_auth_from_record(
+    store: &Store,
+    dek_opt: Option<&DataEncryptionKey>,
+    rec: &SessionRecord,
+) -> Result<SshAuth, String> {
+    let key_path_from_opts: Option<String> = serde_json::from_str::<serde_json::Value>(&rec.options_json)
+        .ok()
+        .and_then(|v| v.get("keyPath").or_else(|| v.get("key_path")).and_then(|s| s.as_str()).map(str::to_string));
+
+    match rec.auth_type {
+        AuthType::Agent => Ok(SshAuth::Agent),
+        AuthType::PrivateKey => {
+            let path_str = key_path_from_opts
+                .ok_or_else(|| format!("Session '{}' missing private key path", rec.name))?;
+            let passphrase = match rec.encrypted_secret {
+                Some(ref blob) => {
+                    let dek = dek_opt
+                        .ok_or_else(|| "Vault is locked; unlock to decrypt key passphrase".to_string())?;
+                    let plain = decrypt_secret(dek, blob).map_err(|e| e.to_string())?;
+                    Some(String::from_utf8_lossy(&plain).into_owned())
+                }
+                None => None,
+            };
+            Ok(SshAuth::PrivateKeyFile {
+                path: PathBuf::from(path_str),
+                passphrase,
+            })
+        }
+        AuthType::ImportedKey => {
+            let key_id = rec
+                .ssh_key_id
+                .as_deref()
+                .ok_or_else(|| format!("Session '{}' missing ssh_key_id", rec.name))?;
+            let dek = dek_opt
+                .ok_or_else(|| "Vault is locked; unlock to decrypt imported SSH key".to_string())?;
+            let key_rec = store
+                .get_ssh_key(key_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Imported SSH key '{key_id}' not found"))?;
+            let pem_bytes = decrypt_secret(dek, &key_rec.encrypted_pem).map_err(|e| e.to_string())?;
+            let passphrase = match key_rec.encrypted_passphrase {
+                Some(ref blob) => {
+                    let pw = decrypt_secret(dek, blob).map_err(|e| e.to_string())?;
+                    Some(String::from_utf8_lossy(&pw).into_owned())
+                }
+                None => None,
+            };
+            Ok(SshAuth::PrivateKeyPem {
+                pem: String::from_utf8_lossy(&pem_bytes).into_owned(),
+                passphrase,
+            })
+        }
+        AuthType::Password | AuthType::KeyboardInteractive => {
+            let blob = rec
+                .encrypted_secret
+                .as_ref()
+                .ok_or_else(|| format!("Session '{}' has no saved secret", rec.name))?;
+            let dek = dek_opt
+                .ok_or_else(|| "Vault is locked; unlock to use saved credentials".to_string())?;
+            let plain = decrypt_secret(dek, blob).map_err(|e| e.to_string())?;
+            let pw = String::from_utf8_lossy(&plain).into_owned();
+            if rec.auth_type == AuthType::KeyboardInteractive {
+                Ok(SshAuth::KeyboardInteractive { responses: vec![pw] })
+            } else {
+                Ok(SshAuth::Password(pw))
+            }
+        }
+        AuthType::None => Err(format!("Session '{}' has no SSH authentication method configured", rec.name)),
+    }
+}
+
+/// Resolves the full ordered jump-host chain (`outermost bastion -> ... -> immediate gateway`) for a saved session (FR-109).
+pub fn resolve_jump_host_chain(
+    store: &Store,
+    dek_opt: Option<&DataEncryptionKey>,
+    start_jump_id: Option<&str>,
+    cols: u16,
+    rows: u16,
+) -> Result<Vec<SshConnectParams>, String> {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = start_jump_id.map(str::to_string);
+
+    while let Some(jid) = cur {
+        if !visited.insert(jid.clone()) {
+            return Err("Circular jump host chain detected in saved sessions".into());
+        }
+        let hop_rec = store
+            .get_session(&jid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Jump host session '{jid}' not found"))?;
+        let auth = build_auth_from_record(store, dek_opt, &hop_rec)?;
+        chain.push(SshConnectParams {
+            host: hop_rec
+                .host
+                .clone()
+                .ok_or_else(|| format!("Jump host '{}' missing host", hop_rec.name))?,
+            port: hop_rec.port.unwrap_or(22),
+            username: hop_rec.username.clone().unwrap_or_else(|| "root".into()),
+            auth,
+            cols,
+            rows,
+            keepalive_secs: 30,
+            legacy_compat: hop_rec.legacy_compat,
+            jump_hosts: vec![],
+        });
+        cur = hop_rec.jump_host_id;
+    }
+
+    // Reverse so index 0 is outermost bastion and last element is direct gateway to target
+    chain.reverse();
+    Ok(chain)
 }
 
 #[tauri::command]
@@ -495,37 +839,44 @@ pub async fn open_ssh_tab(
     let tid = input
         .tab_id
         .unwrap_or_else(|| format!("ssh-{}", Uuid::new_v4()));
+    let cols = input.cols.unwrap_or(100);
+    let rows = input.rows.unwrap_or(30);
 
-    let auth = if let Some(ref key_path) = input.private_key_path {
-        SshAuth::PrivateKeyFile {
-            path: PathBuf::from(key_path),
-            passphrase: input.private_key_passphrase.clone(),
-        }
-    } else if let Some(ref pw) = input.password {
-        SshAuth::Password(pw.clone())
-    } else if let Some(ref sid) = input.saved_session_id {
-        let maybe_rec = state
-            .store
-            .lock()
-            .map_err(|e| e.to_string())?
-            .get_session(sid)
-            .map_err(|e| e.to_string())?;
-        if let Some(rec) = maybe_rec {
-            if let Some(blob) = rec.encrypted_secret {
-                let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
-                let dek = dek_guard
-                    .as_ref()
-                    .ok_or_else(|| "Vault is locked; unlock to use saved credentials".to_string())?;
-                let plain = decrypt_secret(dek, &blob).map_err(|e| e.to_string())?;
-                SshAuth::Password(String::from_utf8_lossy(&plain).into_owned())
-            } else {
-                return Err("No credentials provided for SSH session".into());
+    let (auth, jump_hosts, legacy_compat) = {
+        let store_guard = state.store.lock().map_err(|e| e.to_string())?;
+        let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+        let saved_rec = match input.saved_session_id {
+            Some(ref sid) => store_guard.get_session(sid).map_err(|e| e.to_string())?,
+            None => None,
+        };
+
+        let resolved_auth = if input.use_agent.unwrap_or(false) {
+            SshAuth::Agent
+        } else if let Some(ref key_path) = input.private_key_path {
+            SshAuth::PrivateKeyFile {
+                path: PathBuf::from(key_path),
+                passphrase: input.private_key_passphrase.clone(),
             }
+        } else if let Some(ref pw) = input.password {
+            SshAuth::Password(pw.clone())
+        } else if let Some(ref rec) = saved_rec {
+            build_auth_from_record(&store_guard, dek_guard.as_ref(), rec)?
         } else {
-            return Err("Saved session not found".into());
-        }
-    } else {
-        return Err("Provide either password, private_key_path, or saved_session_id".into());
+            return Err("Provide password, private_key_path, use_agent, or saved_session_id".into());
+        };
+
+        let resolved_jumps = if let Some(ref rec) = saved_rec {
+            resolve_jump_host_chain(&store_guard, dek_guard.as_ref(), rec.jump_host_id.as_deref(), cols, rows)?
+        } else {
+            vec![]
+        };
+
+        let legacy = input
+            .legacy_compat
+            .or_else(|| saved_rec.as_ref().map(|r| r.legacy_compat))
+            .unwrap_or(false);
+
+        (resolved_auth, resolved_jumps, legacy)
     };
 
     let params = SshConnectParams {
@@ -533,11 +884,11 @@ pub async fn open_ssh_tab(
         port: input.port,
         username: input.username.clone(),
         auth,
-        cols: input.cols.unwrap_or(100),
-        rows: input.rows.unwrap_or(30),
+        cols,
+        rows,
         keepalive_secs: 30,
-        legacy_compat: input.legacy_compat.unwrap_or(false),
-        jump_hosts: vec![],
+        legacy_compat,
+        jump_hosts,
     };
 
     let (trust_tx, trust_rx) = mpsc::unbounded_channel();
@@ -550,6 +901,9 @@ pub async fn open_ssh_tab(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let app_events = app.clone();
     let tab_events = tid.clone();
+    let sessions_bg = Arc::clone(&state.sessions);
+    let sftp_bg = Arc::clone(&state.sftp_clients);
+    let tunnels_bg = Arc::clone(&state.running_tunnels);
     let highlight_on = input.syntax_highlight.unwrap_or(true);
     let mut logger = if input.logging_enabled.unwrap_or(false) {
         SessionLogger::open(&state.logs_dir, &input.host).ok()
@@ -558,73 +912,109 @@ pub async fn open_ssh_tab(
     };
 
     tokio::spawn(async move {
-        while let Some(ev) = ev_rx.recv().await {
-            match ev {
-                SshEvent::Output(bytes) => {
-                    if let Some(ref mut log) = logger {
-                        let _ = log.write_chunk(&bytes);
-                    }
-                    let cwd = parse_osc7_cwd(&bytes);
-                    let text = String::from_utf8_lossy(&bytes);
-                    let rendered = highlight_line(&text, highlight_on);
-                    let _ = app_events.emit(
-                        "terminal:output",
-                        TerminalOutputPayload {
-                            tab_id: tab_events.clone(),
-                            data: rendered,
-                            cwd,
-                        },
-                    );
-                }
-                SshEvent::HostKeyPrompt {
-                    jump_chain_hash,
-                    host_port,
-                    key_type,
-                    fingerprint,
-                } => {
-                    let _ = app_events.emit(
-                        "ssh:host_key_prompt",
-                        HostKeyPromptPayload {
-                            tab_id: tab_events.clone(),
+        let mut utf8 = Utf8StreamDecoder::default();
+        let mut batch = Vec::<u8>::new();
+        let mut ticker = tokio::time::interval(Duration::from_millis(12));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let flush_batch = |batch: &mut Vec<u8>, utf8: &mut Utf8StreamDecoder, logger: &mut Option<SessionLogger>| {
+            if batch.is_empty() {
+                return;
+            }
+            if let Some(ref mut log) = logger {
+                let _ = log.write_chunk(batch);
+            }
+            let cwd = parse_osc7_cwd(batch);
+            let text = utf8.push(batch);
+            batch.clear();
+            if !text.is_empty() || cwd.is_some() {
+                let rendered = highlight_line(&text, highlight_on);
+                let _ = app_events.emit(
+                    "terminal:output",
+                    TerminalOutputPayload {
+                        tab_id: tab_events.clone(),
+                        data: rendered,
+                        cwd,
+                    },
+                );
+            }
+        };
+
+        loop {
+            tokio::select! {
+                maybe_ev = ev_rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        flush_batch(&mut batch, &mut utf8, &mut logger);
+                        break;
+                    };
+                    match ev {
+                        SshEvent::Output(bytes) => {
+                            batch.extend_from_slice(&bytes);
+                        }
+                        SshEvent::HostKeyPrompt {
                             jump_chain_hash,
                             host_port,
                             key_type,
                             fingerprint,
-                        },
-                    );
-                }
-                SshEvent::HostKeyMismatch {
-                    jump_chain_hash,
-                    host_port,
-                    expected,
-                    actual,
-                } => {
-                    let _ = app_events.emit(
-                        "ssh:host_key_mismatch",
-                        HostKeyMismatchPayload {
-                            tab_id: tab_events.clone(),
+                        } => {
+                            let _ = app_events.emit(
+                                "ssh:host_key_prompt",
+                                HostKeyPromptPayload {
+                                    tab_id: tab_events.clone(),
+                                    jump_chain_hash,
+                                    host_port,
+                                    key_type,
+                                    fingerprint,
+                                },
+                            );
+                        }
+                        SshEvent::HostKeyMismatch {
                             jump_chain_hash,
                             host_port,
                             expected,
                             actual,
-                        },
-                    );
+                        } => {
+                            let _ = app_events.emit(
+                                "ssh:host_key_mismatch",
+                                HostKeyMismatchPayload {
+                                    tab_id: tab_events.clone(),
+                                    jump_chain_hash,
+                                    host_port,
+                                    expected,
+                                    actual,
+                                },
+                            );
+                        }
+                        SshEvent::Connected { host_port } => {
+                            let _ = app_events.emit("ssh:connected", (tab_events.clone(), host_port));
+                        }
+                        SshEvent::Disconnected { reason } => {
+                            flush_batch(&mut batch, &mut utf8, &mut logger);
+                            let _ = sessions_bg.close(&tab_events);
+                            sftp_bg.lock().await.remove(&tab_events);
+                            if let Ok(mut guard) = tunnels_bg.lock() {
+                                guard.retain(|_, t| t.ssh_tab_id != tab_events);
+                            }
+                            let _ = app_events.emit(
+                                "terminal:closed",
+                                TerminalClosedPayload {
+                                    tab_id: tab_events.clone(),
+                                    reason,
+                                },
+                            );
+                            break;
+                        }
+                    }
                 }
-                SshEvent::Connected { host_port } => {
-                    let _ = app_events.emit("ssh:connected", (tab_events.clone(), host_port));
-                }
-                SshEvent::Disconnected { reason } => {
-                    let _ = app_events.emit("terminal:closed", (tab_events.clone(), reason));
+                _ = ticker.tick() => {
+                    flush_batch(&mut batch, &mut utf8, &mut logger);
                 }
             }
         }
     });
 
     let res = connect_ssh(params, Arc::clone(&state.store), trust_rx, ev_tx).await;
-    let _ = state
-        .pending_trust
-        .lock()
-        .map(|mut m| m.remove(&tid));
+    let _ = state.pending_trust.lock().map(|mut m| m.remove(&tid));
 
     let handle = res.map_err(|e| e.to_string())?;
     state
@@ -734,22 +1124,38 @@ pub fn tab_resize(
 }
 
 #[tauri::command]
-pub fn tab_close(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
+pub async fn tab_close(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
+    state.stop_tunnels_for_tab(&tab_id);
+    state.sftp_clients.lock().await.remove(&tab_id);
     state.sessions.close(&tab_id).map_err(|e| e.to_string())
 }
 
 // =========================================================================
-// 4. Multiplexed SFTP Commands (FR-201..FR-205)
+// 4. Cached Multiplexed SFTP Commands (FR-201..FR-205 — I3)
 // =========================================================================
 
-async fn open_tab_sftp(state: &AppState, tab_id: &str) -> Result<SftpClient, String> {
+async fn get_or_open_sftp(state: &AppState, tab_id: &str) -> Result<Arc<SftpClient>, String> {
+    {
+        let cache = state.sftp_clients.lock().await;
+        if let Some(client) = cache.get(tab_id) {
+            return Ok(Arc::clone(client));
+        }
+    }
     let handle = state
         .sessions
         .get_ssh_raw_handle(tab_id)
         .ok_or_else(|| format!("Tab '{tab_id}' is not an active SSH session"))?;
-    SftpClient::open_from_raw(handle)
+    let client = Arc::new(
+        SftpClient::open_from_raw(handle)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    state
+        .sftp_clients
+        .lock()
         .await
-        .map_err(|e| e.to_string())
+        .insert(tab_id.to_string(), Arc::clone(&client));
+    Ok(client)
 }
 
 #[tauri::command]
@@ -758,7 +1164,7 @@ pub async fn sftp_list_dir(
     tab_id: String,
     path: String,
 ) -> Result<Vec<RemoteEntry>, String> {
-    let client = open_tab_sftp(&state, &tab_id).await?;
+    let client = get_or_open_sftp(&state, &tab_id).await?;
     client.list_dir(&path).await.map_err(|e| e.to_string())
 }
 
@@ -768,7 +1174,7 @@ pub async fn sftp_read_text(
     tab_id: String,
     remote_path: String,
 ) -> Result<String, String> {
-    let client = open_tab_sftp(&state, &tab_id).await?;
+    let client = get_or_open_sftp(&state, &tab_id).await?;
     client
         .read_text(&remote_path)
         .await
@@ -782,7 +1188,7 @@ pub async fn sftp_write_text(
     remote_path: String,
     content: String,
 ) -> Result<(), String> {
-    let client = open_tab_sftp(&state, &tab_id).await?;
+    let client = get_or_open_sftp(&state, &tab_id).await?;
     client
         .write_text(&remote_path, &content)
         .await
@@ -795,8 +1201,22 @@ pub async fn sftp_mkdir(
     tab_id: String,
     remote_path: String,
 ) -> Result<(), String> {
-    let client = open_tab_sftp(&state, &tab_id).await?;
+    let client = get_or_open_sftp(&state, &tab_id).await?;
     client.mkdir(&remote_path).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn sftp_rename(
+    state: State<'_, AppState>,
+    tab_id: String,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    let client = get_or_open_sftp(&state, &tab_id).await?;
+    client
+        .rename(&old_path, &new_path)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -805,15 +1225,42 @@ pub async fn sftp_delete_file(
     tab_id: String,
     remote_path: String,
 ) -> Result<(), String> {
-    let client = open_tab_sftp(&state, &tab_id).await?;
+    let client = get_or_open_sftp(&state, &tab_id).await?;
     client
         .delete_file(&remote_path)
         .await
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub async fn sftp_delete_dir(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+) -> Result<(), String> {
+    let client = get_or_open_sftp(&state, &tab_id).await?;
+    client
+        .delete_dir(&remote_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn sftp_chmod(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+    mode: u32,
+) -> Result<(), String> {
+    let client = get_or_open_sftp(&state, &tab_id).await?;
+    client
+        .chmod(&remote_path, mode)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // =========================================================================
-// 5. Tunnels & Snippets (FR-303, FR-305)
+// 5. Tunnels (-L, -R, -D) & Snippets (FR-303, FR-305 — I2)
 // =========================================================================
 
 #[tauri::command]
@@ -841,8 +1288,15 @@ pub async fn start_tunnel(
         .get_ssh_raw_handle(&ssh_tab_id)
         .ok_or_else(|| format!("SSH tab '{ssh_tab_id}' not active"))?;
 
-    let running = match mode.as_str() {
-        "local" => start_local_tunnel_raw(
+    // Drop any previous running instance of the same tunnel before rebinding
+    state
+        .running_tunnels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&tunnel_id);
+
+    let running = match mode.to_lowercase().as_str() {
+        "local" | "l" => start_local_tunnel_raw(
             handle,
             &local_bind,
             remote_host.unwrap_or_else(|| "127.0.0.1".into()),
@@ -850,7 +1304,22 @@ pub async fn start_tunnel(
         )
         .await
         .map_err(|e| e.to_string())?,
-        "dynamic" => start_dynamic_socks5_raw(handle, &local_bind)
+        "remote" | "r" => {
+            let forwards = state
+                .sessions
+                .get_ssh_remote_forwards(&ssh_tab_id)
+                .ok_or_else(|| format!("SSH tab '{ssh_tab_id}' not active"))?;
+            start_remote_tunnel_raw(
+                handle,
+                forwards,
+                remote_host.as_deref().unwrap_or("127.0.0.1"),
+                remote_port.unwrap_or(8080),
+                local_bind.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        "dynamic" | "d" => start_dynamic_socks5_raw(handle, &local_bind)
             .await
             .map_err(|e| e.to_string())?,
         other => return Err(format!("Unsupported tunnel mode: {other}")),
@@ -860,11 +1329,13 @@ pub async fn start_tunnel(
         .local_addr
         .map(|a| a.to_string())
         .unwrap_or(local_bind);
-    state
-        .running_tunnels
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(tunnel_id, running);
+    state.running_tunnels.lock().map_err(|e| e.to_string())?.insert(
+        tunnel_id,
+        TrackedTunnel {
+            ssh_tab_id,
+            _handle: running,
+        },
+    );
     Ok(bound)
 }
 
@@ -902,7 +1373,7 @@ pub fn upsert_snippet(
 }
 
 // =========================================================================
-// 6. Phase 4: Daemons, Tools, Diff, X11, Packages & Customizer (FR-401..FR-409)
+// 6. Phase 4: Daemons, KeyGen, Subnet/Scanner, Diff, X11, Packages & Customizer
 // =========================================================================
 
 #[tauri::command]
@@ -913,6 +1384,14 @@ pub async fn start_daemon(
     bind: String,
     root_dir: Option<String>,
 ) -> Result<String, String> {
+    let key = kind.to_lowercase();
+    // Stop any previous daemon of this kind before rebinding to prevent AddrInUse (I4)
+    state
+        .running_daemons
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&key);
+
     let (log_tx, mut log_rx) = mpsc::unbounded_channel::<DaemonLogEvent>();
     let app_logs = app.clone();
     tokio::spawn(async move {
@@ -922,11 +1401,11 @@ pub async fn start_daemon(
     });
 
     let root = root_dir
-        .map(PathBuf::from)
+        .map(|p| expand_tilde(&PathBuf::from(p)))
         .unwrap_or_else(|| state.data_dir.join("daemon-root"));
     let _ = std::fs::create_dir_all(&root);
 
-    let daemon = match kind.to_lowercase().as_str() {
+    let daemon = match key.as_str() {
         "tftp" => start_tftp_server(&bind, root, log_tx)
             .await
             .map_err(|e| e.to_string())?,
@@ -934,6 +1413,9 @@ pub async fn start_daemon(
             .await
             .map_err(|e| e.to_string())?,
         "syslog" => start_syslog_receiver(&bind, log_tx)
+            .await
+            .map_err(|e| e.to_string())?,
+        "ftp" => start_ftp_server(&bind, "rustterm".into(), "rustterm".into(), log_tx)
             .await
             .map_err(|e| e.to_string())?,
         other => return Err(format!("Unsupported daemon kind: {other}")),
@@ -944,7 +1426,7 @@ pub async fn start_daemon(
         .running_daemons
         .lock()
         .map_err(|e| e.to_string())?
-        .insert(kind.to_lowercase(), daemon);
+        .insert(key, daemon);
     Ok(bound)
 }
 
@@ -959,12 +1441,21 @@ pub fn stop_daemon(state: State<'_, AppState>, kind: String) -> Result<bool, Str
 }
 
 #[tauri::command]
-pub fn generate_ssh_key(
+pub async fn generate_ssh_key(
     algorithm: KeyAlgorithm,
     comment: String,
-    passphrase: Option<String>,
+    mut passphrase: Option<String>,
 ) -> Result<GeneratedKeyPair, String> {
-    generate_ssh_keypair(algorithm, &comment, passphrase.as_deref()).map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        let res = generate_ssh_keypair(algorithm, &comment, passphrase.as_deref())
+            .map_err(|e| e.to_string());
+        if let Some(ref mut pw) = passphrase {
+            pw.zeroize();
+        }
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1016,34 +1507,53 @@ pub fn list_packages() -> Vec<PackageCatalogItem> {
 }
 
 #[tauri::command]
-pub fn export_profile_bundle(
+pub async fn export_profile_bundle(
     state: State<'_, AppState>,
     profile_name: String,
-    passphrase: String,
+    mut passphrase: String,
     strip_secrets: bool,
 ) -> Result<String, String> {
-    let guard = state.store.lock().map_err(|e| e.to_string())?;
-    let bytes = export_encrypted_profile(
-        &guard,
-        &profile_name,
-        WorkspaceSettings::default(),
-        vec![],
-        &passphrase,
-        strip_secrets,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(B64.encode(bytes))
+    let store = Arc::clone(&state.store);
+    let dek_arc = Arc::clone(&state.dek);
+    tokio::task::spawn_blocking(move || {
+        let store_guard = store.lock().map_err(|e| e.to_string())?;
+        let dek_guard = dek_arc.lock().map_err(|e| e.to_string())?;
+        let bytes = export_encrypted_profile(
+            &store_guard,
+            &profile_name,
+            WorkspaceSettings::default(),
+            vec![],
+            &passphrase,
+            strip_secrets,
+            dek_guard.as_ref(),
+        )
+        .map_err(|e| e.to_string());
+        passphrase.zeroize();
+        bytes.map(|b| B64.encode(b))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn import_profile_bundle(
+pub async fn import_profile_bundle(
     state: State<'_, AppState>,
     bundle_b64: String,
-    passphrase: String,
+    mut passphrase: String,
 ) -> Result<WorkspaceProfileBundle, String> {
     let bytes = B64.decode(bundle_b64).map_err(|e| e.to_string())?;
-    let guard = state.store.lock().map_err(|e| e.to_string())?;
-    import_encrypted_profile(&guard, &bytes, &passphrase).map_err(|e| e.to_string())
+    let store = Arc::clone(&state.store);
+    let dek_arc = Arc::clone(&state.dek);
+    tokio::task::spawn_blocking(move || {
+        let store_guard = store.lock().map_err(|e| e.to_string())?;
+        let dek_guard = dek_arc.lock().map_err(|e| e.to_string())?;
+        let res = import_encrypted_profile(&store_guard, &bytes, &passphrase, dek_guard.as_ref())
+            .map_err(|e| e.to_string());
+        passphrase.zeroize();
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -1075,7 +1585,6 @@ mod tests {
             },
         );
 
-        // Lock vault: DEK must be cleared, but live terminal tab stays operational!
         assert!(state.lock_vault_now());
         assert!(state.dek.lock().unwrap().is_none());
         state.sessions.write("tab-live", b"still running\n").unwrap();
@@ -1097,5 +1606,132 @@ mod tests {
 
         assert!(state.check_idle_autolock());
         assert!(state.dek.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn upsert_session_preserves_saved_secret_when_editing_metadata() {
+        let state = test_state();
+        let dek = state
+            .store
+            .lock()
+            .unwrap()
+            .initialize_vault("VaultKey#2026")
+            .unwrap();
+        *state.dek.lock().unwrap() = Some(dek);
+
+        let created = state
+            .upsert_session_inner(UpsertSessionInput {
+                id: Some("sess-1".into()),
+                folder_id: None,
+                name: "SW-Core-01".into(),
+                protocol: Protocol::Ssh,
+                host: Some("10.0.0.1".into()),
+                port: Some(22),
+                username: Some("netadmin".into()),
+                jump_host_id: None,
+                auth_type: AuthType::Password,
+                ssh_key_id: None,
+                plaintext_secret: Some("CiscoSecret!99".into()),
+                clear_secret: None,
+                legacy_compat: Some(true),
+                options_json: None,
+            })
+            .unwrap();
+        assert!(created.has_secret);
+
+        // Edit session name without passing plaintext_secret -> secret MUST stay intact!
+        let edited = state
+            .upsert_session_inner(UpsertSessionInput {
+                id: Some("sess-1".into()),
+                folder_id: None,
+                name: "SW-Core-01-Renamed".into(),
+                protocol: Protocol::Ssh,
+                host: Some("10.0.0.1".into()),
+                port: Some(22),
+                username: Some("netadmin".into()),
+                jump_host_id: None,
+                auth_type: AuthType::Password,
+                ssh_key_id: None,
+                plaintext_secret: None,
+                clear_secret: None,
+                legacy_compat: Some(true),
+                options_json: None,
+            })
+            .unwrap();
+        assert!(edited.has_secret);
+
+        let stored = state.store.lock().unwrap().get_session("sess-1").unwrap().unwrap();
+        let dek_guard = state.dek.lock().unwrap();
+        let dec = decrypt_secret(dek_guard.as_ref().unwrap(), stored.encrypted_secret.as_ref().unwrap()).unwrap();
+        assert_eq!(&*dec, b"CiscoSecret!99");
+    }
+
+    #[test]
+    fn resolves_multihop_jump_host_chain_in_outer_to_inner_order() {
+        let state = test_state();
+        let dek = state
+            .store
+            .lock()
+            .unwrap()
+            .initialize_vault("JumpVault#2026")
+            .unwrap();
+        *state.dek.lock().unwrap() = Some(dek);
+
+        state
+            .upsert_session_inner(UpsertSessionInput {
+                id: Some("bastion-1".into()),
+                folder_id: None,
+                name: "Bastion-Outer".into(),
+                protocol: Protocol::Ssh,
+                host: Some("203.0.113.10".into()),
+                port: Some(2222),
+                username: Some("ops".into()),
+                jump_host_id: None,
+                auth_type: AuthType::Password,
+                ssh_key_id: None,
+                plaintext_secret: Some("pw1".into()),
+                clear_secret: None,
+                legacy_compat: None,
+                options_json: None,
+            })
+            .unwrap();
+
+        state
+            .upsert_session_inner(UpsertSessionInput {
+                id: Some("bastion-2".into()),
+                folder_id: None,
+                name: "Bastion-Inner".into(),
+                protocol: Protocol::Ssh,
+                host: Some("172.16.0.2".into()),
+                port: Some(22),
+                username: Some("ops".into()),
+                jump_host_id: Some("bastion-1".into()),
+                auth_type: AuthType::Password,
+                ssh_key_id: None,
+                plaintext_secret: Some("pw2".into()),
+                clear_secret: None,
+                legacy_compat: None,
+                options_json: None,
+            })
+            .unwrap();
+
+        let store_guard = state.store.lock().unwrap();
+        let dek_guard = state.dek.lock().unwrap();
+        let chain = resolve_jump_host_chain(&store_guard, dek_guard.as_ref(), Some("bastion-2"), 80, 24).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].host, "203.0.113.10");
+        assert_eq!(chain[1].host, "172.16.0.2");
+    }
+
+    #[test]
+    fn utf8_stream_decoder_preserves_split_multibyte_characters() {
+        let mut dec = Utf8StreamDecoder::default();
+        let full = "Halo 🚀 RustTerm ✓";
+        let bytes = full.as_bytes();
+        // Split right in the middle of the 4-byte rocket emoji!
+        let split = 7;
+        let p1 = dec.push(&bytes[..split]);
+        let p2 = dec.push(&bytes[split..]);
+        assert_eq!(format!("{p1}{p2}"), full);
     }
 }

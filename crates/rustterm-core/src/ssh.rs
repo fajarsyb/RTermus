@@ -1,22 +1,29 @@
 //! Pure-Rust async SSHv2 client built on `russh` with:
-//! - Jump-host-scoped TOFU & MITM host key verification (FR-106)
-//! - Password, Private Key (file or vault PEM), SSH Agent & Keyboard-Interactive auth (FR-105)
+//! - Jump-host-scoped TOFU & MITM host key verification on EVERY hop (FR-106)
+//! - Password, Private Key (file with `~` expansion or vault PEM), SSH Agent & Keyboard-Interactive auth (FR-105)
 //! - Opt-in Legacy Network Device compatibility profile for Cisco IOS (FR-105)
 //! - Multi-hop SSH Gateway / Jump Host chaining via `direct-tcpip` (FR-109)
+//! - Concurrent RwLock handle multiplexing for SFTP & Local/Remote/Dynamic Tunnels (FR-201, FR-303)
 
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::client::{self, AuthResult, Config, Handle, Handler, KeyboardInteractiveAuthResponse};
+use russh::client::{self, AuthResult, Config, Handle, Handler, KeyboardInteractiveAuthResponse, Msg};
 use russh::keys::{decode_secret_key, load_secret_key, ssh_key, PrivateKeyWithHashAlg};
-use russh::ChannelMsg;
+use russh::{Channel, ChannelMsg};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, RwLock};
+use zeroize::Zeroize;
 
 use crate::known_hosts::{trust_host_key, verify_host_key, HostKeyDecision};
 use crate::store::Store;
+
+pub type SharedSshClientHandle = Arc<RwLock<Handle<RustTermSshHandler>>>;
+pub type RemoteForwardTable = Arc<Mutex<HashMap<u32, String>>>;
 
 #[derive(Debug, Error)]
 pub enum SshError {
@@ -34,7 +41,21 @@ pub enum SshError {
     JumpHostCycle,
 }
 
-#[derive(Debug, Clone)]
+/// Expands a leading `~` or `~/` to the current user's OS home directory across macOS, Linux, and Windows.
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" || s.starts_with("~/") || s.starts_with("~\\") {
+        if let Some(base) = directories::BaseDirs::new() {
+            if s.len() <= 2 {
+                return base.home_dir().to_path_buf();
+            }
+            return base.home_dir().join(&s[2..]);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[derive(Clone)]
 pub enum SshAuth {
     Password(String),
     PrivateKeyFile {
@@ -45,12 +66,61 @@ pub enum SshAuth {
         pem: String,
         passphrase: Option<String>,
     },
+    Agent,
     KeyboardInteractive {
         responses: Vec<String>,
     },
 }
 
-#[derive(Debug, Clone)]
+impl Drop for SshAuth {
+    fn drop(&mut self) {
+        match self {
+            SshAuth::Password(pw) => pw.zeroize(),
+            SshAuth::PrivateKeyFile { passphrase, .. } => {
+                if let Some(pw) = passphrase {
+                    pw.zeroize();
+                }
+            }
+            SshAuth::PrivateKeyPem { pem, passphrase } => {
+                pem.zeroize();
+                if let Some(pw) = passphrase {
+                    pw.zeroize();
+                }
+            }
+            SshAuth::Agent => {}
+            SshAuth::KeyboardInteractive { responses } => {
+                for r in responses {
+                    r.zeroize();
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for SshAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SshAuth::Password(_) => f.write_str("SshAuth::Password([REDACTED])"),
+            SshAuth::PrivateKeyFile { path, passphrase } => f
+                .debug_struct("SshAuth::PrivateKeyFile")
+                .field("path", path)
+                .field("passphrase", &passphrase.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            SshAuth::PrivateKeyPem { passphrase, .. } => f
+                .debug_struct("SshAuth::PrivateKeyPem")
+                .field("pem", &"[REDACTED]")
+                .field("passphrase", &passphrase.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            SshAuth::Agent => f.write_str("SshAuth::Agent"),
+            SshAuth::KeyboardInteractive { responses } => f
+                .debug_struct("SshAuth::KeyboardInteractive")
+                .field("responses_count", &responses.len())
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct SshConnectParams {
     pub host: String,
     pub port: u16,
@@ -64,6 +134,19 @@ pub struct SshConnectParams {
     pub jump_hosts: Vec<SshConnectParams>,
 }
 
+impl std::fmt::Debug for SshConnectParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshConnectParams")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("auth", &self.auth)
+            .field("legacy_compat", &self.legacy_compat)
+            .field("jump_hosts_len", &self.jump_hosts.len())
+            .finish()
+    }
+}
+
 impl SshConnectParams {
     pub fn validate(&self) -> Result<(), SshError> {
         if self.host.trim().is_empty() {
@@ -75,7 +158,6 @@ impl SshConnectParams {
         if self.username.trim().is_empty() {
             return Err(SshError::InvalidParams("username must not be empty".into()));
         }
-        // Detect jump-host cycles via host:port identity
         let mut seen = std::collections::HashSet::new();
         seen.insert(format!("{}:{}", self.host, self.port));
         for hop in &self.jump_hosts {
@@ -125,7 +207,8 @@ enum SshCommand {
 
 pub struct SshHandle {
     cmd_tx: mpsc::UnboundedSender<SshCommand>,
-    session_handle: Arc<tokio::sync::Mutex<Handle<RustTermSshHandler>>>,
+    session_handle: SharedSshClientHandle,
+    remote_forwards: RemoteForwardTable,
     _jump_handles: Vec<Handle<RustTermSshHandler>>,
 }
 
@@ -149,11 +232,12 @@ impl SshHandle {
         let _ = self.cmd_tx.send(SshCommand::Disconnect);
     }
 
-    /// Exposes the underlying russh session Handle so Phase 2 SFTP and Phase 3 Tunnels
-    /// can multiplex additional channels (`open_channel_session` / `channel_open_direct_tcpip`)
-    /// over the exact same authenticated SSH connection.
-    pub fn raw_handle(&self) -> Arc<tokio::sync::Mutex<Handle<RustTermSshHandler>>> {
+    pub fn raw_handle(&self) -> SharedSshClientHandle {
         Arc::clone(&self.session_handle)
+    }
+
+    pub fn remote_forwards(&self) -> RemoteForwardTable {
+        Arc::clone(&self.remote_forwards)
     }
 }
 
@@ -163,6 +247,7 @@ pub struct RustTermSshHandler {
     host_port: String,
     trust_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<bool>>>,
     events: mpsc::UnboundedSender<SshEvent>,
+    remote_forwards: RemoteForwardTable,
 }
 
 impl Handler for RustTermSshHandler {
@@ -196,9 +281,14 @@ impl Handler for RustTermSshHandler {
                     key_type: key_type.clone(),
                     fingerprint: fingerprint_sha256,
                 });
+                // Bound user prompt wait so abandoned prompts never hang tasks indefinitely
                 let trusted = {
                     let mut rx = self.trust_rx.lock().await;
-                    rx.recv().await.unwrap_or(false)
+                    tokio::time::timeout(Duration::from_secs(120), rx.recv())
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false)
                 };
                 if trusted {
                     let guard = self.store.lock().expect("store mutex poisoned");
@@ -223,9 +313,34 @@ impl Handler for RustTermSshHandler {
             Err(_) => Ok(false),
         }
     }
+
+    /// Handles incoming Remote Port Forwarding (`-R`) connections from the remote SSH server (FR-303).
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = {
+            let guard = self.remote_forwards.lock().expect("remote_forwards mutex");
+            guard.get(&connected_port).cloned()
+        };
+        if let Some(local_target) = target {
+            tokio::spawn(async move {
+                if let Ok(mut local_stream) = tokio::net::TcpStream::connect(&local_target).await {
+                    let mut remote_stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut remote_stream, &mut local_stream).await;
+                }
+            });
+        }
+        Ok(())
+    }
 }
 
-fn build_russh_config(keepalive_secs: u64, legacy_compat: bool) -> Arc<Config> {
+pub fn build_russh_config(keepalive_secs: u64, legacy_compat: bool) -> Arc<Config> {
     let mut cfg = Config {
         inactivity_timeout: Some(Duration::from_secs(3600)),
         keepalive_interval: if keepalive_secs > 0 {
@@ -237,8 +352,24 @@ fn build_russh_config(keepalive_secs: u64, legacy_compat: bool) -> Arc<Config> {
         ..Default::default()
     };
     if legacy_compat {
-        // Explicit opt-in compatibility profile for legacy Cisco IOS / network appliances
-        cfg.preferred = russh::Preferred::DEFAULT;
+        // Explicit opt-in compatibility profile for legacy Cisco IOS / network appliances (FR-105)
+        let mut kex = russh::Preferred::DEFAULT.kex.to_vec();
+        if !kex.contains(&russh::kex::DH_G14_SHA1) {
+            kex.push(russh::kex::DH_G14_SHA1);
+        }
+        if !kex.contains(&russh::kex::DH_G1_SHA1) {
+            kex.push(russh::kex::DH_G1_SHA1);
+        }
+        let mut keys = russh::Preferred::DEFAULT.key.to_vec();
+        let legacy_rsa = ssh_key::Algorithm::Rsa { hash: None };
+        if !keys.contains(&legacy_rsa) {
+            keys.push(legacy_rsa);
+        }
+        cfg.preferred = russh::Preferred {
+            kex: Cow::Owned(kex),
+            key: Cow::Owned(keys),
+            ..russh::Preferred::DEFAULT
+        };
     }
     Arc::new(cfg)
 }
@@ -254,8 +385,9 @@ async fn authenticate_session(
             .await
             .map_err(|e| SshError::AuthFailed(e.to_string()))?,
         SshAuth::PrivateKeyFile { path, passphrase } => {
-            let key = load_secret_key(path, passphrase.as_deref())
-                .map_err(|e| SshError::AuthFailed(format!("failed loading key: {e}")))?;
+            let expanded = expand_tilde(path);
+            let key = load_secret_key(&expanded, passphrase.as_deref())
+                .map_err(|e| SshError::AuthFailed(format!("failed loading key '{}': {e}", expanded.display())))?;
             let hash_alg = session
                 .best_supported_rsa_hash()
                 .await
@@ -278,6 +410,46 @@ async fn authenticate_session(
                 .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg))
                 .await
                 .map_err(|e| SshError::AuthFailed(e.to_string()))?
+        }
+        SshAuth::Agent => {
+            #[cfg(unix)]
+            {
+                let mut agent = russh::keys::agent::client::AgentClient::connect_env()
+                    .await
+                    .map_err(|e| SshError::AuthFailed(format!("SSH agent unavailable: {e}")))?;
+                let identities = agent
+                    .request_identities()
+                    .await
+                    .map_err(|e| SshError::AuthFailed(format!("SSH agent identities failed: {e}")))?;
+                let hash_alg = session
+                    .best_supported_rsa_hash()
+                    .await
+                    .map_err(|e| SshError::AuthFailed(e.to_string()))?
+                    .flatten();
+                let mut authed = false;
+                for pubkey in identities {
+                    if let Ok(res) = session
+                        .authenticate_publickey_with(username, pubkey, hash_alg, &mut agent)
+                        .await
+                    {
+                        if res.success() {
+                            authed = true;
+                            break;
+                        }
+                    }
+                }
+                if authed {
+                    AuthResult::Success
+                } else {
+                    return Err(SshError::AuthFailed("SSH agent had no accepted identities".into()));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(SshError::AuthFailed(
+                    "SSH Agent auth on this OS requires key import or private key file".into(),
+                ));
+            }
         }
         SshAuth::KeyboardInteractive { responses } => {
             let mut resp = session
@@ -326,6 +498,7 @@ pub async fn connect_ssh(
     params.validate()?;
 
     let shared_trust_rx = Arc::new(tokio::sync::Mutex::new(trust_rx));
+    let remote_forwards: RemoteForwardTable = Arc::new(Mutex::new(HashMap::new()));
     let jump_chain: Vec<String> = params.jump_hosts.iter().map(|h| h.host_port()).collect();
     let cfg = build_russh_config(params.keepalive_secs, params.legacy_compat);
     let mut jump_handles: Vec<Handle<RustTermSshHandler>> = Vec::new();
@@ -337,13 +510,12 @@ pub async fn connect_ssh(
             host_port: params.host_port(),
             trust_rx: Arc::clone(&shared_trust_rx),
             events: events.clone(),
+            remote_forwards: Arc::clone(&remote_forwards),
         };
         client::connect(cfg, (params.host.as_str(), params.port), handler)
             .await
             .map_err(|e| SshError::ConnectFailed(e.to_string()))?
     } else {
-        // Multi-hop SSH Gateway / Jump Host chaining (FR-109):
-        // every bastion hop goes through strict TOFU/MITM verification and stays alive in `jump_handles`.
         let first_hop = &params.jump_hosts[0];
         let mut hop_session = {
             let hop_handler = RustTermSshHandler {
@@ -352,6 +524,7 @@ pub async fn connect_ssh(
                 host_port: first_hop.host_port(),
                 trust_rx: Arc::clone(&shared_trust_rx),
                 events: events.clone(),
+                remote_forwards: Arc::new(Mutex::new(HashMap::new())),
             };
             let hop_cfg = build_russh_config(first_hop.keepalive_secs, first_hop.legacy_compat);
             let mut s = client::connect(hop_cfg, (first_hop.host.as_str(), first_hop.port), hop_handler)
@@ -373,6 +546,7 @@ pub async fn connect_ssh(
                 host_port: hop.host_port(),
                 trust_rx: Arc::clone(&shared_trust_rx),
                 events: events.clone(),
+                remote_forwards: Arc::new(Mutex::new(HashMap::new())),
             };
             let hop_cfg = build_russh_config(hop.keepalive_secs, hop.legacy_compat);
             let mut next_s = client::connect_stream(hop_cfg, channel.into_stream(), next_handler)
@@ -396,6 +570,7 @@ pub async fn connect_ssh(
             host_port: params.host_port(),
             trust_rx: Arc::clone(&shared_trust_rx),
             events: events.clone(),
+            remote_forwards: Arc::clone(&remote_forwards),
         };
         client::connect_stream(cfg, target_channel.into_stream(), target_handler)
             .await
@@ -432,7 +607,7 @@ pub async fn connect_ssh(
     });
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let session_arc = Arc::new(tokio::sync::Mutex::new(session));
+    let session_arc = Arc::new(RwLock::new(session));
 
     tokio::spawn(async move {
         loop {
@@ -477,6 +652,7 @@ pub async fn connect_ssh(
     Ok(SshHandle {
         cmd_tx,
         session_handle: session_arc,
+        remote_forwards,
         _jump_handles: jump_handles,
     })
 }
@@ -484,6 +660,21 @@ pub async fn connect_ssh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_secrets_and_legacy_compat_adds_cisco_kex() {
+        let auth = SshAuth::Password("TopSecretPw99!".into());
+        let dbg = format!("{auth:?}");
+        assert!(!dbg.contains("TopSecretPw99!"));
+        assert!(dbg.contains("REDACTED"));
+
+        let legacy = build_russh_config(30, true);
+        assert!(legacy.preferred.kex.contains(&russh::kex::DH_G14_SHA1));
+        assert!(legacy.preferred.key.contains(&ssh_key::Algorithm::Rsa { hash: None }));
+
+        let expanded = expand_tilde(Path::new("~/.ssh/id_ed25519"));
+        assert!(!expanded.to_string_lossy().starts_with('~'));
+    }
 
     #[test]
     fn validates_params_and_detects_jump_host_cycles() {
@@ -523,7 +714,6 @@ mod tests {
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let (tx_ev, _rx_ev) = mpsc::unbounded_channel();
         let (_tx_trust, rx_trust) = mpsc::unbounded_channel();
-        // Bind and immediately drop a TCP listener to obtain an unused ephemeral port
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unused_port = listener.local_addr().unwrap().port();
         drop(listener);

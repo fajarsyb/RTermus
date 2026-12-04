@@ -1,4 +1,4 @@
-//! Pure-Rust async Telnet client with RFC 854 IAC option negotiation (FR-302).
+//! Pure-Rust async Telnet client with stateful RFC 854 IAC option negotiation (FR-302).
 
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -21,58 +21,105 @@ pub enum TelnetError {
     Closed,
 }
 
-/// Strips RFC 854 Telnet IAC commands from incoming bytes and generates polite
-/// WONT/DONT replies so network devices proceed cleanly to the login prompt.
-pub fn process_telnet_bytes(input: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut clean = Vec::with_capacity(input.len());
-    let mut replies = Vec::new();
-    let mut i = 0;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParserState {
+    Normal,
+    Iac,
+    IacOption(u8),
+    Subneg,
+    SubnegIac,
+}
 
-    while i < input.len() {
-        if input[i] == IAC {
-            if i + 1 >= input.len() {
-                break;
-            }
-            let cmd = input[i + 1];
-            match cmd {
-                IAC => {
-                    clean.push(IAC);
-                    i += 2;
-                }
-                DO | DONT | WILL | WONT => {
-                    if i + 2 >= input.len() {
-                        break;
-                    }
-                    let opt = input[i + 2];
-                    if cmd == DO {
-                        replies.extend_from_slice(&[IAC, WONT, opt]);
-                    } else if cmd == WILL {
-                        replies.extend_from_slice(&[IAC, DONT, opt]);
-                    }
-                    i += 3;
-                }
-                SB => {
-                    // Skip subnegotiation until IAC SE
-                    i += 2;
-                    while i + 1 < input.len() {
-                        if input[i] == IAC && input[i + 1] == SE {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-                _ => {
-                    i += 2;
-                }
-            }
-        } else {
-            clean.push(input[i]);
-            i += 1;
+/// Stateful RFC 854 Telnet stream parser that cleanly preserves IAC sequences split
+/// across arbitrary TCP packet boundaries.
+#[derive(Debug, Clone)]
+pub struct TelnetParser {
+    state: ParserState,
+}
+
+impl Default for TelnetParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TelnetParser {
+    pub fn new() -> Self {
+        Self {
+            state: ParserState::Normal,
         }
     }
 
-    (clean, replies)
+    pub fn feed(&mut self, input: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut clean = Vec::with_capacity(input.len());
+        let mut replies = Vec::new();
+
+        for &b in input {
+            match self.state {
+                ParserState::Normal => {
+                    if b == IAC {
+                        self.state = ParserState::Iac;
+                    } else {
+                        clean.push(b);
+                    }
+                }
+                ParserState::Iac => match b {
+                    IAC => {
+                        clean.push(IAC);
+                        self.state = ParserState::Normal;
+                    }
+                    DO | DONT | WILL | WONT => {
+                        self.state = ParserState::IacOption(b);
+                    }
+                    SB => {
+                        self.state = ParserState::Subneg;
+                    }
+                    _ => {
+                        self.state = ParserState::Normal;
+                    }
+                },
+                ParserState::IacOption(cmd) => {
+                    if cmd == DO {
+                        replies.extend_from_slice(&[IAC, WONT, b]);
+                    } else if cmd == WILL {
+                        replies.extend_from_slice(&[IAC, DONT, b]);
+                    }
+                    self.state = ParserState::Normal;
+                }
+                ParserState::Subneg => {
+                    if b == IAC {
+                        self.state = ParserState::SubnegIac;
+                    }
+                }
+                ParserState::SubnegIac => {
+                    if b == SE {
+                        self.state = ParserState::Normal;
+                    } else if b != IAC {
+                        self.state = ParserState::Subneg;
+                    }
+                }
+            }
+        }
+
+        (clean, replies)
+    }
+}
+
+/// Stateless convenience wrapper for single-buffer IAC parsing.
+pub fn process_telnet_bytes(input: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    TelnetParser::new().feed(input)
+}
+
+/// Escapes literal `0xFF` bytes in user payload as RFC 854 `IAC IAC`.
+pub fn escape_telnet_outgoing(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for &b in data {
+        out.push(b);
+        if b == IAC {
+            out.push(IAC);
+        }
+    }
+    out
 }
 
 pub struct TelnetHandle {
@@ -98,14 +145,21 @@ where
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let reply_tx = write_tx.clone();
+    let (raw_reply_tx, mut raw_reply_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
     tokio::spawn(async move {
+        let mut parser = TelnetParser::new();
         let mut buf = [0u8; 4096];
         loop {
             tokio::select! {
-                Some(out) = write_rx.recv() => {
-                    if writer.write_all(&out).await.is_err() {
+                Some(user_data) = write_rx.recv() => {
+                    let escaped = escape_telnet_outgoing(&user_data);
+                    if writer.write_all(&escaped).await.is_err() {
+                        break;
+                    }
+                }
+                Some(reply) = raw_reply_rx.recv() => {
+                    if writer.write_all(&reply).await.is_err() {
                         break;
                     }
                 }
@@ -113,9 +167,9 @@ where
                     match res {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let (clean, replies) = process_telnet_bytes(&buf[..n]);
+                            let (clean, replies) = parser.feed(&buf[..n]);
                             if !replies.is_empty() {
-                                let _ = reply_tx.send(replies);
+                                let _ = raw_reply_tx.send(replies);
                             }
                             if !clean.is_empty() && on_output.send(clean).is_err() {
                                 break;
@@ -154,24 +208,54 @@ mod tests {
         assert_eq!(replies, vec![IAC, WONT, 24, IAC, DONT, 1]);
     }
 
+    #[test]
+    fn stateful_parser_handles_fragmented_iac_and_subnegotiation_across_chunks() {
+        let mut p = TelnetParser::new();
+        let (c1, r1) = p.feed(&[b'A', IAC, DO]);
+        assert_eq!(c1, b"A");
+        assert!(r1.is_empty());
+
+        let (c2, r2) = p.feed(&[24, IAC, SB, 24, 1]);
+        assert!(c2.is_empty());
+        assert_eq!(r2, vec![IAC, WONT, 24]);
+
+        let (c3, r3) = p.feed(&[IAC, SE, b'B']);
+        assert_eq!(c3, b"B");
+        assert!(r3.is_empty());
+
+        assert_eq!(escape_telnet_outgoing(&[1, IAC, 2]), vec![1, IAC, IAC, 2]);
+    }
+
     #[tokio::test]
     async fn duplex_telnet_negotiates_and_exchanges_text() {
         let (client_io, mut server_io) = tokio::io::duplex(4096);
-
         let server = tokio::spawn(async move {
-            server_io.write_all(&[IAC, DO, 31, b'S', b'W', b'>']).await.unwrap();
+            server_io.write_all(&[IAC, DO, 24]).await.unwrap();
+            server_io.write_all(b"Router>").await.unwrap();
+            let mut got = Vec::new();
             let mut buf = [0u8; 64];
-            let n = server_io.read(&mut buf).await.unwrap();
-            assert!(buf[..n].windows(3).any(|w| w == [IAC, WONT, 31]));
+            while !got.windows(6).any(|w| w == b"enable") {
+                let n = server_io.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            got
         });
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let _handle = attach_telnet_stream(client_io, tx);
-        let got = timeout(Duration::from_secs(2), rx.recv())
+        let handle = attach_telnet_stream(client_io, tx);
+
+        let received = timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(got, b"SW>");
-        server.await.unwrap();
+        assert_eq!(received, b"Router>");
+
+        handle.write_input(b"enable\r\n".to_vec()).unwrap();
+        let server_got = timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+        assert!(server_got.starts_with(&[IAC, WONT, 24]));
+        assert!(server_got.windows(6).any(|w| w == b"enable"));
     }
 }

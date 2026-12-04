@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Eye, EyeOff, Lock, Save, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import type {
   AuthType,
@@ -378,6 +378,10 @@ interface RemoteEditorModalProps {
 
 export function RemoteEditorModal({ file, onClose, onSaveUpload }: RemoteEditorModalProps) {
   const [content, setContent] = useState(file?.entry.content ?? "");
+
+  useEffect(() => {
+    setContent(file?.entry.content ?? "");
+  }, [file]);
 
   if (!file) return null;
 

@@ -1,12 +1,17 @@
-//! Built-in Network Servers / Daemons: TFTP (RFC 1350), HTTP Static Server,
-//! Syslog UDP Receiver (RFC 3164/5424), and Auth FTP Control Server (FR-401).
+//! Built-in Network Servers / Daemons:
+//! - TFTP Server (RFC 1350 multi-block RRQ/WRQ)
+//! - Async HTTP Static & Directory Listing Server (HTML/XSS-escaped, symlink-jailed)
+//! - Syslog UDP Receiver (RFC 3164/5424)
+//! - Authenticated FTP Control Server (RFC 959)
+//! Covers FR-401.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, watch};
 
@@ -45,8 +50,11 @@ impl Drop for RunningDaemon {
 }
 
 /// Safely joins an untrusted client filename/path against a daemon root directory,
-/// strictly blocking `..`, root prefixes, and Windows drive escapes.
+/// strictly blocking `\0`, `\`, `..`, root prefixes, Windows drive escapes, AND symlink escapes!
 pub fn safe_join_root(root: &Path, untrusted_rel: &str) -> Result<PathBuf, DaemonError> {
+    if untrusted_rel.contains('\0') || untrusted_rel.contains('\\') {
+        return Err(DaemonError::PathTraversal(untrusted_rel.to_string()));
+    }
     let trimmed = untrusted_rel.trim_start_matches('/');
     let rel = Path::new(trimmed);
     let mut safe = root.to_path_buf();
@@ -59,11 +67,65 @@ pub fn safe_join_root(root: &Path, untrusted_rel: &str) -> Result<PathBuf, Daemo
             }
         }
     }
+
+    // If `root` exists on disk, enforce canonical symlink containment!
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        if safe.exists() {
+            let canon_target = std::fs::canonicalize(&safe)
+                .map_err(|_| DaemonError::PathTraversal(untrusted_rel.to_string()))?;
+            if !canon_target.starts_with(&canon_root) {
+                return Err(DaemonError::PathTraversal(untrusted_rel.to_string()));
+            }
+            return Ok(canon_target);
+        } else {
+            // For WRQ / non-existent targets, verify the nearest existing ancestor stays inside `canon_root`
+            let mut ancestor = safe.parent();
+            while let Some(dir) = ancestor {
+                if dir.exists() {
+                    let canon_dir = std::fs::canonicalize(dir)
+                        .map_err(|_| DaemonError::PathTraversal(untrusted_rel.to_string()))?;
+                    if !canon_dir.starts_with(&canon_root) {
+                        return Err(DaemonError::PathTraversal(untrusted_rel.to_string()));
+                    }
+                    break;
+                }
+                ancestor = dir.parent();
+            }
+        }
+    }
+
     Ok(safe)
 }
 
+pub fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 // =========================================================================
-// 1. TFTP (RFC 1350) — Cisco IOS config backup & firmware upgrade
+// 1. TFTP (RFC 1350) — Multi-block RRQ/WRQ for Cisco IOS backup & firmware
 // =========================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +185,150 @@ pub fn encode_tftp_data(block: u16, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+pub fn encode_tftp_error(code: u16, message: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + message.len());
+    out.extend_from_slice(&[0, 5]);
+    out.extend_from_slice(&code.to_be_bytes());
+    out.extend_from_slice(message.as_bytes());
+    out.push(0);
+    out
+}
+
+/// Stateful per-peer TFTP session machine supporting multi-block (>512 byte) RRQ and WRQ transfers.
+#[derive(Default)]
+pub struct TftpEngine {
+    reads: HashMap<SocketAddr, (Vec<u8>, u16)>,
+    writes: HashMap<SocketAddr, (PathBuf, Vec<u8>, u16)>,
+}
+
+impl TftpEngine {
+    pub fn handle_packet(
+        &mut self,
+        root_dir: &Path,
+        peer: SocketAddr,
+        packet: TftpPacket,
+    ) -> (Option<Vec<u8>>, Option<DaemonLogEvent>) {
+        match packet {
+            TftpPacket::Rrq { filename, .. } => match safe_join_root(root_dir, &filename) {
+                Ok(path) => match std::fs::read(&path) {
+                    Ok(data) => {
+                        let first = &data[..data.len().min(512)];
+                        let resp = encode_tftp_data(1, first);
+                        let total = data.len();
+                        if total >= 512 {
+                            self.reads.insert(peer, (data, 1));
+                        }
+                        (
+                            Some(resp),
+                            Some(DaemonLogEvent {
+                                daemon: "TFTP".into(),
+                                severity: "info".into(),
+                                message: format!("RRQ {filename} from {peer} ({total} bytes)"),
+                            }),
+                        )
+                    }
+                    Err(_) => (
+                        Some(encode_tftp_error(1, "File not found")),
+                        Some(DaemonLogEvent {
+                            daemon: "TFTP".into(),
+                            severity: "warn".into(),
+                            message: format!("RRQ missing file {filename} from {peer}"),
+                        }),
+                    ),
+                },
+                Err(_) => (
+                    Some(encode_tftp_error(2, "Access violation")),
+                    Some(DaemonLogEvent {
+                        daemon: "TFTP".into(),
+                        severity: "warn".into(),
+                        message: format!("Blocked traversal RRQ {filename} from {peer}"),
+                    }),
+                ),
+            },
+            TftpPacket::Ack { block } => {
+                if let Some((data, cur_block)) = self.reads.get_mut(&peer) {
+                    if block == *cur_block {
+                        let offset = usize::from(block) * 512;
+                        if offset > data.len() {
+                            self.reads.remove(&peer);
+                            return (None, None);
+                        }
+                        let end = (offset + 512).min(data.len());
+                        let next_block = block.wrapping_add(1);
+                        let resp = encode_tftp_data(next_block, &data[offset..end]);
+                        if end - offset < 512 {
+                            self.reads.remove(&peer);
+                        } else {
+                            *cur_block = next_block;
+                        }
+                        return (Some(resp), None);
+                    }
+                }
+                (None, None)
+            }
+            TftpPacket::Wrq { filename, .. } => match safe_join_root(root_dir, &filename) {
+                Ok(path) => {
+                    self.writes.insert(peer, (path, Vec::new(), 0));
+                    (
+                        Some(encode_tftp_ack(0).to_vec()),
+                        Some(DaemonLogEvent {
+                            daemon: "TFTP".into(),
+                            severity: "info".into(),
+                            message: format!("WRQ {filename} from {peer} accepted"),
+                        }),
+                    )
+                }
+                Err(_) => (
+                    Some(encode_tftp_error(2, "Access violation")),
+                    Some(DaemonLogEvent {
+                        daemon: "TFTP".into(),
+                        severity: "warn".into(),
+                        message: format!("Blocked traversal WRQ {filename} from {peer}"),
+                    }),
+                ),
+            },
+            TftpPacket::Data { block, payload } => {
+                if let Some((path, buf, last_block)) = self.writes.get_mut(&peer) {
+                    if block == last_block.wrapping_add(1) {
+                        buf.extend_from_slice(&payload);
+                        *last_block = block;
+                        let done = payload.len() < 512;
+                        let ack = encode_tftp_ack(block).to_vec();
+                        if done {
+                            let target_path = path.clone();
+                            let bytes = std::mem::take(buf);
+                            self.writes.remove(&peer);
+                            if let Some(parent) = target_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(&target_path, &bytes);
+                            return (
+                                Some(ack),
+                                Some(DaemonLogEvent {
+                                    daemon: "TFTP".into(),
+                                    severity: "info".into(),
+                                    message: format!(
+                                        "WRQ complete from {peer}: {} ({} bytes)",
+                                        target_path.display(),
+                                        bytes.len()
+                                    ),
+                                }),
+                            );
+                        }
+                        return (Some(ack), None);
+                    }
+                }
+                (None, None)
+            }
+            TftpPacket::Error { .. } => {
+                self.reads.remove(&peer);
+                self.writes.remove(&peer);
+                (None, None)
+            }
+        }
+    }
+}
+
 pub async fn start_tftp_server(
     bind: &str,
     root_dir: PathBuf,
@@ -139,37 +345,21 @@ pub async fn start_tftp_server(
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     tokio::spawn(async move {
+        let mut engine = TftpEngine::default();
         let mut buf = [0u8; 1024];
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => { if *stop_rx.borrow() { break; } }
                 res = sock.recv_from(&mut buf) => {
                     let Ok((n, peer)) = res else { break; };
-                    match parse_tftp_packet(&buf[..n]) {
-                        Ok(TftpPacket::Rrq { filename, .. }) => {
-                            if let Ok(path) = safe_join_root(&root_dir, &filename) {
-                                if let Ok(data) = tokio::fs::read(&path).await {
-                                    let first = &data[..data.len().min(512)];
-                                    let _ = sock.send_to(&encode_tftp_data(1, first), peer).await;
-                                    let _ = logs.send(DaemonLogEvent {
-                                        daemon: "TFTP".into(),
-                                        severity: "info".into(),
-                                        message: format!("RRQ {filename} from {peer} ({} bytes)", data.len()),
-                                    });
-                                }
-                            }
+                    if let Ok(pkt) = parse_tftp_packet(&buf[..n]) {
+                        let (reply, log_ev) = engine.handle_packet(&root_dir, peer, pkt);
+                        if let Some(bytes) = reply {
+                            let _ = sock.send_to(&bytes, peer).await;
                         }
-                        Ok(TftpPacket::Wrq { filename, .. }) => {
-                            if safe_join_root(&root_dir, &filename).is_ok() {
-                                let _ = sock.send_to(&encode_tftp_ack(0), peer).await;
-                                let _ = logs.send(DaemonLogEvent {
-                                    daemon: "TFTP".into(),
-                                    severity: "info".into(),
-                                    message: format!("WRQ {filename} accepted from {peer}"),
-                                });
-                            }
+                        if let Some(ev) = log_ev {
+                            let _ = logs.send(ev);
                         }
-                        _ => {}
                     }
                 }
             }
@@ -183,10 +373,10 @@ pub async fn start_tftp_server(
 }
 
 // =========================================================================
-// 2. HTTP Static & Directory Server
+// 2. HTTP Static & Directory Server (Async I/O + XSS-safe HTML)
 // =========================================================================
 
-pub fn build_http_response(root: &Path, request_line: &str) -> Vec<u8> {
+pub async fn build_http_response_async(root: &Path, request_line: &str) -> Vec<u8> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
@@ -199,30 +389,33 @@ pub fn build_http_response(root: &Path, request_line: &str) -> Vec<u8> {
     };
 
     if fs_path.is_dir() {
-        let mut listing = format!("<html><body><h3>Index of {clean_path}</h3><ul>");
-        if let Ok(rd) = std::fs::read_dir(&fs_path) {
-            let mut names: Vec<String> = rd
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect();
+        let escaped_title = html_escape(clean_path);
+        let mut listing = format!("<!doctype html><html><body><h3>Index of {escaped_title}</h3><ul>");
+        if let Ok(mut rd) = tokio::fs::read_dir(&fs_path).await {
+            let mut names = Vec::new();
+            while let Ok(Some(e)) = rd.next_entry().await {
+                names.push(e.file_name().to_string_lossy().into_owned());
+            }
             names.sort();
             for n in names {
-                listing.push_str(&format!("<li><a href=\"{n}\">{n}</a></li>"));
+                let href = percent_encode_path_segment(&n);
+                let label = html_escape(&n);
+                listing.push_str(&format!("<li><a href=\"{href}\">{label}</a></li>"));
             }
         }
         listing.push_str("</ul></body></html>");
         return format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n\r\n{}",
             listing.len(),
             if method == "HEAD" { "" } else { &listing }
         )
         .into_bytes();
     }
 
-    match std::fs::read(&fs_path) {
+    match tokio::fs::read(&fs_path).await {
         Ok(bytes) => {
             let mut resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n\r\n",
                 bytes.len()
             )
             .into_bytes();
@@ -263,7 +456,7 @@ pub async fn start_http_server(
                         if let Ok(n) = stream.read(&mut buf).await {
                             let text = String::from_utf8_lossy(&buf[..n]);
                             let first_line = text.lines().next().unwrap_or("");
-                            let resp = build_http_response(&root, first_line);
+                            let resp = build_http_response_async(&root, first_line).await;
                             let _ = stream.write_all(&resp).await;
                             let _ = logs.send(DaemonLogEvent {
                                 daemon: "HTTP".into(),
@@ -370,60 +563,216 @@ pub async fn start_syslog_receiver(
     })
 }
 
+// =========================================================================
+// 4. Authenticated FTP Control Server (RFC 959)
+// =========================================================================
+
+pub fn handle_ftp_command(
+    line: &str,
+    expected_user: &str,
+    expected_pass: &str,
+    cur_user: &mut Option<String>,
+    authed: &mut bool,
+) -> (&'static str, bool) {
+    let trimmed = line.trim();
+    let mut parts = trimmed.splitn(2, ' ');
+    let cmd = parts.next().unwrap_or("").to_uppercase();
+    let arg = parts.next().unwrap_or("").trim();
+
+    match cmd.as_str() {
+        "USER" => {
+            *cur_user = Some(arg.to_string());
+            *authed = false;
+            ("331 User name okay, need password.\r\n", false)
+        }
+        "PASS" => {
+            if cur_user.as_deref() == Some(expected_user) && arg == expected_pass {
+                *authed = true;
+                ("230 User logged in, proceed.\r\n", false)
+            } else {
+                *authed = false;
+                ("530 Login incorrect.\r\n", false)
+            }
+        }
+        "SYST" => ("215 UNIX Type: L8\r\n", false),
+        "PWD" => {
+            if *authed {
+                ("257 \"/\" is current directory.\r\n", false)
+            } else {
+                ("530 Please login with USER and PASS.\r\n", false)
+            }
+        }
+        "TYPE" => ("200 Type set.\r\n", false),
+        "NOOP" => ("200 NOOP ok.\r\n", false),
+        "QUIT" => ("221 Goodbye.\r\n", true),
+        _ => ("502 Command not implemented.\r\n", false),
+    }
+}
+
+pub async fn start_ftp_server(
+    bind: &str,
+    username: String,
+    password: String,
+    logs: mpsc::UnboundedSender<DaemonLogEvent>,
+) -> Result<RunningDaemon, DaemonError> {
+    let listener = TcpListener::bind(bind).await.map_err(|e| DaemonError::BindFailed {
+        addr: bind.to_string(),
+        reason: e.to_string(),
+    })?;
+    let local_addr = listener.local_addr().map_err(|e| DaemonError::BindFailed {
+        addr: bind.to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => { if *stop_rx.borrow() { break; } }
+                res = listener.accept() => {
+                    let Ok((stream, peer)) = res else { break; };
+                    let u = username.clone();
+                    let p = password.clone();
+                    let logs = logs.clone();
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        let _ = w.write_all(b"220 RustTerm FTP Server ready.\r\n").await;
+                        let mut cur_user = None;
+                        let mut authed = false;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let (resp, quit) = handle_ftp_command(&line, &u, &p, &mut cur_user, &mut authed);
+                                    let _ = w.write_all(resp.as_bytes()).await;
+                                    let cmd_head = line.split_whitespace().next().unwrap_or("");
+                                    let _ = logs.send(DaemonLogEvent {
+                                        daemon: "FTP".into(),
+                                        severity: "info".into(),
+                                        message: format!("{peer} {cmd_head} -> {}", resp.trim()),
+                                    });
+                                    if quit {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(RunningDaemon {
+        bind_addr: local_addr,
+        stop_tx,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn blocks_path_traversal_and_resolves_safe_paths() {
-        let root = Path::new("/tmp/tftp-root");
+    fn blocks_path_traversal_and_symlink_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tftp-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, b"TOP_SECRET").unwrap();
+
+        assert!(safe_join_root(&root, "../../etc/passwd").is_err());
+        assert!(safe_join_root(&root, "cfg\0.txt").is_err());
+        assert!(safe_join_root(&root, r"sub\..\secret.txt").is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("leak.txt")).unwrap();
+            assert!(safe_join_root(&root, "leak.txt").is_err());
+        }
+
+        let good = root.join("ios.bin");
+        std::fs::write(&good, b"ok").unwrap();
         assert_eq!(
-            safe_join_root(root, "/configs/sw-core.cfg").unwrap(),
-            PathBuf::from("/tmp/tftp-root/configs/sw-core.cfg")
+            safe_join_root(&root, "/ios.bin").unwrap(),
+            std::fs::canonicalize(&good).unwrap()
         );
-        assert!(matches!(
-            safe_join_root(root, "../../etc/passwd"),
-            Err(DaemonError::PathTraversal(_))
-        ));
     }
 
     #[test]
-    fn parses_tftp_rrq_wrq_and_encodes_ack() {
-        let mut pkt = vec![0, 2]; // WRQ
-        pkt.extend_from_slice(b"sw-core.cfg\0octet\0");
-        assert_eq!(
-            parse_tftp_packet(&pkt).unwrap(),
-            TftpPacket::Wrq {
-                filename: "sw-core.cfg".into(),
-                mode: "octet".into()
+    fn tftp_engine_transfers_multi_block_files_over_512_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let big: Vec<u8> = (0..1200).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.path().join("ios.bin"), &big).unwrap();
+
+        let peer: SocketAddr = "127.0.0.1:45000".parse().unwrap();
+        let mut engine = TftpEngine::default();
+
+        // RRQ -> Block 1 (512B), ACK 1 -> Block 2 (512B), ACK 2 -> Block 3 (176B)
+        let (p1, _) = engine.handle_packet(
+            dir.path(),
+            peer,
+            TftpPacket::Rrq { filename: "ios.bin".into(), mode: "octet".into() },
+        );
+        let (p2, _) = engine.handle_packet(dir.path(), peer, TftpPacket::Ack { block: 1 });
+        let (p3, _) = engine.handle_packet(dir.path(), peer, TftpPacket::Ack { block: 2 });
+
+        let mut reassembled = Vec::new();
+        for pkt in [p1.unwrap(), p2.unwrap(), p3.unwrap()] {
+            if let TftpPacket::Data { payload, .. } = parse_tftp_packet(&pkt).unwrap() {
+                reassembled.extend_from_slice(&payload);
             }
+        }
+        assert_eq!(reassembled, big);
+
+        // WRQ multi-block write roundtrip
+        let (ack0, _) = engine.handle_packet(
+            dir.path(),
+            peer,
+            TftpPacket::Wrq { filename: "backup.cfg".into(), mode: "octet".into() },
         );
-        assert_eq!(encode_tftp_ack(1), [0, 4, 0, 1]);
+        assert_eq!(ack0.unwrap(), encode_tftp_ack(0));
+        let _ = engine.handle_packet(dir.path(), peer, TftpPacket::Data { block: 1, payload: big[..512].to_vec() });
+        let _ = engine.handle_packet(dir.path(), peer, TftpPacket::Data { block: 2, payload: big[512..1024].to_vec() });
+        let _ = engine.handle_packet(dir.path(), peer, TftpPacket::Data { block: 3, payload: big[1024..].to_vec() });
+        assert_eq!(std::fs::read(dir.path().join("backup.cfg")).unwrap(), big);
+    }
+
+    #[tokio::test]
+    async fn serves_http_files_escapes_html_xss_and_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.txt"), b"hostname R1").unwrap();
+        std::fs::write(dir.path().join("<img src=x onerror=alert(1)>.txt"), b"xss").unwrap();
+
+        let ok = build_http_response_async(dir.path(), "GET /config.txt HTTP/1.1").await;
+        assert!(String::from_utf8_lossy(&ok).contains("200 OK"));
+        assert!(String::from_utf8_lossy(&ok).contains("hostname R1"));
+
+        let index = build_http_response_async(dir.path(), "GET / HTTP/1.1").await;
+        let body = String::from_utf8_lossy(&index);
+        assert!(!body.contains("<img src=x"));
+        assert!(body.contains("&lt;img src=x onerror=alert(1)&gt;.txt"));
+
+        let bad = build_http_response_async(dir.path(), "GET /../../etc/passwd HTTP/1.1").await;
+        assert!(String::from_utf8_lossy(&bad).contains("403 Forbidden"));
     }
 
     #[test]
-    fn serves_http_files_and_rejects_traversal() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("ios.txt"), b"IOS-IMAGE").unwrap();
-
-        let ok = String::from_utf8_lossy(&build_http_response(tmp.path(), "GET /ios.txt HTTP/1.1")).into_owned();
-        assert!(ok.starts_with("HTTP/1.1 200 OK"));
-        assert!(ok.ends_with("IOS-IMAGE"));
-
-        let dir = String::from_utf8_lossy(&build_http_response(tmp.path(), "GET / HTTP/1.1")).into_owned();
-        assert!(dir.contains("ios.txt"));
-
-        let trav = String::from_utf8_lossy(&build_http_response(tmp.path(), "GET /../etc/passwd HTTP/1.1")).into_owned();
-        assert!(trav.starts_with("HTTP/1.1 403 Forbidden"));
-    }
-
-    #[test]
-    fn parses_syslog_priority_facility_and_severity() {
-        // PRI 189 = facility 23 (local7) * 8 + severity 5 (Notifications)
-        let msg = parse_syslog_datagram(b"<189>%LINEPROTO-5-UPDOWN: Gi0/1 up");
+    fn parses_syslog_and_authenticates_ftp_control_commands() {
+        let msg = parse_syslog_datagram(b"<188>%SYS-4-WARN: Native VLAN mismatch");
         assert_eq!(msg.facility, 23);
-        assert_eq!(msg.severity, 5);
-        assert_eq!(msg.severity_label, "Notifications");
-        assert_eq!(msg.body, "%LINEPROTO-5-UPDOWN: Gi0/1 up");
+        assert_eq!(msg.severity, 4);
+        assert_eq!(msg.severity_label, "Warnings");
+
+        let mut u = None;
+        let mut authed = false;
+        assert!(handle_ftp_command("PWD", "admin", "secret", &mut u, &mut authed).0.starts_with("530"));
+        assert!(handle_ftp_command("USER admin", "admin", "secret", &mut u, &mut authed).0.starts_with("331"));
+        assert!(handle_ftp_command("PASS wrong", "admin", "secret", &mut u, &mut authed).0.starts_with("530"));
+        assert!(handle_ftp_command("PASS secret", "admin", "secret", &mut u, &mut authed).0.starts_with("230"));
+        assert!(handle_ftp_command("PWD", "admin", "secret", &mut u, &mut authed).0.starts_with("257"));
     }
 }

@@ -158,9 +158,14 @@ mod tests {
     #[tokio::test]
     async fn local_pty_echoes_command_handles_utf8_and_resizes() {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        #[cfg(windows)]
+        let (shell, cmd) = ("cmd.exe", b"echo RUSTTERM_PTY_OK\r\nexit\r\n".as_slice());
+        #[cfg(not(windows))]
+        let (shell, cmd) = ("/bin/sh", b"echo RUSTTERM_PTY_OK\nexit\n".as_slice());
+
         let handle = spawn_local_pty(
             PtyConfig {
-                shell: Some("/bin/sh".into()),
+                shell: Some(shell.into()),
                 cols: 80,
                 rows: 24,
                 cwd: None,
@@ -170,7 +175,7 @@ mod tests {
         .unwrap();
 
         handle.resize(120, 40).unwrap();
-        handle.write_input(b"echo RUSTTERM_PTY_OK\nexit\n").unwrap();
+        handle.write_input(cmd).unwrap();
 
         let mut collected = Vec::new();
         let _ = timeout(Duration::from_secs(5), async {

@@ -3690,6 +3690,7 @@ dependencies = [
  "tauri-build",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

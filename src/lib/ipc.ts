@@ -89,6 +89,42 @@ export interface X11EnvDto {
   extensions: string[];
 }
 
+export interface KnownHostDto {
+  jump_chain_hash: string;
+  host_port: string;
+  key_type: string;
+  fingerprint_sha256: string;
+  trusted_at: string;
+}
+
+export interface FolderDto {
+  id: string;
+  parent_id: string | null;
+  name: string;
+  sort_order: number;
+}
+
+export interface SessionSummaryDto {
+  id: string;
+  folder_id: string | null;
+  name: string;
+  protocol: string;
+  host: string | null;
+  port: number | null;
+  username: string | null;
+  jump_host_id: string | null;
+  auth_type: string;
+  ssh_key_id: string | null;
+  has_secret: boolean;
+  legacy_compat: boolean;
+  options_json: string;
+}
+
+export interface SerialPortInfoDto {
+  name: string;
+  description: string;
+}
+
 export const rusttermIpc = {
   // Vault
   vaultStatus: () => invoke<VaultStatusDto>("vault_status"),
@@ -97,17 +133,56 @@ export const rusttermIpc = {
   vaultUnlock: (masterPassword: string) =>
     invoke<boolean>("vault_unlock", { masterPassword }),
   vaultLock: () => invoke<boolean>("vault_lock"),
+  vaultRotatePassword: (newPassword: string) =>
+    invoke<boolean>("vault_rotate_password", { newPassword }),
   setVaultTimeoutMinutes: (minutes: number) =>
     invoke<number>("set_vault_timeout_minutes", { minutes }),
+
+  // Folders, Sessions & Known Hosts
+  listFolders: () => invoke<FolderDto[]>("list_folders"),
+  createFolder: (name: string, parentId?: string | null) =>
+    invoke<FolderDto>("create_folder", { parentId: parentId ?? null, name }),
+  listSessions: () => invoke<SessionSummaryDto[]>("list_sessions"),
+  upsertSession: (input: {
+    id?: string;
+    folder_id?: string | null;
+    name: string;
+    protocol: string;
+    host?: string;
+    port?: number;
+    username?: string;
+    jump_host_id?: string | null;
+    auth_type: string;
+    ssh_key_id?: string | null;
+    plaintext_secret?: string;
+    clear_secret?: boolean;
+    legacy_compat?: boolean;
+    options_json?: string;
+  }) => invoke<SessionSummaryDto>("upsert_session", { input }),
+  deleteSession: (id: string) => invoke<void>("delete_session", { id }),
+  listKnownHosts: () => invoke<KnownHostDto[]>("list_known_hosts"),
+  removeKnownHost: (jumpChainHash: string, hostPort: string) =>
+    invoke<boolean>("remove_known_host", { jumpChainHash, hostPort }),
 
   // Terminals
   openLocalTab: (opts: {
     tabId?: string;
+    shell?: string;
     cols?: number;
     rows?: number;
     syntaxHighlight?: boolean;
     loggingEnabled?: boolean;
-  }) => invoke<string>("open_local_tab", opts),
+  }) =>
+    invoke<string>("open_local_tab", {
+      input: {
+        tab_id: opts.tabId,
+        shell: opts.shell,
+        cols: opts.cols,
+        rows: opts.rows,
+        syntax_highlight: opts.syntaxHighlight,
+        logging_enabled: opts.loggingEnabled,
+      },
+    }),
   openSshTab: (input: {
     tab_id?: string;
     host: string;
@@ -116,6 +191,7 @@ export const rusttermIpc = {
     password?: string;
     private_key_path?: string;
     private_key_passphrase?: string;
+    use_agent?: boolean;
     saved_session_id?: string;
     cols?: number;
     rows?: number;
@@ -125,6 +201,19 @@ export const rusttermIpc = {
   }) => invoke<string>("open_ssh_tab", { input }),
   respondHostKey: (tabId: string, trust: boolean) =>
     invoke<boolean>("respond_host_key", { tabId, trust }),
+  listSerialPorts: () => invoke<SerialPortInfoDto[]>("list_serial_ports"),
+  openSerialTab: (opts: {
+    tabId?: string;
+    config: {
+      device: string;
+      baud_rate: number;
+      data_bits: number;
+      parity: "none" | "odd" | "even";
+      stop_bits: number;
+      flow_control: "none" | "software" | "hardware";
+    };
+    syntaxHighlight?: boolean;
+  }) => invoke<string>("open_serial_tab", opts),
   openTelnetTab: (opts: {
     tabId?: string;
     host: string;
@@ -139,7 +228,7 @@ export const rusttermIpc = {
     invoke<void>("tab_resize", { tabId, cols, rows }),
   tabClose: (tabId: string) => invoke<void>("tab_close", { tabId }),
 
-  // SFTP
+  // SFTP & Tunnels
   sftpListDir: (tabId: string, path: string) =>
     invoke<Array<{ name: string; is_dir: boolean; size: number; permissions: string; mode: number }>>(
       "sftp_list_dir",
@@ -149,8 +238,27 @@ export const rusttermIpc = {
     invoke<string>("sftp_read_text", { tabId, remotePath }),
   sftpWriteText: (tabId: string, remotePath: string, content: string) =>
     invoke<void>("sftp_write_text", { tabId, remotePath, content }),
+  sftpMkdir: (tabId: string, remotePath: string) =>
+    invoke<void>("sftp_mkdir", { tabId, remotePath }),
+  sftpRename: (tabId: string, oldPath: string, newPath: string) =>
+    invoke<void>("sftp_rename", { tabId, oldPath, newPath }),
+  sftpDeleteFile: (tabId: string, remotePath: string) =>
+    invoke<void>("sftp_delete_file", { tabId, remotePath }),
+  sftpDeleteDir: (tabId: string, remotePath: string) =>
+    invoke<void>("sftp_delete_dir", { tabId, remotePath }),
+  sftpChmod: (tabId: string, remotePath: string, mode: number) =>
+    invoke<void>("sftp_chmod", { tabId, remotePath, mode }),
+  startTunnel: (opts: {
+    tunnelId: string;
+    sshTabId: string;
+    mode: string;
+    localBind: string;
+    remoteHost?: string;
+    remotePort?: number;
+  }) => invoke<string>("start_tunnel", opts),
+  stopTunnel: (tunnelId: string) => invoke<boolean>("stop_tunnel", { tunnelId }),
 
-  // Daemons & Embedded Tools
+  // Daemons, Tools & Customizer
   startDaemon: (kind: string, bind: string, rootDir?: string) =>
     invoke<string>("start_daemon", { kind, bind, rootDir }),
   stopDaemon: (kind: string) => invoke<boolean>("stop_daemon", { kind }),
@@ -165,6 +273,10 @@ export const rusttermIpc = {
   diffText: (oldText: string, newText: string) =>
     invoke<DiffLineDto[]>("diff_text_cmd", { oldText, newText }),
   detectX11: () => invoke<X11EnvDto>("detect_x11"),
+  exportProfileBundle: (profileName: string, passphrase: string, stripSecrets: boolean) =>
+    invoke<string>("export_profile_bundle", { profileName, passphrase, stripSecrets }),
+  importProfileBundle: (bundleB64: string, passphrase: string) =>
+    invoke<unknown>("import_profile_bundle", { bundleB64, passphrase }),
 
   // Event Subscriptions
   onTerminalOutput: (cb: (payload: TerminalOutputEvent) => void): Promise<UnlistenFn> =>

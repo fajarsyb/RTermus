@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowUp,
   ChevronDown,
@@ -28,6 +28,7 @@ import type {
   TunnelRule,
 } from "../types/rustterm";
 import { MOCK_SFTP_FS } from "../data/mockWorkspace";
+import { isTauriRuntime, rusttermIpc } from "../lib/ipc";
 
 interface LeftSidebarProps {
   mode: SidebarMode;
@@ -81,6 +82,38 @@ export function LeftSidebar({
   const [generatedKey, setGeneratedKey] = useState(
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHR1c3R0ZXJtLW5ldG9wcy1rZXktMjAyNg== netops@rustterm"
   );
+  const [liveSftpEntries, setLiveSftpEntries] = useState<SftpEntry[] | null>(null);
+  const [sftpNonce, setSftpNonce] = useState(0);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || mode !== "sftp" || !activeTab || activeTab.protocol !== "ssh") {
+      setLiveSftpEntries(null);
+      return;
+    }
+    let cancelled = false;
+    const dir = activeTab.cwd || ".";
+    rusttermIpc
+      .sftpListDir(activeTab.id, dir)
+      .then((rows) => {
+        if (cancelled) return;
+        const mapped: SftpEntry[] = [
+          { name: "..", type: "dir", size: "-", perms: "drwxr-xr-x" },
+          ...rows.map((r) => ({
+            name: r.name,
+            type: (r.is_dir ? "dir" : "file") as "dir" | "file",
+            size: r.is_dir ? "-" : `${r.size} B`,
+            perms: r.permissions,
+          })),
+        ];
+        setLiveSftpEntries(mapped);
+      })
+      .catch(() => {
+        if (!cancelled) setLiveSftpEntries([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, activeTab?.id, activeTab?.cwd, activeTab?.protocol, sftpNonce]);
 
   if (mode === "sessions") {
     const q = query.trim().toLowerCase();
@@ -179,8 +212,19 @@ export function LeftSidebar({
   }
 
   if (mode === "sftp") {
-    const currentPath = activeTab?.cwd || "/etc/nginx/sites-enabled";
-    const entries: SftpEntry[] = MOCK_SFTP_FS[currentPath] ?? MOCK_SFTP_FS["/etc/nginx/sites-enabled"];
+    const native = isTauriRuntime();
+    const currentPath = activeTab?.cwd || (native ? "." : "/etc/nginx/sites-enabled");
+    const entries: SftpEntry[] =
+      native && liveSftpEntries !== null
+        ? liveSftpEntries
+        : MOCK_SFTP_FS[currentPath] ?? MOCK_SFTP_FS["/etc/nginx/sites-enabled"];
+
+    const parentPath = (p: string) => {
+      const cleaned = p.replace(/\/+$/, "");
+      const idx = cleaned.lastIndexOf("/");
+      if (idx <= 0) return "/";
+      return cleaned.slice(0, idx);
+    };
 
     return (
       <div className="sidebar-section">
@@ -195,7 +239,11 @@ export function LeftSidebar({
         </div>
 
         <div className="sftp-toolbar">
-          <button className="sftp-tool-btn" onClick={() => onChangeSftpPath("/etc/nginx")} title="Parent directory">
+          <button
+            className="sftp-tool-btn"
+            onClick={() => onChangeSftpPath(native ? parentPath(currentPath) : "/etc/nginx")}
+            title="Parent directory"
+          >
             <ArrowUp size={11} /> Up
           </button>
           <button className="sftp-tool-btn" onClick={() => onSftpAction(`Downloaded ${selectedFile}`)}>
@@ -204,10 +252,32 @@ export function LeftSidebar({
           <button className="sftp-tool-btn" onClick={() => onSftpAction(`Uploaded local file to ${currentPath}`)}>
             <Upload size={11} /> Up
           </button>
-          <button className="sftp-tool-btn" onClick={() => onSftpAction(`Created folder in ${currentPath}`)}>
+          <button
+            className="sftp-tool-btn"
+            onClick={async () => {
+              if (native && activeTab?.protocol === "ssh") {
+                const target = `${currentPath.replace(/\/$/, "")}/new_folder_${Date.now() % 1000}`;
+                try {
+                  await rusttermIpc.sftpMkdir(activeTab.id, target);
+                  setSftpNonce((n) => n + 1);
+                  onSftpAction(`Created ${target}`);
+                } catch (e) {
+                  onSftpAction(`mkdir failed: ${String(e)}`);
+                }
+              } else {
+                onSftpAction(`Created folder in ${currentPath}`);
+              }
+            }}
+          >
             <FolderPlus size={11} />
           </button>
-          <button className="sftp-tool-btn" onClick={() => onSftpAction("SFTP directory refreshed")}>
+          <button
+            className="sftp-tool-btn"
+            onClick={() => {
+              setSftpNonce((n) => n + 1);
+              onSftpAction("SFTP directory refreshed");
+            }}
+          >
             <RefreshCw size={11} />
           </button>
         </div>
@@ -227,15 +297,29 @@ export function LeftSidebar({
               key={entry.name}
               className={`sftp-file-row ${selectedFile === entry.name ? "selected" : ""}`}
               onClick={() => setSelectedFile(entry.name)}
-              onDoubleClick={() => {
+              onDoubleClick={async () => {
                 if (entry.type === "dir") {
                   const next =
                     entry.name === ".."
-                      ? "/etc/nginx"
+                      ? parentPath(currentPath)
                       : `${currentPath.replace(/\/$/, "")}/${entry.name}`;
-                  onChangeSftpPath(MOCK_SFTP_FS[next] ? next : "/etc/nginx/sites-enabled");
+                  if (native) {
+                    onChangeSftpPath(next);
+                  } else {
+                    onChangeSftpPath(MOCK_SFTP_FS[next] ? next : "/etc/nginx/sites-enabled");
+                  }
                 } else {
-                  onEditRemoteFile(entry, currentPath);
+                  if (native && activeTab?.protocol === "ssh") {
+                    try {
+                      const fullPath = `${currentPath.replace(/\/$/, "")}/${entry.name}`;
+                      const content = await rusttermIpc.sftpReadText(activeTab.id, fullPath);
+                      onEditRemoteFile({ ...entry, content }, currentPath);
+                    } catch (e) {
+                      onSftpAction(`Read error: ${String(e)}`);
+                    }
+                  } else {
+                    onEditRemoteFile(entry, currentPath);
+                  }
                 }
               }}
             >
@@ -394,8 +478,17 @@ export function LeftSidebar({
             <button
               className={`btn ${keyAlgo === "ed25519" ? "btn-primary" : "btn-secondary"}`}
               style={{ flex: 1, padding: "6px 8px", fontSize: 11 }}
-              onClick={() => {
+              onClick={async () => {
                 setKeyAlgo("ed25519");
+                if (isTauriRuntime()) {
+                  try {
+                    const kp = await rusttermIpc.generateSshKey("ed25519", "netops@rustterm");
+                    setGeneratedKey(kp.public_key_openssh);
+                    return;
+                  } catch {
+                    // fall back
+                  }
+                }
                 setGeneratedKey(
                   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHR1c3R0ZXJtLW5ldG9wcy1rZXktMjAyNg== netops@rustterm"
                 );
@@ -406,8 +499,17 @@ export function LeftSidebar({
             <button
               className={`btn ${keyAlgo === "rsa4096" ? "btn-primary" : "btn-secondary"}`}
               style={{ flex: 1, padding: "6px 8px", fontSize: 11 }}
-              onClick={() => {
+              onClick={async () => {
                 setKeyAlgo("rsa4096");
+                if (isTauriRuntime()) {
+                  try {
+                    const kp = await rusttermIpc.generateSshKey("rsa4096", "netops@rustterm");
+                    setGeneratedKey(kp.public_key_openssh);
+                    return;
+                  } catch {
+                    // fall back
+                  }
+                }
                 setGeneratedKey(
                   "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC7rustterm4096bitKeyDemo== netops@rustterm"
                 );

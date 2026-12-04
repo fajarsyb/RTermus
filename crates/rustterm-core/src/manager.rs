@@ -59,10 +59,21 @@ impl SessionManager {
     pub fn get_ssh_raw_handle(
         &self,
         tab_id: &str,
-    ) -> Option<std::sync::Arc<tokio::sync::Mutex<russh::client::Handle<crate::ssh::RustTermSshHandler>>>> {
+    ) -> Option<crate::ssh::SharedSshClientHandle> {
         let guard = self.sessions.lock().expect("session manager mutex poisoned");
         match guard.get(tab_id) {
             Some(ActiveSession::Ssh(h)) => Some(h.raw_handle()),
+            _ => None,
+        }
+    }
+
+    pub fn get_ssh_remote_forwards(
+        &self,
+        tab_id: &str,
+    ) -> Option<crate::ssh::RemoteForwardTable> {
+        let guard = self.sessions.lock().expect("session manager mutex poisoned");
+        match guard.get(tab_id) {
+            Some(ActiveSession::Ssh(h)) => Some(h.remote_forwards()),
             _ => None,
         }
     }

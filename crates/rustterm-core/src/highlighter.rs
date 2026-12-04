@@ -1,4 +1,7 @@
-//! ANSI terminal syntax highlighter with customizable user regex rules (FR-107).
+//! ANSI-safe terminal syntax highlighter with customizable user regex rules (FR-107).
+//!
+//! Preserves all existing ANSI CSI/OSC escape sequences (including OSC 7 CWD URIs) verbatim
+//! and applies non-overlapping single-pass highlighting only to plain-text spans.
 
 use std::sync::OnceLock;
 
@@ -26,6 +29,14 @@ pub struct SyntaxRule {
     pub ansi_code: String,
 }
 
+fn ansi_escape_regex() -> &'static Regex {
+    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
+    ANSI_RE.get_or_init(|| {
+        Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+            .expect("valid ansi regex")
+    })
+}
+
 pub struct CompiledHighlighter {
     rules: Vec<(Regex, String)>,
 }
@@ -43,14 +54,66 @@ impl CompiledHighlighter {
         Ok(Self { rules: compiled })
     }
 
+    /// Highlights a plain-text segment in a single non-overlapping pass so earlier ANSI codes
+    /// can never be matched or corrupted by subsequent rules.
+    fn highlight_plain_span(&self, span: &str) -> String {
+        if span.is_empty() || self.rules.is_empty() {
+            return span.to_string();
+        }
+        // Collect candidate matches with priority = rule index; resolve non-overlapping leftmost-first.
+        let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+        for (rule_idx, (re, _)) in self.rules.iter().enumerate() {
+            for m in re.find_iter(span) {
+                if m.start() < m.end() {
+                    matches.push((m.start(), m.end(), rule_idx));
+                }
+            }
+        }
+        if matches.is_empty() {
+            return span.to_string();
+        }
+        matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)).then_with(|| b.1.cmp(&a.1)));
+
+        let mut out = String::with_capacity(span.len() + matches.len() * 12);
+        let mut cursor = 0usize;
+        for (start, end, rule_idx) in matches {
+            if start < cursor {
+                continue;
+            }
+            out.push_str(&span[cursor..start]);
+            out.push_str("\x1b[");
+            out.push_str(&self.rules[rule_idx].1);
+            out.push('m');
+            out.push_str(&span[start..end]);
+            out.push_str(ANSI_RESET);
+            cursor = end;
+        }
+        out.push_str(&span[cursor..]);
+        out
+    }
+
     pub fn highlight(&self, input: &str, enabled: bool) -> String {
         if !enabled || input.is_empty() {
             return input.to_string();
         }
-        let mut out = input.to_string();
-        for (re, code) in &self.rules {
-            let replacement = format!("\x1b[{code}m$0{ANSI_RESET}");
-            out = re.replace_all(&out, replacement.as_str()).into_owned();
+        // Skip highlighting full-screen TUI alt-screen chunks (vim/htop/less)
+        if input.contains("\x1b[?1049h") || input.contains("\x1b[?47h") {
+            return input.to_string();
+        }
+
+        // Tokenize ANSI escape sequences verbatim and only highlight plain-text slices between them.
+        let re = ansi_escape_regex();
+        let mut out = String::with_capacity(input.len() + 32);
+        let mut last = 0usize;
+        for m in re.find_iter(input) {
+            if m.start() > last {
+                out.push_str(&self.highlight_plain_span(&input[last..m.start()]));
+            }
+            out.push_str(m.as_str());
+            last = m.end();
+        }
+        if last < input.len() {
+            out.push_str(&self.highlight_plain_span(&input[last..]));
         }
         out
     }
@@ -92,11 +155,7 @@ pub fn highlight_line(input: &str, enabled: bool) -> String {
 
 /// Removes ANSI CSI/OSC escape sequences for clean plain-text session logs (FR-108).
 pub fn strip_ansi(input: &str) -> String {
-    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
-    let re = ANSI_RE.get_or_init(|| {
-        Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").expect("valid ansi regex")
-    });
-    re.replace_all(input, "").into_owned()
+    ansi_escape_regex().replace_all(input, "").into_owned()
 }
 
 #[cfg(test)]
@@ -113,6 +172,14 @@ mod tests {
         assert!(colored.contains("\x1b[1;31mdown\x1b[0m"));
         assert_eq!(highlight_line(line, false), line);
         assert_eq!(strip_ansi(&colored), line);
+    }
+
+    #[test]
+    fn preserves_osc7_and_csi_escape_sequences_verbatim() {
+        let input = "\x1b]7;file://10.0.0.1/var/log/error\x07Host 10.0.0.1 up";
+        let colored = highlight_line(input, true);
+        assert!(colored.starts_with("\x1b]7;file://10.0.0.1/var/log/error\x07"));
+        assert!(colored.contains("Host \x1b[36m10.0.0.1\x1b[0m \x1b[1;32mup\x1b[0m"));
     }
 
     #[test]
