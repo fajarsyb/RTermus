@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowUp,
   ChevronDown,
   ChevronRight,
   Copy,
+  Download,
   FileCode2,
   Folder as FolderIcon,
   FolderPlus,
@@ -14,7 +15,10 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Shield,
   Trash2,
+  Upload,
+  X,
 } from "lucide-react";
 import type {
   CommandSnippet,
@@ -24,9 +28,164 @@ import type {
   SftpEntry,
   SidebarMode,
   TerminalTab,
+  TransferItem,
   TunnelRule,
 } from "../types/rustterm";
-import { isTauriRuntime, rusttermIpc, type GeneratedKeyPairDto } from "../lib/ipc";
+import {
+  isTauriRuntime,
+  rusttermIpc,
+  type GeneratedKeyPairDto,
+  type TransferProgressEvent,
+} from "../lib/ipc";
+
+type RemoteFileProtocol = "sftp" | "ftp";
+
+type SidebarInlineAction =
+  | null
+  | { kind: "mkdir" }
+  | { kind: "rename"; oldName: string }
+  | { kind: "chmod"; entry: SftpEntry };
+
+type SidebarDeleteConfirm =
+  | null
+  | {
+      entry: SftpEntry;
+      recursive: boolean;
+    };
+
+interface SidebarTransferItem extends TransferItem {
+  cancellable: boolean;
+}
+
+const MAX_INLINE_UPLOAD_BYTES = 32 * 1024 * 1024;
+const BASE64_CHUNK_BYTES = 8192;
+
+const CHMOD_GROUPS = [
+  {
+    label: "Owner",
+    bits: [
+      { perm: "r", mask: 0o400 },
+      { perm: "w", mask: 0o200 },
+      { perm: "x", mask: 0o100 },
+    ],
+  },
+  {
+    label: "Group",
+    bits: [
+      { perm: "r", mask: 0o040 },
+      { perm: "w", mask: 0o020 },
+      { perm: "x", mask: 0o010 },
+    ],
+  },
+  {
+    label: "Other",
+    bits: [
+      { perm: "r", mask: 0o004 },
+      { perm: "w", mask: 0o002 },
+      { perm: "x", mask: 0o001 },
+    ],
+  },
+] as const;
+
+function isRemoteBrowseProtocol(protocol: TerminalTab["protocol"] | undefined): boolean {
+  return protocol === "ssh" || protocol === "sftp" || protocol === "ftp";
+}
+
+function resolveRemoteProtocol(protocol: TerminalTab["protocol"] | undefined): RemoteFileProtocol {
+  return protocol === "ftp" ? "ftp" : "sftp";
+}
+
+function parentRemotePath(p: string): string {
+  if (!p || p === "." || p === "/") return "/";
+  const cleaned = p.replace(/\/+$/, "");
+  if (!cleaned) return "/";
+  const idx = cleaned.lastIndexOf("/");
+  if (idx <= 0) return "/";
+  return cleaned.slice(0, idx);
+}
+
+function joinRemotePath(base: string, name: string): string {
+  if (!base || base === ".") return name;
+  if (base === "/") return `/${name}`;
+  return `${base.replace(/\/+$/, "")}/${name}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(val >= 100 ? 0 : 1)} ${units[idx]}`;
+}
+
+function newTransferId(): string {
+  return `tx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error("Unexpected FileReader result"));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read file"));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+/** Encodes binary buffers in 8 KiB slices so uploads never exceed call-stack limits. */
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += BASE64_CHUNK_BYTES) {
+    const slice = bytes.subarray(i, Math.min(i + BASE64_CHUNK_BYTES, bytes.length));
+    chunks.push(String.fromCharCode(...slice));
+  }
+  return btoa(chunks.join(""));
+}
+
+function deriveTransferStatus(ev: TransferProgressEvent): TransferItem["status"] {
+  if (ev.cancelled) return "cancelled";
+  if (ev.error) return "error";
+  if (ev.done) return "completed";
+  return "active";
+}
+
+function isCancelledMessage(err: unknown): boolean {
+  return String(err).toLowerCase().includes("cancel");
+}
+
+async function deleteRemoteEntry(
+  tabId: string,
+  protocol: RemoteFileProtocol,
+  entry: SftpEntry,
+  fullPath: string,
+  recursive: boolean
+): Promise<void> {
+  if (protocol === "ftp") {
+    if (entry.type === "dir") {
+      if (recursive) await rusttermIpc.ftpDeleteDirRecursive(tabId, fullPath);
+      else await rusttermIpc.ftpDeleteDir(tabId, fullPath);
+    } else {
+      await rusttermIpc.ftpDeleteFile(tabId, fullPath);
+    }
+    return;
+  }
+  if (entry.type === "dir") {
+    if (recursive) await rusttermIpc.sftpDeleteDirRecursive(tabId, fullPath);
+    else await rusttermIpc.sftpDeleteDir(tabId, fullPath);
+  } else {
+    await rusttermIpc.sftpDeleteFile(tabId, fullPath);
+  }
+}
 
 interface LeftSidebarProps {
   mode: SidebarMode;
@@ -97,10 +256,23 @@ export function LeftSidebar({
   const [newFolderName, setNewFolderName] = useState("");
   const [showFolderInput, setShowFolderInput] = useState(false);
 
-  // SFTP live state
+  // SFTP / FTP live state
   const [sftpEntries, setSftpEntries] = useState<SftpEntry[]>([]);
   const [sftpStatus, setSftpStatus] = useState<string | null>(null);
   const [sftpNonce, setSftpNonce] = useState(0);
+  const [inlineAction, setInlineAction] = useState<SidebarInlineAction>(null);
+  const [inlineValue, setInlineValue] = useState("");
+  const [chmodBits, setChmodBits] = useState<number>(0o644);
+  const [chmodOctal, setChmodOctal] = useState<string>("644");
+  const [confirmDelete, setConfirmDelete] = useState<SidebarDeleteConfirm>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [sidebarTransfers, setSidebarTransfers] = useState<SidebarTransferItem[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelledTransfersRef = useRef<Set<string>>(new Set());
+  const transferTimersRef = useRef<Map<string, number>>(new Map());
+  const mountedRef = useRef(true);
+  const activeTabIdRef = useRef<string | null>(activeTab?.id ?? null);
+  activeTabIdRef.current = activeTab?.id ?? null;
 
   // New Tunnel inline form
   const [showTunnelForm, setShowTunnelForm] = useState(false);
@@ -183,52 +355,195 @@ export function LeftSidebar({
   const [generatingKey, setGeneratingKey] = useState(false);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const timer of transferTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      transferTimersRef.current.clear();
+    };
+  }, []);
+
+  const clearTransferTimer = (transferId: string) => {
+    const existing = transferTimersRef.current.get(transferId);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      transferTimersRef.current.delete(transferId);
+    }
+  };
+
+  const scheduleTransferDismiss = (transferId: string) => {
+    clearTransferTimer(transferId);
+    const timer = window.setTimeout(() => {
+      transferTimersRef.current.delete(transferId);
+      cancelledTransfersRef.current.delete(transferId);
+      if (!mountedRef.current) return;
+      setSidebarTransfers((prev) => prev.filter((item) => item.transferId !== transferId));
+    }, 2500);
+    transferTimersRef.current.set(transferId, timer);
+  };
+
+  useEffect(() => {
+    setSelectedFile("");
+    setInlineAction(null);
+    setInlineValue("");
+    setConfirmDelete(null);
+  }, [activeTab?.id, activeTab?.cwd, activeTab?.protocol]);
+
+  useEffect(() => {
+    for (const timer of transferTimersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    transferTimersRef.current.clear();
+    cancelledTransfersRef.current.clear();
+    setSidebarTransfers([]);
+
+    if (!isTauriRuntime() || !activeTab?.id || !isRemoteBrowseProtocol(activeTab.protocol)) {
+      return;
+    }
+
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    const targetTabId = activeTab.id;
+
+    rusttermIpc
+      .onTransferProgress((ev) => {
+        if (!active || ev.tab_id !== targetTabId) return;
+        const wasLocallyCancelled = cancelledTransfersRef.current.has(ev.transfer_id);
+        const nextStatus: TransferItem["status"] = wasLocallyCancelled
+          ? "cancelled"
+          : deriveTransferStatus(ev);
+
+        setSidebarTransfers((prev) => {
+          const idx = prev.findIndex((item) => item.transferId === ev.transfer_id);
+          const nextItem: SidebarTransferItem = {
+            transferId: ev.transfer_id,
+            tabId: ev.tab_id,
+            protocol: ev.protocol,
+            direction: ev.direction,
+            filename: ev.filename,
+            bytesTransferred: ev.bytes_transferred,
+            totalBytes: ev.total_bytes,
+            status: nextStatus,
+            error: wasLocallyCancelled ? "Cancelled by user" : (ev.error ?? undefined),
+            cancellable: nextStatus === "active",
+          };
+          if (idx === -1) {
+            return [nextItem, ...prev];
+          }
+          const existing = prev[idx];
+          if (existing.status !== "active" && nextStatus === "active") {
+            return prev;
+          }
+          const copy = [...prev];
+          copy[idx] = {
+            ...existing,
+            ...nextItem,
+            filename: ev.filename || existing.filename,
+          };
+          return copy;
+        });
+
+        if (nextStatus !== "active") {
+          scheduleTransferDismiss(ev.transfer_id);
+        } else {
+          clearTransferTimer(ev.transfer_id);
+        }
+      })
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [activeTab?.id, activeTab?.protocol]);
+
+  useEffect(() => {
     if (mode !== "sftp") return;
     if (!isTauriRuntime()) {
       setSftpEntries([]);
-      setSftpStatus("Native Tauri runtime required for SFTP.");
+      setSelectedFile("");
+      setConfirmDelete(null);
+      setInlineAction(null);
+      setSftpStatus("Native Tauri runtime required for remote file browsing.");
       return;
     }
-    if (!activeTab || (activeTab.protocol !== "ssh" && activeTab.protocol !== "sftp")) {
+    if (!activeTab || !isRemoteBrowseProtocol(activeTab.protocol)) {
       setSftpEntries([]);
-      setSftpStatus("Open or select an active SSH or SFTP session tab to browse remote files.");
+      setSelectedFile("");
+      setConfirmDelete(null);
+      setInlineAction(null);
+      setSftpStatus("Open or select an active SSH, SFTP, or FTP session tab to browse remote files.");
+      return;
+    }
+    if (activeTab.status === "connecting") {
+      setSftpEntries([]);
+      setSelectedFile("");
+      setConfirmDelete(null);
+      setSftpStatus("Connecting to remote session...");
       return;
     }
 
     let cancelled = false;
-    const dir = activeTab.cwd || ".";
+    const remoteProtocol = resolveRemoteProtocol(activeTab.protocol);
+    const dir = activeTab.cwd || (remoteProtocol === "ftp" ? "/" : ".");
     setSftpStatus("Loading remote directory...");
-    rusttermIpc
-      .sftpListDir(activeTab.id, dir)
+    const listPromise =
+      remoteProtocol === "ftp"
+        ? rusttermIpc.ftpListDir(activeTab.id, dir)
+        : rusttermIpc.sftpListDir(activeTab.id, dir);
+
+    listPromise
       .then((rows) => {
         if (cancelled) return;
+        const filteredRows = rows.filter((r) => r.name !== "." && r.name !== "..");
         const mapped: SftpEntry[] = [
           { name: "..", type: "dir", size: "-", perms: "drwxr-xr-x" },
-          ...rows.map((r) => ({
+          ...filteredRows.map((r) => ({
             name: r.name,
             type: (r.is_dir ? "dir" : "file") as "dir" | "file",
-            size: r.is_dir ? "-" : `${r.size} B`,
+            size: r.is_dir ? "-" : formatBytes(r.size),
             perms: r.permissions,
+            mode: r.mode,
           })),
         ];
+        const validNames = new Set(filteredRows.map((r) => r.name));
         setSftpEntries(mapped);
+        setSelectedFile((prev) => (prev && validNames.has(prev) ? prev : ""));
+        setConfirmDelete((prev) => (prev && validNames.has(prev.entry.name) ? prev : null));
+        setInlineAction((prev) => {
+          if (!prev) return null;
+          if (prev.kind === "rename" && !validNames.has(prev.oldName)) return null;
+          if (prev.kind === "chmod" && !validNames.has(prev.entry.name)) return null;
+          return prev;
+        });
         setSftpStatus(null);
       })
       .catch((err) => {
         if (cancelled) return;
         setSftpEntries([]);
+        setSelectedFile("");
+        setConfirmDelete(null);
+        setInlineAction((prev) =>
+          prev && (prev.kind === "rename" || prev.kind === "chmod") ? null : prev
+        );
         const msg = String(err);
-        if (msg.includes("ResourceShortage") || msg.includes("subsystem")) {
+        if (remoteProtocol === "sftp" && (msg.includes("ResourceShortage") || msg.includes("subsystem"))) {
           setSftpStatus("Remote host does not support SFTP subsystem (typical on network switches/routers).");
         } else {
-          setSftpStatus(`SFTP unavailable: ${msg}`);
+          setSftpStatus(`${remoteProtocol.toUpperCase()} unavailable: ${msg}`);
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [mode, activeTab?.id, activeTab?.cwd, activeTab?.protocol, sftpNonce]);
+  }, [mode, activeTab?.id, activeTab?.cwd, activeTab?.protocol, activeTab?.status, sftpNonce]);
 
   const renderSessionRow = (sess: SessionConfig) => {
     const isActive = activeTab?.sessionId === sess.id;
@@ -485,56 +800,458 @@ export function LeftSidebar({
   }
 
   if (mode === "sftp") {
-    const currentPath = activeTab?.cwd || ".";
+    const isRemoteTab = !!activeTab && isRemoteBrowseProtocol(activeTab.protocol);
+    const remoteProtocol = resolveRemoteProtocol(activeTab?.protocol);
+    const protocolLabel = remoteProtocol.toUpperCase();
+    const currentPath = activeTab?.cwd || (remoteProtocol === "ftp" ? "/" : ".");
+    const canBrowse = isTauriRuntime() && isRemoteTab && activeTab?.status !== "connecting";
+    const selectedEntry =
+      selectedFile && selectedFile !== ".."
+        ? sftpEntries.find((entry) => entry.name === selectedFile) ?? null
+        : null;
 
-    const parentPath = (p: string) => {
-      if (p === "." || p === "/") return "/";
-      const cleaned = p.replace(/\/+$/, "");
-      const idx = cleaned.lastIndexOf("/");
-      if (idx <= 0) return "/";
-      return cleaned.slice(0, idx);
+    const openEditEntry = async (entry: SftpEntry) => {
+      if (!activeTab || !canBrowse || entry.type !== "file") return;
+      const targetTabId = activeTab.id;
+      const fullPath = joinRemotePath(currentPath, entry.name);
+      try {
+        const content =
+          remoteProtocol === "ftp"
+            ? await rusttermIpc.ftpReadText(targetTabId, fullPath)
+            : await rusttermIpc.sftpReadText(targetTabId, fullPath);
+        if (!mountedRef.current || activeTabIdRef.current !== targetTabId) return;
+        onEditRemoteFile({ ...entry, content }, currentPath);
+      } catch (e) {
+        onSftpAction(`Read error: ${String(e)}`);
+      }
+    };
+
+    const openEntry = async (entry: SftpEntry) => {
+      if (!canBrowse) return;
+      if (entry.type === "dir") {
+        const next =
+          entry.name === ".."
+            ? parentRemotePath(currentPath)
+            : joinRemotePath(currentPath, entry.name);
+        onChangeSftpPath(next);
+      } else {
+        await openEditEntry(entry);
+      }
+    };
+
+    const downloadSidebarEntry = async (entry: SftpEntry) => {
+      if (!activeTab || !canBrowse || entry.type !== "file") return;
+      const targetTabId = activeTab.id;
+      const targetProto = remoteProtocol;
+      const fullPath = joinRemotePath(currentPath, entry.name);
+      const transferId = newTransferId();
+
+      setSidebarTransfers((prev) => [
+        {
+          transferId,
+          tabId: targetTabId,
+          protocol: targetProto,
+          direction: "download",
+          filename: entry.name,
+          bytesTransferred: 0,
+          totalBytes: 0,
+          status: "active",
+          cancellable: true,
+        },
+        ...prev,
+      ]);
+
+      try {
+        const res =
+          targetProto === "ftp"
+            ? await rusttermIpc.ftpDownloadFile(targetTabId, fullPath, undefined, transferId)
+            : await rusttermIpc.sftpDownloadFile(targetTabId, fullPath, undefined, transferId);
+        if (!mountedRef.current || activeTabIdRef.current !== targetTabId) return;
+        if (!cancelledTransfersRef.current.has(transferId)) {
+          setSidebarTransfers((prev) =>
+            prev.map((item) =>
+              item.transferId === transferId
+                ? {
+                    ...item,
+                    status: "completed",
+                    bytesTransferred: res.bytes_transferred,
+                    totalBytes: Math.max(item.totalBytes, res.bytes_transferred),
+                    cancellable: false,
+                  }
+                : item
+            )
+          );
+          scheduleTransferDismiss(transferId);
+          onSftpAction(`Downloaded ${entry.name} → ${res.local_path ?? "Downloads"}`);
+        }
+      } catch (err) {
+        if (!mountedRef.current || activeTabIdRef.current !== targetTabId) return;
+        const cancelled = cancelledTransfersRef.current.has(transferId) || isCancelledMessage(err);
+        setSidebarTransfers((prev) =>
+          prev.map((item) =>
+            item.transferId === transferId
+              ? {
+                  ...item,
+                  status: cancelled ? "cancelled" : "error",
+                  error: cancelled ? "Cancelled by user" : String(err),
+                  cancellable: false,
+                }
+              : item
+          )
+        );
+        scheduleTransferDismiss(transferId);
+        onSftpAction(
+          cancelled ? `Download cancelled (${entry.name})` : `Download failed: ${String(err)}`
+        );
+      }
+    };
+
+    const uploadSidebarFiles = async (fileList: FileList | File[]) => {
+      if (!activeTab || !canBrowse) {
+        onSftpAction("Open an active SSH, SFTP, or FTP session before uploading.");
+        return;
+      }
+      const targetTabId = activeTab.id;
+      const targetProto = remoteProtocol;
+      const targetDir = currentPath;
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      let uploadedCount = 0;
+      const errors: string[] = [];
+
+      for (const file of files) {
+        if (file.size > MAX_INLINE_UPLOAD_BYTES) {
+          errors.push(
+            `${file.name} (${formatBytes(file.size)}) exceeds the 32 MiB sidebar upload limit`
+          );
+          continue;
+        }
+        const transferId = newTransferId();
+        if (mountedRef.current && activeTabIdRef.current === targetTabId) {
+          setSidebarTransfers((prev) => [
+            {
+              transferId,
+              tabId: targetTabId,
+              protocol: targetProto,
+              direction: "upload",
+              filename: file.name,
+              bytesTransferred: 0,
+              totalBytes: file.size,
+              status: "active",
+              cancellable: false,
+            },
+            ...prev,
+          ]);
+        }
+
+        try {
+          const buf = await readFileAsArrayBuffer(file);
+          const dataB64 = arrayBufferToBase64(buf);
+          const remotePath = joinRemotePath(targetDir, file.name);
+          const written =
+            targetProto === "ftp"
+              ? await rusttermIpc.ftpUploadBytes(targetTabId, remotePath, dataB64)
+              : await rusttermIpc.sftpUploadBytes(targetTabId, remotePath, dataB64);
+          uploadedCount += 1;
+          if (mountedRef.current && activeTabIdRef.current === targetTabId) {
+            setSidebarTransfers((prev) =>
+              prev.map((item) =>
+                item.transferId === transferId
+                  ? {
+                      ...item,
+                      status: "completed",
+                      bytesTransferred: written,
+                      totalBytes: Math.max(file.size, written),
+                    }
+                  : item
+              )
+            );
+            scheduleTransferDismiss(transferId);
+          }
+        } catch (err) {
+          errors.push(`${file.name}: ${String(err)}`);
+          if (mountedRef.current && activeTabIdRef.current === targetTabId) {
+            setSidebarTransfers((prev) =>
+              prev.map((item) =>
+                item.transferId === transferId
+                  ? { ...item, status: "error", error: String(err) }
+                  : item
+              )
+            );
+            scheduleTransferDismiss(transferId);
+          }
+        }
+      }
+
+      if (!mountedRef.current || activeTabIdRef.current !== targetTabId) return;
+      if (uploadedCount > 0) {
+        setSftpNonce((n) => n + 1);
+      }
+      if (errors.length > 0 && uploadedCount === 0) {
+        onSftpAction(errors[0]);
+      } else if (errors.length > 0) {
+        onSftpAction(`Uploaded ${uploadedCount} file(s); ${errors.length} failed (${errors[0]})`);
+      } else if (uploadedCount > 0) {
+        onSftpAction(
+          uploadedCount === 1 ? `Uploaded ${files[0].name}` : `Uploaded ${uploadedCount} files`
+        );
+      }
+    };
+
+    const cancelSidebarTransfer = async (transferId: string) => {
+      cancelledTransfersRef.current.add(transferId);
+      setSidebarTransfers((prev) =>
+        prev.map((item) =>
+          item.transferId === transferId
+            ? {
+                ...item,
+                status: "cancelled",
+                error: "Cancelled by user",
+                cancellable: false,
+              }
+            : item
+        )
+      );
+      scheduleTransferDismiss(transferId);
+      if (!isTauriRuntime()) return;
+      try {
+        await rusttermIpc.cancelFileTransfer(transferId);
+      } catch {
+        // Transfer may have already completed on backend.
+      }
+    };
+
+    const openChmodAction = (entry: SftpEntry) => {
+      const modeBits = entry.mode != null ? entry.mode & 0o777 : 0o644;
+      setConfirmDelete(null);
+      setInlineAction({ kind: "chmod", entry });
+      setChmodBits(modeBits);
+      setChmodOctal(modeBits.toString(8).padStart(3, "0"));
+    };
+
+    const openRenameAction = (entry: SftpEntry) => {
+      setConfirmDelete(null);
+      setInlineAction({ kind: "rename", oldName: entry.name });
+      setInlineValue(entry.name);
+    };
+
+    const openDeleteConfirm = (entry: SftpEntry) => {
+      setInlineAction(null);
+      setConfirmDelete({ entry, recursive: false });
+    };
+
+    const toggleChmodBit = (mask: number) => {
+      const next = chmodBits ^ mask;
+      setChmodBits(next);
+      setChmodOctal(next.toString(8).padStart(3, "0"));
+    };
+
+    const handleChmodOctalChange = (raw: string) => {
+      const cleaned = raw.replace(/[^0-7]/g, "").slice(0, 4);
+      setChmodOctal(cleaned);
+      if (/^0?[0-7]{3}$/.test(cleaned)) {
+        setChmodBits(parseInt(cleaned, 8) & 0o777);
+      }
+    };
+
+    const submitSidebarInlineAction = async (e: FormEvent) => {
+      e.preventDefault();
+      if (!activeTab || !canBrowse || !inlineAction) return;
+      const targetTabId = activeTab.id;
+      const targetProto = remoteProtocol;
+
+      if (inlineAction.kind === "chmod") {
+        const trimmed = chmodOctal.trim();
+        if (!/^0?[0-7]{3}$/.test(trimmed)) {
+          onSftpAction("Enter a valid octal permission mode (e.g. 755 or 644)");
+          return;
+        }
+        const modeValue = parseInt(trimmed, 8) & 0o777;
+        const targetPath = joinRemotePath(currentPath, inlineAction.entry.name);
+        try {
+          if (targetProto === "ftp") {
+            await rusttermIpc.ftpChmod(targetTabId, targetPath, modeValue);
+          } else {
+            await rusttermIpc.sftpChmod(targetTabId, targetPath, modeValue);
+          }
+          if (!mountedRef.current || activeTabIdRef.current !== targetTabId) return;
+          const formatted = modeValue.toString(8).padStart(3, "0");
+          setInlineAction(null);
+          setSftpNonce((n) => n + 1);
+          onSftpAction(`Chmod ${inlineAction.entry.name} → ${formatted}`);
+        } catch (err) {
+          onSftpAction(`Chmod failed: ${String(err)}`);
+        }
+        return;
+      }
+
+      const val = inlineValue.trim();
+      if (!val || val === "." || val === "..") {
+        onSftpAction("Enter a valid file or folder name.");
+        return;
+      }
+
+      try {
+        if (inlineAction.kind === "mkdir") {
+          const target = joinRemotePath(currentPath, val);
+          if (targetProto === "ftp") await rusttermIpc.ftpMkdir(targetTabId, target);
+          else await rusttermIpc.sftpMkdir(targetTabId, target);
+          if (!mountedRef.current || activeTabIdRef.current !== targetTabId) return;
+          onSftpAction(`Created folder ${val}`);
+        } else if (inlineAction.kind === "rename") {
+          const oldName = inlineAction.oldName;
+          if (val === oldName) {
+            setInlineAction(null);
+            setInlineValue("");
+            return;
+          }
+          const oldPath = joinRemotePath(currentPath, oldName);
+          const newPath = joinRemotePath(currentPath, val);
+          if (targetProto === "ftp") await rusttermIpc.ftpRename(targetTabId, oldPath, newPath);
+          else await rusttermIpc.sftpRename(targetTabId, oldPath, newPath);
+          if (!mountedRef.current || activeTabIdRef.current !== targetTabId) return;
+          setSelectedFile((prev) => (prev === oldName ? "" : prev));
+          onSftpAction(`Renamed ${oldName} → ${val}`);
+        }
+        setInlineAction(null);
+        setInlineValue("");
+        setSftpNonce((n) => n + 1);
+      } catch (err) {
+        onSftpAction(`Action failed: ${String(err)}`);
+      }
+    };
+
+    const executeConfirmedDelete = async () => {
+      if (!activeTab || !canBrowse || !confirmDelete || deleting) return;
+      const targetTabId = activeTab.id;
+      const targetProto = remoteProtocol;
+      const { entry, recursive } = confirmDelete;
+      const fullPath = joinRemotePath(currentPath, entry.name);
+      setDeleting(true);
+      try {
+        await deleteRemoteEntry(targetTabId, targetProto, entry, fullPath, recursive);
+        if (!mountedRef.current || activeTabIdRef.current !== targetTabId) return;
+        setSelectedFile((prev) => (prev === entry.name ? "" : prev));
+        setConfirmDelete(null);
+        setSftpNonce((n) => n + 1);
+        onSftpAction(`Deleted ${entry.name}`);
+      } catch (err) {
+        if (!mountedRef.current || activeTabIdRef.current !== targetTabId) return;
+        setConfirmDelete(null);
+        onSftpAction(`Delete failed: ${String(err)}`);
+      } finally {
+        if (mountedRef.current) setDeleting(false);
+      }
     };
 
     return (
       <div className="sidebar-section">
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          style={{ display: "none" }}
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void uploadSidebarFiles(e.target.files);
+            }
+            e.target.value = "";
+          }}
+        />
+
         <div className="sidebar-header">
           <span className="sidebar-title">
-            <span className={`dot ${(activeTab?.protocol === "ssh" || activeTab?.protocol === "sftp") && !sftpStatus ? "green" : "muted"}`} />
-            SFTP · {activeTab ? activeTab.title.replace(/\s*\(.*\)$/, "") : "No SSH"}
+            <span
+              className={`dot ${
+                isRemoteTab && !sftpStatus
+                  ? "green"
+                  : activeTab?.status === "connecting"
+                    ? "yellow"
+                    : "muted"
+              }`}
+            />
+            {protocolLabel} ·{" "}
+            {isRemoteTab && activeTab ? activeTab.title.replace(/\s*\(.*\)$/, "") : "No Remote"}
           </span>
         </div>
 
         <div className="sftp-toolbar">
           <button
+            type="button"
             className="sftp-tool-btn"
-            onClick={() => onChangeSftpPath(parentPath(currentPath))}
+            disabled={!canBrowse}
+            onClick={() => onChangeSftpPath(parentRemotePath(currentPath))}
             title="Parent directory"
           >
             <ArrowUp size={11} /> Up
           </button>
           <button
-            className="sftp-tool-btn"
-            onClick={async () => {
-              if (!activeTab || (activeTab.protocol !== "ssh" && activeTab.protocol !== "sftp")) return;
-              const target = `${currentPath.replace(/\/$/, "")}/new_folder_${Date.now() % 1000}`;
-              try {
-                await rusttermIpc.sftpMkdir(activeTab.id, target);
-                setSftpNonce((n) => n + 1);
-                onSftpAction(`Created ${target}`);
-              } catch (e) {
-                onSftpAction(`mkdir failed: ${String(e)}`);
-              }
+            type="button"
+            className={`sftp-tool-btn ${inlineAction?.kind === "mkdir" ? "active" : ""}`}
+            disabled={!canBrowse}
+            onClick={() => {
+              setConfirmDelete(null);
+              setInlineAction({ kind: "mkdir" });
+              setInlineValue("");
             }}
             title="Create directory"
           >
             <FolderPlus size={11} /> Mkdir
           </button>
           <button
+            type="button"
             className="sftp-tool-btn"
+            disabled={!canBrowse}
+            onClick={() => fileInputRef.current?.click()}
+            title="Upload files to current remote folder"
+          >
+            <Upload size={11} /> Upload
+          </button>
+          <button
+            type="button"
+            className="sftp-tool-btn"
+            disabled={!canBrowse}
             onClick={() => setSftpNonce((n) => n + 1)}
-            title="Refresh"
+            title="Refresh directory"
           >
             <RefreshCw size={11} /> Refresh
+          </button>
+          <button
+            type="button"
+            className="sftp-tool-btn"
+            disabled={!canBrowse || !selectedEntry || selectedEntry.type !== "file"}
+            onClick={() => selectedEntry && void downloadSidebarEntry(selectedEntry)}
+            title="Download selected file to Downloads"
+          >
+            <Download size={11} /> Download
+          </button>
+          <button
+            type="button"
+            className={`sftp-tool-btn ${inlineAction?.kind === "rename" ? "active" : ""}`}
+            disabled={!canBrowse || !selectedEntry}
+            onClick={() => selectedEntry && openRenameAction(selectedEntry)}
+            title="Rename selected item"
+          >
+            <Pencil size={11} /> Rename
+          </button>
+          <button
+            type="button"
+            className={`sftp-tool-btn ${inlineAction?.kind === "chmod" ? "active" : ""}`}
+            disabled={!canBrowse || !selectedEntry}
+            onClick={() => selectedEntry && openChmodAction(selectedEntry)}
+            title="Change permissions (chmod)"
+          >
+            <Shield size={11} /> Chmod
+          </button>
+          <button
+            type="button"
+            className="sftp-tool-btn danger"
+            disabled={!canBrowse || !selectedEntry}
+            onClick={() => selectedEntry && openDeleteConfirm(selectedEntry)}
+            title="Delete selected item"
+          >
+            <Trash2 size={11} /> Delete
           </button>
         </div>
 
@@ -542,51 +1259,368 @@ export function LeftSidebar({
           {currentPath}
         </div>
 
+        {inlineAction && (
+          <form className="sftp-inline-card" onSubmit={submitSidebarInlineAction}>
+            {inlineAction.kind === "chmod" ? (
+              <>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <span className="form-label" style={{ fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    Chmod &ldquo;{inlineAction.entry.name}&rdquo;
+                  </span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <span className="form-label" style={{ fontSize: 10, color: "var(--text-secondary)" }}>
+                      Octal
+                    </span>
+                    <input
+                      className="form-input mono"
+                      aria-label="Octal permissions"
+                      style={{ width: 58, padding: "4px 6px", fontSize: 11 }}
+                      maxLength={4}
+                      value={chmodOctal}
+                      onChange={(e) => handleChmodOctalChange(e.target.value)}
+                      autoFocus
+                    />
+                  </div>
+                </div>
+                <div className="chmod-grid">
+                  {CHMOD_GROUPS.map((group) => (
+                    <div
+                      key={group.label}
+                      style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}
+                    >
+                      <span className="form-label" style={{ fontSize: 10, width: 42, color: "var(--text-secondary)" }}>
+                        {group.label}
+                      </span>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        {group.bits.map((bit) => (
+                          <label
+                            key={bit.mask}
+                            style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10, cursor: "pointer" }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={(chmodBits & bit.mask) !== 0}
+                              onChange={() => toggleChmodBit(bit.mask)}
+                            />
+                            <span className="mono">{bit.perm}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                  <button type="submit" className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 11 }}>
+                    Apply
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: "4px 8px", fontSize: 11 }}
+                    onClick={() => setInlineAction(null)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <span className="form-label" style={{ fontSize: 11 }}>
+                  {inlineAction.kind === "mkdir"
+                    ? "New folder name"
+                    : `Rename "${inlineAction.oldName}" to`}
+                </span>
+                <input
+                  className="form-input mono"
+                  aria-label={inlineAction.kind === "mkdir" ? "New folder name" : "New item name"}
+                  style={{ padding: "5px 8px", fontSize: 11 }}
+                  value={inlineValue}
+                  onChange={(e) => setInlineValue(e.target.value)}
+                  autoFocus
+                  required
+                />
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                  <button type="submit" className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 11 }}>
+                    {inlineAction.kind === "mkdir" ? "Create" : "Rename"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: "4px 8px", fontSize: 11 }}
+                    onClick={() => {
+                      setInlineAction(null);
+                      setInlineValue("");
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        )}
+
+        {confirmDelete && (
+          <div className="file-confirm-bar">
+            <span style={{ fontSize: 11, fontWeight: 600, wordBreak: "break-word" }}>
+              Delete {confirmDelete.entry.type === "dir" ? "folder" : "file"} &ldquo;
+              {confirmDelete.entry.name}&rdquo;?
+            </span>
+            {confirmDelete.entry.type === "dir" && (
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 10, cursor: "pointer", width: "100%" }}>
+                <input
+                  type="checkbox"
+                  checked={confirmDelete.recursive}
+                  onChange={(e) =>
+                    setConfirmDelete((prev) =>
+                      prev ? { ...prev, recursive: e.target.checked } : prev
+                    )
+                  }
+                />
+                <span>Delete recursively (including contents)</span>
+              </label>
+            )}
+            <div style={{ display: "inline-flex", gap: 6, marginLeft: "auto" }}>
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ padding: "4px 9px", fontSize: 10 }}
+                disabled={deleting}
+                onClick={() => void executeConfirmedDelete()}
+              >
+                {deleting ? "Deleting..." : "Confirm Delete"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "4px 8px", fontSize: 10 }}
+                disabled={deleting}
+                onClick={() => setConfirmDelete(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {sidebarTransfers.length > 0 && (
+          <div className="sftp-transfer-strip">
+            {sidebarTransfers.slice(0, 3).map((item) => {
+              const pct =
+                item.totalBytes > 0
+                  ? Math.min(100, Math.max(0, Math.round((item.bytesTransferred / item.totalBytes) * 100)))
+                  : item.status === "completed"
+                    ? 100
+                    : 0;
+              const statusText =
+                item.status === "completed"
+                  ? "Done"
+                  : item.status === "cancelled"
+                    ? "Cancelled"
+                    : item.status === "error"
+                      ? "Error"
+                      : item.totalBytes > 0
+                        ? `${pct}%`
+                        : "Streaming";
+
+              return (
+                <div key={item.transferId} className="sftp-transfer-item">
+                  <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 700,
+                        color: item.direction === "upload" ? "var(--status-cyan)" : "var(--status-green)",
+                      }}
+                    >
+                      {item.direction === "upload" ? "↑" : "↓"}
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10,
+                        flex: 1,
+                        minWidth: 0,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={item.error ? `${item.filename} — ${item.error}` : item.filename}
+                    >
+                      {item.filename}
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 600,
+                        color:
+                          item.status === "completed"
+                            ? "var(--status-green)"
+                            : item.status === "cancelled"
+                              ? "var(--status-yellow)"
+                              : item.status === "error"
+                                ? "var(--status-red)"
+                                : "var(--status-cyan)",
+                      }}
+                    >
+                      {statusText}
+                    </span>
+                    {item.status === "active" && item.cancellable ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: "2px 6px", fontSize: 9 }}
+                        onClick={() => void cancelSidebarTransfer(item.transferId)}
+                      >
+                        Cancel
+                      </button>
+                    ) : item.status !== "active" ? (
+                      <button
+                        type="button"
+                        className="tab-close"
+                        aria-label={`Dismiss ${item.filename}`}
+                        onClick={() => {
+                          clearTransferTimer(item.transferId);
+                          setSidebarTransfers((prev) =>
+                            prev.filter((t) => t.transferId !== item.transferId)
+                          );
+                        }}
+                      >
+                        <X size={10} />
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="transfer-progress-track">
+                    <div
+                      className="transfer-progress-fill"
+                      style={{
+                        width: `${pct}%`,
+                        background:
+                          item.status === "error"
+                            ? "var(--status-red)"
+                            : item.status === "cancelled"
+                              ? "var(--status-yellow)"
+                              : undefined,
+                      }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         <div className="sidebar-scroll">
           {sftpStatus ? (
             <div style={{ padding: "12px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
               {sftpStatus}
             </div>
           ) : (
-            sftpEntries.map((entry) => (
-              <button
-                key={entry.name}
-                className={`sftp-file-row ${selectedFile === entry.name ? "selected" : ""}`}
-                onClick={() => setSelectedFile(entry.name)}
-                onDoubleClick={async () => {
-                  if (entry.type === "dir") {
-                    const next =
-                      entry.name === ".."
-                        ? parentPath(currentPath)
-                        : currentPath === "."
-                          ? entry.name
-                          : `${currentPath.replace(/\/$/, "")}/${entry.name}`;
-                    onChangeSftpPath(next);
-                  } else if (activeTab?.protocol === "ssh" || activeTab?.protocol === "sftp") {
-                    try {
-                      const fullPath =
-                        currentPath === "."
-                          ? entry.name
-                          : `${currentPath.replace(/\/$/, "")}/${entry.name}`;
-                      const content = await rusttermIpc.sftpReadText(activeTab.id, fullPath);
-                      onEditRemoteFile({ ...entry, content }, currentPath);
-                    } catch (e) {
-                      onSftpAction(`Read error: ${String(e)}`);
-                    }
+            sftpEntries.map((entry) => {
+              const isParentNav = entry.name === "..";
+              const isSelected = !isParentNav && selectedFile === entry.name;
+              return (
+                <div
+                  key={entry.name}
+                  role="button"
+                  tabIndex={0}
+                  className={`sftp-file-row ${isSelected ? "selected" : ""}`}
+                  title={
+                    isParentNav
+                      ? "Parent directory"
+                      : entry.type === "file"
+                        ? `${entry.name} (${entry.size})`
+                        : entry.name
                   }
-                }}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                  {entry.type === "dir" ? (
-                    <FolderIcon size={12} color="#f59e0b" />
-                  ) : (
-                    <FileCode2 size={12} color="#38bdf8" />
+                  onClick={() => setSelectedFile(isParentNav ? "" : entry.name)}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void openEntry(entry);
+                    } else if (e.key === " ") {
+                      e.preventDefault();
+                      setSelectedFile(isParentNav ? "" : entry.name);
+                    }
+                  }}
+                  onDoubleClick={() => void openEntry(entry)}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                    {entry.type === "dir" ? (
+                      <FolderIcon size={12} color="#f59e0b" style={{ flexShrink: 0 }} />
+                    ) : (
+                      <FileCode2 size={12} color="#38bdf8" style={{ flexShrink: 0 }} />
+                    )}
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {entry.name}
+                    </span>
+                  </span>
+
+                  <span className="sftp-row-size">{entry.size}</span>
+
+                  {!isParentNav && (
+                    <div className="sftp-row-actions">
+                      {entry.type === "file" && (
+                        <button
+                          type="button"
+                          className="session-action-btn"
+                          title="Download to Downloads"
+                          aria-label={`Download ${entry.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void downloadSidebarEntry(entry);
+                          }}
+                        >
+                          <Download size={11} />
+                        </button>
+                      )}
+                      {entry.type === "file" && (
+                        <button
+                          type="button"
+                          className="session-action-btn"
+                          title="Edit text"
+                          aria-label={`Edit ${entry.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openEditEntry(entry);
+                          }}
+                        >
+                          <FileCode2 size={11} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="session-action-btn"
+                        title="Rename"
+                        aria-label={`Rename ${entry.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedFile(entry.name);
+                          openRenameAction(entry);
+                        }}
+                      >
+                        <Pencil size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="session-action-btn danger"
+                        title="Delete"
+                        aria-label={`Delete ${entry.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedFile(entry.name);
+                          openDeleteConfirm(entry);
+                        }}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
                   )}
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{entry.name}</span>
-                </span>
-                <span style={{ fontSize: 10, color: "var(--text-muted)", flexShrink: 0 }}>{entry.size}</span>
-              </button>
-            ))
+                </div>
+              );
+            })
           )}
         </div>
 

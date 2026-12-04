@@ -615,10 +615,18 @@ button {
   flex-shrink: 0;
 }
 
-/* SFTP Panel */
+/* SFTP / FTP Sidebar Panel */
 .sftp-toolbar {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
+  flex-shrink: 0;
+}
+
+.sftp-toolbar .sftp-tool-btn {
+  flex: 1 1 calc(25% - 4px);
+  min-width: 56px;
+  white-space: nowrap;
 }
 
 .sftp-tool-btn {
@@ -634,11 +642,28 @@ button {
   font-size: 10px;
   font-weight: 500;
   color: var(--text-secondary);
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 
-.sftp-tool-btn:hover {
+.sftp-tool-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.sftp-tool-btn.active {
+  background: var(--accent-rust-soft);
+  border-color: var(--accent-rust);
+  color: var(--accent-rust);
+}
+
+.sftp-tool-btn.danger:hover:not(:disabled) {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: var(--status-red);
+}
+
+.sftp-tool-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .sftp-path-bar {
@@ -652,13 +677,49 @@ button {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  flex-shrink: 0;
+}
+
+.sftp-inline-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  flex-shrink: 0;
+}
+
+.sftp-transfer-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: var(--radius-md);
+  background: var(--bg-terminal);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.sftp-transfer-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sftp-transfer-strip .transfer-progress-track {
+  width: 100%;
+  min-width: 0;
+  height: 5px;
 }
 
 .sftp-file-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 8px;
+  gap: 6px;
+  padding: 5px 7px;
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
   font-size: 11px;
@@ -666,6 +727,8 @@ button {
   width: 100%;
   text-align: left;
   border-left: 2px solid transparent;
+  cursor: pointer;
+  user-select: none;
 }
 
 .sftp-file-row:hover {
@@ -673,10 +736,39 @@ button {
   color: var(--text-primary);
 }
 
+.sftp-file-row:focus-visible {
+  outline: 1px solid var(--accent-rust);
+  outline-offset: -1px;
+}
+
 .sftp-file-row.selected {
   background: var(--bg-hover);
   color: var(--text-primary);
   border-left-color: var(--accent-rust);
+}
+
+.sftp-row-size {
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.sftp-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.sftp-file-row .session-action-btn {
+  width: 18px;
+  height: 18px;
+}
+
+.sftp-file-row:hover .session-action-btn,
+.sftp-file-row:focus-within .session-action-btn,
+.sftp-file-row.selected .session-action-btn {
+  opacity: 1;
 }
 
 /* Terminal Workspace & Split Panes */
@@ -804,6 +896,60 @@ button {
   background: var(--bg-sidebar);
   border-bottom: 1px solid var(--border-subtle);
   flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.file-manager-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 1px;
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+
+.file-manager-split.single-pane {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.file-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-terminal);
+  overflow: hidden;
+  border: 1px solid transparent;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.file-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.file-drop-active {
+  border-color: var(--status-cyan);
+  background: rgba(56, 189, 248, 0.05);
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45), inset 0 0 24px rgba(56, 189, 248, 0.08);
+}
+
+@media (max-width: 960px) {
+  .file-manager-split {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .file-manager-split.single-pane {
+    grid-template-rows: minmax(0, 1fr);
+  }
 }
 
 .protocol-path-row,
@@ -814,12 +960,62 @@ button {
   padding: 8px 14px;
   background: var(--bg-app);
   border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.chmod-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-terminal);
+  border: 1px solid var(--border-subtle);
+  align-items: center;
+}
+
+.chmod-grid input[type="checkbox"] {
+  accent-color: var(--accent-rust);
+  cursor: pointer;
+}
+
+.left-sidebar .chmod-grid {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 7px 8px;
+}
+
+.file-confirm-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 14px;
+  background: linear-gradient(90deg, var(--status-red-soft), rgba(239, 68, 68, 0.05));
+  border-bottom: 1px solid rgba(239, 68, 68, 0.45);
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.file-confirm-bar input[type="checkbox"] {
+  accent-color: var(--status-red);
+  cursor: pointer;
+}
+
+.left-sidebar .file-confirm-bar {
+  padding: 8px 10px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  border-radius: var(--radius-md);
+  gap: 6px;
+  font-size: 11px;
 }
 
 .file-browser-table-wrap {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
+  overflow: auto;
 }
 
 .file-browser-table {
@@ -831,6 +1027,7 @@ button {
 .file-browser-table th {
   position: sticky;
   top: 0;
+  z-index: 1;
   background: var(--bg-sidebar);
   color: var(--text-muted);
   font-size: 11px;
@@ -847,6 +1044,11 @@ button {
   cursor: pointer;
 }
 
+.file-browser-table input[type="checkbox"] {
+  accent-color: var(--accent-rust);
+  cursor: pointer;
+}
+
 .file-browser-table tr:hover td {
   background: var(--bg-elevated);
 }
@@ -855,10 +1057,50 @@ button {
   background: var(--bg-hover);
 }
 
+.transfer-queue-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px;
+  background: var(--bg-sidebar);
+  border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.transfer-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-terminal);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+}
+
+.transfer-progress-track {
+  width: 120px;
+  min-width: 72px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.transfer-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-rust), var(--status-cyan));
+  transition: width 0.16s ease;
+}
+
 .ftp-raw-bar {
   padding: 10px 14px;
   background: var(--bg-sidebar);
   border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 
 .rdp-hero-card,
@@ -1407,11 +1649,16 @@ button {
   transition: all 0.12s;
 }
 
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .btn-primary {
   background: var(--accent-rust);
   color: #ffffff;
 }
-.btn-primary:hover {
+.btn-primary:hover:not(:disabled) {
   background: var(--accent-rust-hover);
 }
 
@@ -1420,7 +1667,7 @@ button {
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
 }
-.btn-secondary:hover {
+.btn-secondary:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
