@@ -727,12 +727,11 @@ impl FtpClient {
             return Err(FtpError::Cancelled);
         }
         let _ = inner.send_command("TYPE I").await;
-        let queried_total = inner
-            .query_size(remote_path)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0);
+        let queried_total = match inner.query_size(remote_path).await {
+            Ok(Some(size)) => size,
+            Ok(None) | Err(FtpError::ServerError { .. }) => 0,
+            Err(e) => return Err(e),
+        };
         let mut data_conn = inner.open_transfer("RETR", Some(remote_path)).await?;
 
         let mut dst = match tokio::fs::File::create(local_path).await {
@@ -864,6 +863,56 @@ pub fn parse_pwd_reply(msg: &str) -> String {
     msg.split_whitespace().next().unwrap_or("/").to_string()
 }
 
+/// Parses a Unix permission string (e.g. `drwxr-xr-x` or `rwxr-xr-x`) into POSIX mode bits.
+pub fn parse_unix_mode(perms: &str, is_dir: bool) -> u32 {
+    let fallback = if is_dir { 0o040755 } else { 0o100644 };
+    let bytes = perms.as_bytes();
+    let perm_bytes = if (bytes.len() == 10
+        || (bytes.len() == 11 && matches!(bytes[10], b'@' | b'+' | b'.')))
+        && matches!(bytes[0], b'd' | b'-' | b'l' | b'c' | b'b' | b'p' | b's')
+    {
+        &bytes[1..10]
+    } else if bytes.len() == 9 {
+        bytes
+    } else {
+        return fallback;
+    };
+
+    let parse_triad =
+        |triad: &[u8], shift: u32, special_char: (u8, u8), special_bit: u32| -> Option<u32> {
+            let r = match triad[0] {
+                b'r' => 0o4,
+                b'-' => 0,
+                _ => return None,
+            };
+            let w = match triad[1] {
+                b'w' => 0o2,
+                b'-' => 0,
+                _ => return None,
+            };
+            let (x, special) = match triad[2] {
+                b'x' => (0o1, 0),
+                b'-' => (0, 0),
+                c if c == special_char.0 => (0o1, special_bit),
+                c if c == special_char.1 => (0, special_bit),
+                _ => return None,
+            };
+            Some(((r | w | x) << shift) | special)
+        };
+
+    let Some(owner) = parse_triad(&perm_bytes[0..3], 6, (b's', b'S'), 0o4000) else {
+        return fallback;
+    };
+    let Some(group) = parse_triad(&perm_bytes[3..6], 3, (b's', b'S'), 0o2000) else {
+        return fallback;
+    };
+    let Some(other) = parse_triad(&perm_bytes[6..9], 0, (b't', b'T'), 0o1000) else {
+        return fallback;
+    };
+    let file_type = if is_dir { 0o040000 } else { 0o100000 };
+    file_type | owner | group | other
+}
+
 /// Parses a single Unix (`ls -l`) or Windows/DOS FTP `LIST` line into `RemoteEntry`.
 pub fn parse_ftp_list_line(line: &str) -> Option<RemoteEntry> {
     let trimmed = line.trim_end_matches(&['\r', '\n'][..]).trim();
@@ -901,12 +950,13 @@ pub fn parse_ftp_list_line(line: &str) -> Option<RemoteEntry> {
         }
         let is_dir = first_byte == b'd';
         let size = size_str.parse::<u64>().unwrap_or(0);
+        let mode = parse_unix_mode(&perms, is_dir);
         return Some(RemoteEntry {
             name,
             is_dir,
             size,
             permissions: perms,
-            mode: if is_dir { 0o040755 } else { 0o100644 },
+            mode,
         });
     }
 
@@ -1765,5 +1815,166 @@ mod tests {
             client.quit().await;
             server.await.unwrap();
         }
+    }
+
+    #[test]
+    fn parse_ftp_list_line_preserves_unix_mode_bits() {
+        let exec = parse_ftp_list_line("-rwxr-xr-x 1 admin admin 512 Dec 04 10:00 run.sh").unwrap();
+        assert_eq!(exec.permissions, "-rwxr-xr-x");
+        assert_eq!(exec.mode, 0o100755);
+
+        let private_key =
+            parse_ftp_list_line("-rw------- 1 admin admin 128 Dec 04 10:00 id_rsa").unwrap();
+        assert_eq!(private_key.permissions, "-rw-------");
+        assert_eq!(private_key.mode, 0o100600);
+
+        let dir_entry =
+            parse_ftp_list_line("drwxr-x--- 2 root wheel 4096 Dec 04 10:00 secret").unwrap();
+        assert!(dir_entry.is_dir);
+        assert_eq!(dir_entry.permissions, "drwxr-x---");
+        assert_eq!(dir_entry.mode, 0o040750);
+
+        let special =
+            parse_ftp_list_line("-rwsr-xr-t 1 root root 4096 Dec 04 10:00 suid_sticky").unwrap();
+        assert_eq!(special.permissions, "-rwsr-xr-t");
+        assert_eq!(special.mode, 0o105755);
+
+        assert_eq!(parse_unix_mode("-rwxr-xr-x", false), 0o100755);
+        assert_eq!(parse_unix_mode("-rw-------", false), 0o100600);
+        assert_eq!(parse_unix_mode("drwxr-x---", true), 0o040750);
+        assert_eq!(parse_unix_mode("-rwsr-xr-t", false), 0o105755);
+        assert_eq!(parse_unix_mode("-rwSr-Sr-T", false), 0o107644);
+        assert_eq!(parse_unix_mode("rwxr-xr-x", false), 0o100755);
+        assert_eq!(parse_unix_mode("-rwxr-xr-x@", false), 0o100755);
+        assert_eq!(parse_unix_mode("", false), 0o100644);
+        assert_eq!(parse_unix_mode("", true), 0o040755);
+        assert_eq!(parse_unix_mode("-rwx", false), 0o100644);
+        assert_eq!(parse_unix_mode("-rwx", true), 0o040755);
+        assert_eq!(parse_unix_mode("-badperms!", false), 0o100644);
+        assert_eq!(parse_unix_mode("dbadperms!", true), 0o040755);
+    }
+
+    #[tokio::test]
+    async fn ftp_download_file_propagates_size_timeout_and_falls_back_on_server_error() {
+        let (client_ctrl, server_ctrl) = tokio::io::duplex(4096);
+        let commands = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_commands = Arc::clone(&commands);
+
+        let server = tokio::spawn(async move {
+            let (rh, mut wh) = tokio::io::split(server_ctrl);
+            let mut reader = BufReader::new(rh);
+            wh.write_all(b"220 Ready\r\n").await.unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = match reader.read_line(&mut line).await {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                let cmd = line.trim().to_string();
+                let verb = cmd.split_whitespace().next().unwrap_or("").to_uppercase();
+                server_commands.lock().unwrap().push(cmd);
+                match verb.as_str() {
+                    "USER" => {
+                        let _ = wh.write_all(b"331 Password required\r\n").await;
+                    }
+                    "PASS" => {
+                        let _ = wh.write_all(b"230 Login OK\r\n").await;
+                    }
+                    "TYPE" => {
+                        let _ = wh.write_all(b"200 Type set\r\n").await;
+                    }
+                    "SIZE" => {
+                        // Stall slightly longer than client timeout (40ms), then reply so a
+                        // client that swallows Timeout and proceeds to EPSV hits desync.
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let _ = wh.write_all(b"550 Delayed size\r\n").await;
+                    }
+                    "EPSV" => {
+                        let _ = wh.write_all(b"502 No EPSV\r\n").await;
+                    }
+                    "PASV" => {
+                        let _ = wh.write_all(b"502 No PASV\r\n").await;
+                    }
+                    "QUIT" => {
+                        let _ = wh.write_all(b"221 Bye\r\n").await;
+                        break;
+                    }
+                    _ => {
+                        let _ = wh.write_all(b"502 Not implemented\r\n").await;
+                    }
+                }
+            }
+        });
+
+        let connector: DataConnector = Box::new(|port| {
+            Box::pin(async move {
+                Err(FtpError::ConnectFailed(format!(
+                    "unexpected data connect {port}"
+                )))
+            })
+        });
+
+        let client = FtpClient::connect_over_transport(
+            Box::new(client_ctrl),
+            connector,
+            "admin",
+            "secret123",
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("stalled.bin");
+        let err = client
+            .download_file(
+                "dl-timeout",
+                "/stalled.bin",
+                &dst,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FtpError::Timeout),
+            "expected Timeout from stalled SIZE, got {err:?}"
+        );
+        drop(client);
+        let _ = server.await;
+        let recorded = commands.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|c| c.starts_with("EPSV") || c.starts_with("PASV") || c.starts_with("RETR")),
+            "control channel desync: client kept sending {recorded:?} after SIZE timed out"
+        );
+
+        // ServerError from SIZE (e.g., 450) still falls back to 0 and downloads cleanly.
+        let (client2, _, server2) = spawn_mock_ftp(MockFtpBehavior {
+            size_status_override: Some(450),
+            ..Default::default()
+        })
+        .await;
+        client2.upload_bytes("/err450.bin", b"hello-450").await.unwrap();
+        let dst2 = tmp.path().join("err450.bin");
+        let bytes = client2
+            .download_file(
+                "dl-450",
+                "/err450.bin",
+                &dst2,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes, 9);
+        assert_eq!(std::fs::read(&dst2).unwrap(), b"hello-450");
+        client2.quit().await;
+        server2.await.unwrap();
     }
 }

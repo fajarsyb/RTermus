@@ -501,9 +501,10 @@ export function FileBrowserView({
     listPromise
       .then((rows) => {
         if (cancelled) return;
-        const validNames = new Set(rows.map((r) => r.name));
+        const filteredRows = rows.filter((r) => r.name !== "." && r.name !== "..");
+        const validNames = new Set(filteredRows.map((r) => r.name));
         setEntries(
-          rows.map((r) => ({
+          filteredRows.map((r) => ({
             name: r.name,
             type: r.is_dir ? "dir" : "file",
             size: r.is_dir ? "-" : formatBytes(r.size),
@@ -999,7 +1000,10 @@ export function FileBrowserView({
     }
 
     const val = inlineValue.trim();
-    if (!val) return;
+    if (!val || val === "." || val === ".." || val.includes("/")) {
+      onNotify("Enter a valid file or folder name (cannot be '.', '..', or contain '/').");
+      return;
+    }
     try {
       if (inlineAction.kind === "mkdir") {
         const target = joinRemote(currentDir, val);

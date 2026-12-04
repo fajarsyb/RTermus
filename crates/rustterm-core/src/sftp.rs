@@ -89,17 +89,21 @@ impl SftpClient {
             .await
             .map_err(|e| SftpError::Protocol(e.to_string()))?;
         let mut entries: Vec<RemoteEntry> = read_dir
-            .map(|entry| {
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    return None;
+                }
                 let meta = entry.metadata();
                 let is_dir = entry.file_type().is_dir();
                 let mode = meta.permissions.unwrap_or(if is_dir { 0o040755 } else { 0o100644 });
-                RemoteEntry {
-                    name: entry.file_name(),
+                Some(RemoteEntry {
+                    name,
                     is_dir,
                     size: meta.size.unwrap_or(0),
                     permissions: format_permissions(mode, is_dir),
                     mode,
-                }
+                })
             })
             .collect();
         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
@@ -136,6 +140,7 @@ impl SftpClient {
 
     /// Recursively deletes a directory and all its descendants bottom-up.
     pub async fn delete_dir_recursive(&self, path: &str) -> Result<(), SftpError> {
+        validate_recursive_delete_path(path)?;
         let mut stack = vec![(path.to_string(), false)];
         while let Some((dir_path, expanded)) = stack.pop() {
             if expanded {
@@ -342,6 +347,29 @@ impl SftpClient {
         });
         Ok(transferred)
     }
+}
+
+/// Rejects unsafe recursive-delete paths before any SFTP request is sent.
+fn validate_recursive_delete_path(path: &str) -> Result<(), SftpError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(SftpError::Protocol(
+            "refusing to recursively delete empty path".into(),
+        ));
+    }
+    let segments: Vec<&str> = trimmed.split('/').filter(|seg| !seg.is_empty()).collect();
+    if segments.iter().any(|&seg| seg == "..") {
+        return Err(SftpError::Protocol(
+            "refusing to recursively delete path containing '..'".into(),
+        ));
+    }
+    let has_real_segment = segments.iter().any(|&seg| seg != ".");
+    if !has_real_segment || segments.last() == Some(&".") {
+        return Err(SftpError::Protocol(format!(
+            "refusing to recursively delete unsafe path '{trimmed}'"
+        )));
+    }
+    Ok(())
 }
 
 /// Joins a remote POSIX directory path and child name without duplicate slashes.
@@ -822,5 +850,53 @@ mod tests {
         assert!(!guard.dirs.contains("/tree/nested dir"));
         assert!(!guard.files.contains_key("/tree/top file.bin"));
         assert!(!guard.files.contains_key("/tree/nested dir/café ☕.bin"));
+    }
+
+    #[tokio::test]
+    async fn sftp_list_dir_omits_dot_entries_and_delete_dir_recursive_rejects_unsafe_paths() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (handler, fs) = MockSftpServer::new();
+        russh_sftp::server::run(server_stream, handler).await;
+        let session = SftpSession::new(client_stream).await.unwrap();
+        let client = SftpClient { session };
+
+        client.mkdir("/safe").await.unwrap();
+        client.upload_bytes("/safe/keep.txt", b"keep").await.unwrap();
+        client.upload_bytes("/top.txt", b"top").await.unwrap();
+
+        // MockSftpServer emits "." and "..", which list_dir must filter out.
+        let entries = client.list_dir("/").await.unwrap();
+        assert!(
+            !entries.iter().any(|e| e.name == "." || e.name == ".."),
+            "list_dir must omit '.' and '..', got: {entries:?}"
+        );
+        assert!(entries.iter().any(|e| e.name == "safe" && e.is_dir));
+        assert!(entries.iter().any(|e| e.name == "top.txt" && !e.is_dir));
+
+        for unsafe_path in [
+            "",
+            "   ",
+            "/",
+            "///",
+            ".",
+            "./",
+            "/.",
+            "..",
+            "/..",
+            "/var/../etc",
+            "a/../b",
+        ] {
+            let res = client.delete_dir_recursive(unsafe_path).await;
+            assert!(
+                matches!(res, Err(SftpError::Protocol(_))),
+                "expected Protocol error for unsafe path {unsafe_path:?}, got {res:?}"
+            );
+        }
+
+        let guard = fs.lock().await;
+        assert!(guard.dirs.contains("/"));
+        assert!(guard.dirs.contains("/safe"));
+        assert_eq!(guard.files.get("/safe/keep.txt").unwrap(), b"keep");
+        assert_eq!(guard.files.get("/top.txt").unwrap(), b"top");
     }
 }
