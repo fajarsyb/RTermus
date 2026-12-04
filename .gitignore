@@ -4,6 +4,7 @@
 *.log
 .DS_Store
 .superpowers/
+.worktrees/
 docs/superpowers/
 docs/plans/
 docs/specs/
