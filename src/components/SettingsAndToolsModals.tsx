@@ -9,6 +9,7 @@ import {
   Sliders,
   X,
 } from "lucide-react";
+import { isTauriRuntime, rusttermIpc, type DiffLineDto, type GeneratedKeyPairDto } from "../lib/ipc";
 
 /* --- CIDR / Subnet Calculator Helper (real math!) --- */
 function computeSubnet(cidrInput: string) {
@@ -226,6 +227,11 @@ export function SettingsModal({
               <button
                 className="btn btn-primary"
                 onClick={() => {
+                  if (isTauriRuntime()) {
+                    rusttermIpc
+                      .setVaultTimeoutMinutes(Number(vaultTimeout) || 15)
+                      .catch(() => {});
+                  }
                   onSaved("Settings saved and applied");
                   onClose();
                 }}
@@ -252,9 +258,26 @@ export function ToolsSuiteModal({
   onAddDiscoveredHost,
   onNotify,
 }: ToolsSuiteModalProps) {
-  const [tab, setTab] = useState<"scanner" | "subnet" | "diff" | "packages">("scanner");
+  const [tab, setTab] = useState<"scanner" | "subnet" | "keygen" | "diff" | "packages">("scanner");
   const [cidr, setCidr] = useState("192.168.10.75/26");
   const [scanCidr, setScanCidr] = useState("10.0.0.0/24");
+  const [scanPorts, setScanPorts] = useState("22, 23, 80, 443, 161, 3389");
+  const [scanResults, setScanResults] = useState<Array<[string, string, string, string]>>([
+    ["10.0.0.1", "SW-Core-01", "22/SSH, 161/SNMP", "2 ms"],
+    ["10.0.0.2", "SW-Dist-02", "22/SSH, 443/HTTPS", "3 ms"],
+    ["10.0.0.15", "db-prod-01", "22/SSH, 5432/PG", "6 ms"],
+    ["10.0.0.254", "R1-Edge-GW", "22/SSH, 179/BGP", "4 ms"],
+  ]);
+  const [keyAlgo, setKeyAlgo] = useState<"ed25519" | "rsa2048" | "rsa4096">("ed25519");
+  const [keyComment, setKeyComment] = useState("netadmin@rustterm");
+  const [generatedKey, setGeneratedKey] = useState<GeneratedKeyPairDto | null>(null);
+  const [oldConfig, setOldConfig] = useState(
+    "interface GigabitEthernet0/1\n  switchport trunk native vlan 1\n  spanning-tree bpduguard enable\n"
+  );
+  const [newConfig, setNewConfig] = useState(
+    "interface GigabitEthernet0/1\n  switchport trunk native vlan 99\n  switchport nonegotiate\n  spanning-tree bpduguard enable\n  ip dhcp snooping trust\n"
+  );
+  const [diffRows, setDiffRows] = useState<DiffLineDto[] | null>(null);
   const [installedPkgs, setInstalledPkgs] = useState<Record<string, boolean>>({
     "mtr + nmap": true,
     "iperf3 + tcpdump": true,
@@ -263,6 +286,70 @@ export function ToolsSuiteModal({
   });
 
   const subnet = useMemo(() => computeSubnet(cidr), [cidr]);
+
+  const handleRunScan = async () => {
+    if (isTauriRuntime()) {
+      try {
+        const parsedPorts = scanPorts
+          .split(/[,\s]+/)
+          .map((p) => Number(p))
+          .filter((p) => p > 0 && p <= 65535);
+        const found = await rusttermIpc.scanSubnet(scanCidr, parsedPorts, 250);
+        setScanResults(
+          found.map((h) => [
+            h.ip,
+            `host-${h.ip.split(".").pop()}`,
+            h.open_ports.join(", "),
+            `${h.min_rtt_ms} ms`,
+          ])
+        );
+        onNotify(`Scanned ${scanCidr} — ${found.length} active host(s) found`);
+      } catch (e) {
+        onNotify(`Scan error: ${String(e)}`);
+      }
+      return;
+    }
+    onNotify(`Scanned ${scanCidr} — ${scanResults.length} active hosts found`);
+  };
+
+  const handleGenerateKey = async () => {
+    if (isTauriRuntime()) {
+      try {
+        const kp = await rusttermIpc.generateSshKey(keyAlgo, keyComment);
+        setGeneratedKey(kp);
+        onNotify(`Generated ${keyAlgo.toUpperCase()} SSH keypair`);
+      } catch (e) {
+        onNotify(`KeyGen error: ${String(e)}`);
+      }
+      return;
+    }
+    setGeneratedKey({
+      algorithm: keyAlgo,
+      public_key_openssh: `ssh-${keyAlgo === "ed25519" ? "ed25519" : "rsa"} AAAAC3NzaC1lZDI1NTE5AAAAIRustTermPreviewKeyDemo ${keyComment}`,
+      private_key_pem: "-----BEGIN OPENSSH PRIVATE KEY-----\n(Generated natively in Tauri desktop runtime)\n-----END OPENSSH PRIVATE KEY-----",
+      fingerprint_sha256: "SHA256:9xK4mP2vL8qR7tN3wB6yH1jD5fC0aE8uI4oZ2sV1cX",
+    });
+    onNotify(`Preview ${keyAlgo.toUpperCase()} keypair ready`);
+  };
+
+  const handleRunDiff = async () => {
+    if (isTauriRuntime()) {
+      const rows = await rusttermIpc.diffText(oldConfig, newConfig);
+      setDiffRows(rows);
+      return;
+    }
+    const oldLines = oldConfig.split("\n");
+    const newLines = newConfig.split("\n");
+    const simple: DiffLineDto[] = [];
+    for (const l of oldLines) {
+      if (!newLines.includes(l)) simple.push({ kind: "delete", old_line: null, new_line: null, text: l });
+      else simple.push({ kind: "equal", old_line: null, new_line: null, text: l });
+    }
+    for (const l of newLines) {
+      if (!oldLines.includes(l)) simple.push({ kind: "insert", old_line: null, new_line: null, text: l });
+    }
+    setDiffRows(simple);
+  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -288,6 +375,7 @@ export function ToolsSuiteModal({
               [
                 ["scanner", "Network Scanner", Radar],
                 ["subnet", "Subnet Calc", Calculator],
+                ["keygen", "SSH KeyGen", KeyRound],
                 ["diff", "Config Diff", FileDiff],
                 ["packages", "Packages", Package],
               ] as const
@@ -317,18 +405,13 @@ export function ToolsSuiteModal({
                 </div>
                 <div className="form-field" style={{ flex: 1.4 }}>
                   <label className="form-label">TCP Ports</label>
-                  <input className="form-input mono" defaultValue="22, 23, 80, 443, 161, 3389" />
+                  <input className="form-input mono" value={scanPorts} onChange={(e) => setScanPorts(e.target.value)} />
                 </div>
-                <button className="btn btn-primary" onClick={() => onNotify(`Scanned ${scanCidr} — 4 active hosts found`)}>
+                <button className="btn btn-primary" onClick={handleRunScan}>
                   Scan Subnet
                 </button>
               </div>
-              {[
-                ["10.0.0.1", "SW-Core-01", "22/SSH, 161/SNMP", "2 ms"],
-                ["10.0.0.2", "SW-Dist-02", "22/SSH, 443/HTTPS", "3 ms"],
-                ["10.0.0.15", "db-prod-01", "22/SSH, 5432/PG", "6 ms"],
-                ["10.0.0.254", "R1-Edge-GW", "22/SSH, 179/BGP", "4 ms"],
-              ].map(([ip, host, ports, rtt]) => (
+              {scanResults.map(([ip, host, ports, rtt]) => (
                 <div
                   key={ip}
                   style={{
@@ -408,29 +491,118 @@ export function ToolsSuiteModal({
             </div>
           )}
 
+          {tab === "keygen" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 2fr auto", gap: 10, alignItems: "flex-end" }}>
+                <div className="form-field">
+                  <label className="form-label">Algorithm</label>
+                  <select
+                    className="form-select mono"
+                    value={keyAlgo}
+                    onChange={(e) => setKeyAlgo(e.target.value as "ed25519" | "rsa2048" | "rsa4096")}
+                  >
+                    <option value="ed25519">Ed25519 (Recommended)</option>
+                    <option value="rsa2048">RSA 2048-bit</option>
+                    <option value="rsa4096">RSA 4096-bit</option>
+                  </select>
+                </div>
+                <div className="form-field">
+                  <label className="form-label">Key Comment</label>
+                  <input
+                    className="form-input mono"
+                    value={keyComment}
+                    onChange={(e) => setKeyComment(e.target.value)}
+                  />
+                </div>
+                <button className="btn btn-primary" onClick={handleGenerateKey}>
+                  Generate Keypair
+                </button>
+              </div>
+              {generatedKey && (
+                <div
+                  className="mono"
+                  style={{
+                    padding: 12,
+                    borderRadius: 8,
+                    background: "var(--bg-terminal)",
+                    border: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    fontSize: 11,
+                  }}
+                >
+                  <div style={{ color: "var(--status-cyan)" }}>
+                    Fingerprint: <strong>{generatedKey.fingerprint_sha256}</strong>
+                  </div>
+                  <div style={{ wordBreak: "break-all", color: "var(--status-green)" }}>
+                    {generatedKey.public_key_openssh}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {tab === "diff" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                Comparing <strong className="mono">startup-config</strong> vs <strong className="mono">running-config</strong> (SW-Core-01)
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  Compare <strong className="mono">startup-config</strong> vs <strong className="mono">running-config</strong>
+                </span>
+                <button className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 11 }} onClick={handleRunDiff}>
+                  Compute Diff
+                </button>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <textarea
+                  className="form-textarea mono"
+                  rows={5}
+                  value={oldConfig}
+                  onChange={(e) => setOldConfig(e.target.value)}
+                />
+                <textarea
+                  className="form-textarea mono"
+                  rows={5}
+                  value={newConfig}
+                  onChange={(e) => setNewConfig(e.target.value)}
+                />
               </div>
               <pre
                 className="mono"
                 style={{
-                  padding: 14,
+                  padding: 12,
                   borderRadius: 8,
                   background: "var(--bg-terminal)",
                   border: "1px solid var(--border-subtle)",
                   fontSize: 12,
-                  lineHeight: 1.6,
+                  lineHeight: 1.55,
                   overflowX: "auto",
                 }}
               >
-                <div style={{ color: "var(--text-secondary)" }}>  interface GigabitEthernet0/1</div>
-                <div style={{ color: "var(--status-red)", fontWeight: 700 }}>-   switchport trunk native vlan 1</div>
-                <div style={{ color: "var(--status-green)", fontWeight: 700 }}>+   switchport trunk native vlan 99</div>
-                <div style={{ color: "var(--status-green)", fontWeight: 700 }}>+   switchport nonegotiate</div>
-                <div style={{ color: "var(--text-secondary)" }}>    spanning-tree bpduguard enable</div>
-                <div style={{ color: "var(--status-green)", fontWeight: 700 }}>+   ip dhcp snooping trust</div>
+                {(diffRows ?? [
+                  { kind: "equal", old_line: 1, new_line: 1, text: "interface GigabitEthernet0/1" },
+                  { kind: "delete", old_line: 2, new_line: null, text: "  switchport trunk native vlan 1" },
+                  { kind: "insert", old_line: null, new_line: 2, text: "  switchport trunk native vlan 99" },
+                  { kind: "insert", old_line: null, new_line: 3, text: "  switchport nonegotiate" },
+                  { kind: "equal", old_line: 3, new_line: 4, text: "  spanning-tree bpduguard enable" },
+                  { kind: "insert", old_line: null, new_line: 5, text: "  ip dhcp snooping trust" },
+                ]).map((row, i) => (
+                  <div
+                    key={i}
+                    style={{
+                      color:
+                        row.kind === "insert"
+                          ? "var(--status-green)"
+                          : row.kind === "delete"
+                            ? "var(--status-red)"
+                            : "var(--text-secondary)",
+                      fontWeight: row.kind === "equal" ? 400 : 700,
+                    }}
+                  >
+                    {row.kind === "insert" ? "+ " : row.kind === "delete" ? "- " : "  "}
+                    {row.text.replace(/\n$/, "")}
+                  </div>
+                ))}
               </pre>
             </div>
           )}

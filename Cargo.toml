@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rustterm-core",
+    "src-tauri",
 ]
 
 [workspace.package]

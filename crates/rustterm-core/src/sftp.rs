@@ -52,7 +52,13 @@ pub struct SftpClient {
 impl SftpClient {
     /// Opens an SFTP subsystem channel multiplexed over an existing SSH session (FR-201).
     pub async fn open_from_ssh(ssh: &SshHandle) -> Result<Self, SftpError> {
-        let handle = ssh.raw_handle();
+        Self::open_from_raw(ssh.raw_handle()).await
+    }
+
+    /// Opens an SFTP subsystem channel from a cloned raw `russh` session handle.
+    pub async fn open_from_raw(
+        handle: Arc<tokio::sync::Mutex<russh::client::Handle<crate::ssh::RustTermSshHandler>>>,
+    ) -> Result<Self, SftpError> {
         let channel = handle
             .lock()
             .await

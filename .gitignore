@@ -4,5 +4,6 @@
 *.log
 .DS_Store
 .superpowers/
+.agents/
 src-tauri/target
 src-tauri/gen

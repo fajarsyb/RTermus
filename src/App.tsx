@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeftRight,
   FolderOpen,
@@ -20,6 +20,7 @@ import {
 } from "./components/Modals";
 import { SettingsModal, ToolsSuiteModal } from "./components/SettingsAndToolsModals";
 import { TerminalView } from "./components/TerminalView";
+import { isTauriRuntime, rusttermIpc } from "./lib/ipc";
 import {
   INITIAL_DAEMONS,
   INITIAL_FOLDERS,
@@ -92,11 +93,64 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const [injectedByTab, setInjectedByTab] = useState<Record<string, { seq: number; command: string }>>({});
+  const [vaultInitialized, setVaultInitialized] = useState(true);
 
   const showToast = (msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
   };
+
+  // Subscribe to native Tauri v2 backend events when running in desktop shell
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+
+    rusttermIpc
+      .vaultStatus()
+      .then((st) => {
+        setVaultInitialized(st.initialized);
+        setVaultUnlocked(st.unlocked);
+      })
+      .catch(() => {});
+
+    const cleanups: Array<() => void> = [];
+    rusttermIpc
+      .onVaultLocked(() => {
+        setVaultUnlocked(false);
+        showToast("Vault auto-locked · active sessions continue in background");
+      })
+      .then((u) => cleanups.push(u))
+      .catch(() => {});
+
+    rusttermIpc
+      .onHostKeyPrompt((ev) => {
+        setHostKeyModal({
+          kind: "tofu",
+          tabId: ev.tab_id,
+          hostPort: ev.host_port,
+          keyType: ev.key_type,
+          fingerprint: ev.fingerprint,
+        });
+      })
+      .then((u) => cleanups.push(u))
+      .catch(() => {});
+
+    rusttermIpc
+      .onHostKeyMismatch((ev) => {
+        setHostKeyModal({
+          kind: "mitm",
+          tabId: ev.tab_id,
+          hostPort: ev.host_port,
+          expected: ev.expected,
+          actual: ev.actual,
+        });
+      })
+      .then((u) => cleanups.push(u))
+      .catch(() => {});
+
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }, []);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null,
@@ -113,6 +167,41 @@ export function App() {
     const newTab = makeTabFromSession(sess);
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(newTab.id);
+
+    if (isTauriRuntime()) {
+      if (sess.protocol === "local") {
+        rusttermIpc
+          .openLocalTab({
+            tabId: newTab.id,
+            syntaxHighlight,
+            loggingEnabled,
+          })
+          .catch((e) => showToast(`Local PTY error: ${String(e)}`));
+      } else if (sess.protocol === "telnet" && sess.host) {
+        rusttermIpc
+          .openTelnetTab({
+            tabId: newTab.id,
+            host: sess.host,
+            port: sess.port ?? 23,
+            syntaxHighlight,
+          })
+          .catch((e) => showToast(`Telnet error: ${String(e)}`));
+      } else if (sess.protocol === "ssh" && sess.host) {
+        rusttermIpc
+          .openSshTab({
+            tab_id: newTab.id,
+            host: sess.host,
+            port: sess.port ?? 22,
+            username: sess.username ?? "root",
+            private_key_path: sess.keyPath,
+            saved_session_id: sess.id,
+            syntax_highlight: syntaxHighlight,
+            logging_enabled: loggingEnabled,
+          })
+          .catch((e) => showToast(`SSH error: ${String(e)}`));
+      }
+    }
+
     if (sess.protocol === "ssh") {
       setSidebarMode("sftp");
       showToast(`Connected to ${sess.name} · SFTP sidepane synced`);
@@ -122,6 +211,9 @@ export function App() {
   };
 
   const closeTab = (id: string) => {
+    if (isTauriRuntime()) {
+      rusttermIpc.tabClose(id).catch(() => {});
+    }
     setTabs((prev) => {
       const next = prev.filter((t) => t.id !== id);
       if (activeTabId === id) {
@@ -192,9 +284,7 @@ export function App() {
         onNewSession={() => setShowNewSession(true)}
         onQuickLocal={() => {
           const local = sessions.find((s) => s.protocol === "local") ?? INITIAL_SESSIONS[5];
-          const tab = makeTabFromSession({ ...local, id: `local-${Date.now()}` });
-          setTabs((prev) => [...prev, tab]);
-          setActiveTabId(tab.id);
+          openSession({ ...local, id: `local-${Date.now()}` });
         }}
         onSelectSidebar={setSidebarMode}
         onToggleMultiExec={() => {
@@ -204,7 +294,12 @@ export function App() {
         onChangeSplit={setSplitMode}
         onToggleHighlight={() => setSyntaxHighlight((v) => !v)}
         onToggleLogging={() => setLoggingEnabled((v) => !v)}
-        onToggleVault={() => setVaultUnlocked((v) => !v)}
+        onToggleVault={() => {
+          if (isTauriRuntime() && vaultUnlocked) {
+            rusttermIpc.vaultLock().catch(() => {});
+          }
+          setVaultUnlocked((v) => !v);
+        }}
         onOpenToolsSuite={() => setShowToolsSuite(true)}
         onOpenSettings={() => setShowSettings(true)}
       />
@@ -283,6 +378,21 @@ export function App() {
               }
             }}
             onToggleDaemon={(id) => {
+              const target = daemons.find((d) => d.id === id);
+              if (target && isTauriRuntime()) {
+                const kind = target.name.toLowerCase().includes("tftp")
+                  ? "tftp"
+                  : target.name.toLowerCase().includes("http")
+                    ? "http"
+                    : "syslog";
+                if (target.running) {
+                  rusttermIpc.stopDaemon(kind).catch((e) => showToast(String(e)));
+                } else {
+                  rusttermIpc
+                    .startDaemon(kind, `127.0.0.1:${target.port}`, target.rootDir)
+                    .catch((e) => showToast(`Daemon bind error: ${String(e)}`));
+                }
+              }
               setDaemons((prev) =>
                 prev.map((d) =>
                   d.id === id
@@ -464,9 +574,24 @@ export function App() {
 
       {!vaultUnlocked && (
         <VaultUnlockModal
-          onUnlock={() => {
-            setVaultUnlocked(true);
-            showToast("Vault unlocked (AES-256-GCM)");
+          onUnlock={async (pw) => {
+            if (isTauriRuntime()) {
+              try {
+                if (vaultInitialized) {
+                  await rusttermIpc.vaultUnlock(pw);
+                } else {
+                  await rusttermIpc.vaultInit(pw);
+                  setVaultInitialized(true);
+                }
+                setVaultUnlocked(true);
+                showToast("Vault unlocked (Argon2id + AES-256-GCM)");
+              } catch (err) {
+                showToast(`Vault error: ${String(err)}`);
+              }
+            } else {
+              setVaultUnlocked(true);
+              showToast("Vault unlocked (AES-256-GCM)");
+            }
           }}
           onLocalOnly={() => {
             setVaultUnlocked(true);
@@ -479,12 +604,21 @@ export function App() {
         state={hostKeyModal}
         onTrust={() => {
           if (hostKeyModal?.kind === "tofu") {
-            openSession(hostKeyModal.session);
+            if (isTauriRuntime() && hostKeyModal.tabId) {
+              rusttermIpc.respondHostKey(hostKeyModal.tabId, true).catch(() => {});
+            } else if (hostKeyModal.session) {
+              openSession(hostKeyModal.session);
+            }
             showToast(`Trusted ${hostKeyModal.hostPort} and saved to known_hosts`);
           }
           setHostKeyModal(null);
         }}
-        onClose={() => setHostKeyModal(null)}
+        onClose={() => {
+          if (isTauriRuntime() && hostKeyModal?.kind === "tofu" && hostKeyModal.tabId) {
+            rusttermIpc.respondHostKey(hostKeyModal.tabId, false).catch(() => {});
+          }
+          setHostKeyModal(null);
+        }}
       />
 
       <RemoteEditorModal

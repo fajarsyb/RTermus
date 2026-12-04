@@ -3,7 +3,13 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { TerminalTab } from "../types/rustterm";
-import { applySyntaxHighlight, executeMockCommand, getPrompt } from "../lib/ipc";
+import {
+  applySyntaxHighlight,
+  executeMockCommand,
+  getPrompt,
+  isTauriRuntime,
+  rusttermIpc,
+} from "../lib/ipc";
 
 interface TerminalViewProps {
   tab: TerminalTab;
@@ -29,7 +35,7 @@ export function TerminalView({
   tabRef.current = tab;
   highlightRef.current = syntaxHighlight;
 
-  const runCommand = (rawCmd: string, echo = false) => {
+  const runMockCommand = (rawCmd: string, echo = false) => {
     const term = termRef.current;
     if (!term) return;
     if (echo) {
@@ -53,6 +59,8 @@ export function TerminalView({
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
+
+    const native = isTauriRuntime();
 
     const term = new Terminal({
       cursorBlink: true,
@@ -83,39 +91,70 @@ export function TerminalView({
     fit.fit();
     termRef.current = term;
 
-    // Initial welcome + realistic boot output
-    const banner =
-      tab.protocol === "ssh"
-        ? `[RustTerm] Connected to ${tab.hostLabel} via SSHv2 (ssh-ed25519 · TOFU Verified)`
-        : tab.protocol === "serial"
-          ? `[RustTerm] Serial console open on ${tab.hostLabel} (9600 8N1)`
-          : `[RustTerm] Local PTY ready (${tab.hostLabel})`;
-    term.writeln(applySyntaxHighlight(banner, highlightRef.current));
+    let unlistenOutput: (() => void) | null = null;
 
-    if (tab.profile === "cisco") {
-      term.writeln("");
-      term.writeln(`${getPrompt(tab)}show ip interface brief`);
-      const boot = executeMockCommand(tab, "show ip interface brief");
-      for (const l of boot.lines) {
-        term.writeln(applySyntaxHighlight(l, highlightRef.current));
+    if (native) {
+      // Stream live PTY/SSH/Serial/Telnet output from Rust backend
+      rusttermIpc
+        .onTerminalOutput((ev) => {
+          if (ev.tab_id !== tabRef.current.id) return;
+          term.write(ev.data);
+          if (ev.cwd && onCwdChange) {
+            onCwdChange(tabRef.current.id, ev.cwd);
+          }
+        })
+        .then((fn) => {
+          unlistenOutput = fn;
+        })
+        .catch(() => {});
+    } else {
+      // Standalone browser preview welcome & sample output
+      const banner =
+        tab.protocol === "ssh"
+          ? `[RustTerm] Connected to ${tab.hostLabel} via SSHv2 (ssh-ed25519 · TOFU Verified)`
+          : tab.protocol === "serial"
+            ? `[RustTerm] Serial console open on ${tab.hostLabel} (9600 8N1)`
+            : `[RustTerm] Local PTY ready (${tab.hostLabel})`;
+      term.writeln(applySyntaxHighlight(banner, highlightRef.current));
+
+      if (tab.profile === "cisco") {
+        term.writeln("");
+        term.writeln(`${getPrompt(tab)}show ip interface brief`);
+        const boot = executeMockCommand(tab, "show ip interface brief");
+        for (const l of boot.lines) {
+          term.writeln(applySyntaxHighlight(l, highlightRef.current));
+        }
+      } else if (tab.profile === "linux") {
+        term.writeln("");
+        term.writeln(`${getPrompt(tab)}systemctl status nginx`);
+        const boot = executeMockCommand(tab, "systemctl status nginx");
+        for (const l of boot.lines) {
+          term.writeln(applySyntaxHighlight(l, highlightRef.current));
+        }
       }
-    } else if (tab.profile === "linux") {
+
       term.writeln("");
-      term.writeln(`${getPrompt(tab)}systemctl status nginx`);
-      const boot = executeMockCommand(tab, "systemctl status nginx");
-      for (const l of boot.lines) {
-        term.writeln(applySyntaxHighlight(l, highlightRef.current));
-      }
+      term.write(getPrompt(tab));
     }
 
-    term.writeln("");
-    term.write(getPrompt(tab));
-
     const disposeData = term.onData((data) => {
+      if (native) {
+        rusttermIpc.tabWrite(tabRef.current.id, data).catch(() => {});
+        if (data === "\r" && lineBufRef.current.trim() && onCommandSubmitted) {
+          onCommandSubmitted(tabRef.current.id, lineBufRef.current);
+          lineBufRef.current = "";
+        } else if (data === "\u007f") {
+          lineBufRef.current = lineBufRef.current.slice(0, -1);
+        } else if (data >= " ") {
+          lineBufRef.current += data;
+        }
+        return;
+      }
+
       if (data === "\r") {
         const cmd = lineBufRef.current;
         lineBufRef.current = "";
-        runCommand(cmd, false);
+        runMockCommand(cmd, false);
         if (cmd.trim() && onCommandSubmitted) {
           onCommandSubmitted(tabRef.current.id, cmd);
         }
@@ -136,6 +175,9 @@ export function TerminalView({
     const ro = new ResizeObserver(() => {
       try {
         fit.fit();
+        if (native && term.cols > 1 && term.rows > 0) {
+          rusttermIpc.tabResize(tabRef.current.id, term.cols, term.rows).catch(() => {});
+        }
       } catch {
         // ignore hidden container fit
       }
@@ -145,6 +187,7 @@ export function TerminalView({
     return () => {
       ro.disconnect();
       disposeData.dispose();
+      if (unlistenOutput) unlistenOutput();
       term.dispose();
       termRef.current = null;
     };
@@ -154,7 +197,11 @@ export function TerminalView({
   // Execute injected command (from Macros or MultiExec broadcast)
   useEffect(() => {
     if (!externalCommand) return;
-    runCommand(externalCommand.command, true);
+    if (isTauriRuntime()) {
+      rusttermIpc.tabWrite(tabRef.current.id, `${externalCommand.command}\r`).catch(() => {});
+      return;
+    }
+    runMockCommand(externalCommand.command, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalCommand?.seq]);
 

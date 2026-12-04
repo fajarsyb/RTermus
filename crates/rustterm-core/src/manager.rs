@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use thiserror::Error;
 
 use crate::pty::PtyHandle;
+use crate::serial::SerialHandle;
 use crate::ssh::SshHandle;
 
 #[derive(Debug, Error)]
@@ -21,7 +22,8 @@ pub enum ManagerError {
 pub enum ActiveSession {
     Pty(PtyHandle),
     Ssh(SshHandle),
-    /// Generic channel-backed session (Serial, Telnet, or test double).
+    Serial(SerialHandle),
+    /// Generic channel-backed session (Telnet, or test double).
     Channel {
         write_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         resize_tx: Option<tokio::sync::mpsc::UnboundedSender<(u16, u16)>>,
@@ -54,6 +56,17 @@ impl SessionManager {
             .collect()
     }
 
+    pub fn get_ssh_raw_handle(
+        &self,
+        tab_id: &str,
+    ) -> Option<std::sync::Arc<tokio::sync::Mutex<russh::client::Handle<crate::ssh::RustTermSshHandler>>>> {
+        let guard = self.sessions.lock().expect("session manager mutex poisoned");
+        match guard.get(tab_id) {
+            Some(ActiveSession::Ssh(h)) => Some(h.raw_handle()),
+            _ => None,
+        }
+    }
+
     pub fn write(&self, tab_id: &str, data: &[u8]) -> Result<(), ManagerError> {
         let guard = self.sessions.lock().expect("session manager mutex poisoned");
         let sess = guard
@@ -72,6 +85,10 @@ impl SessionManager {
                         reason: e.to_string(),
                     })
             }
+            ActiveSession::Serial(h) => h.write_input(data).map_err(|e| ManagerError::WriteFailed {
+                tab_id: tab_id.to_string(),
+                reason: e.to_string(),
+            }),
             ActiveSession::Channel { write_tx, .. } => {
                 write_tx
                     .send(data.to_vec())
@@ -107,6 +124,7 @@ impl SessionManager {
                 tab_id: tab_id.to_string(),
                 reason: e.to_string(),
             }),
+            ActiveSession::Serial(_) => Ok(()),
             ActiveSession::Channel { resize_tx, .. } => {
                 if let Some(tx) = resize_tx {
                     let _ = tx.send((cols, rows));
@@ -124,8 +142,10 @@ impl SessionManager {
             .remove(tab_id)
             .ok_or_else(|| ManagerError::TabNotFound(tab_id.to_string()))?;
 
-        if let ActiveSession::Ssh(h) = removed {
-            h.disconnect();
+        match removed {
+            ActiveSession::Ssh(h) => h.disconnect(),
+            ActiveSession::Serial(h) => h.close(),
+            ActiveSession::Pty(_) | ActiveSession::Channel { .. } => {}
         }
         Ok(())
     }

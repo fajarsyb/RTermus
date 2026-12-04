@@ -123,6 +123,15 @@ pub async fn start_local_tunnel(
     remote_host: String,
     remote_port: u16,
 ) -> Result<RunningTunnel, TunnelError> {
+    start_local_tunnel_raw(ssh.raw_handle(), local_bind, remote_host, remote_port).await
+}
+
+pub async fn start_local_tunnel_raw(
+    handle: std::sync::Arc<tokio::sync::Mutex<russh::client::Handle<crate::ssh::RustTermSshHandler>>>,
+    local_bind: &str,
+    remote_host: String,
+    remote_port: u16,
+) -> Result<RunningTunnel, TunnelError> {
     let listener = TcpListener::bind(local_bind)
         .await
         .map_err(|e| TunnelError::BindFailed(e.to_string()))?;
@@ -130,7 +139,6 @@ pub async fn start_local_tunnel(
         .local_addr()
         .map_err(|e| TunnelError::BindFailed(e.to_string()))?;
 
-    let handle = ssh.raw_handle();
     let (stop_tx, mut stop_rx) = watch::channel(false);
 
     tokio::spawn(async move {
@@ -169,6 +177,13 @@ pub async fn start_dynamic_socks5_tunnel(
     ssh: &SshHandle,
     local_bind: &str,
 ) -> Result<RunningTunnel, TunnelError> {
+    start_dynamic_socks5_raw(ssh.raw_handle(), local_bind).await
+}
+
+pub async fn start_dynamic_socks5_raw(
+    handle: std::sync::Arc<tokio::sync::Mutex<russh::client::Handle<crate::ssh::RustTermSshHandler>>>,
+    local_bind: &str,
+) -> Result<RunningTunnel, TunnelError> {
     let listener = TcpListener::bind(local_bind)
         .await
         .map_err(|e| TunnelError::BindFailed(e.to_string()))?;
@@ -176,7 +191,6 @@ pub async fn start_dynamic_socks5_tunnel(
         .local_addr()
         .map_err(|e| TunnelError::BindFailed(e.to_string()))?;
 
-    let handle = ssh.raw_handle();
     let (stop_tx, mut stop_rx) = watch::channel(false);
 
     tokio::spawn(async move {

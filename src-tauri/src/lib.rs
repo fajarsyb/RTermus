@@ -1,0 +1,84 @@
+//! RustTerm Tauri v2 Desktop Application Shell.
+
+pub mod commands;
+
+use std::time::Duration;
+
+use tauri::{Emitter, Manager};
+
+use crate::commands::AppState;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let state = AppState::open_default().expect("failed to initialize RustTerm local vault store");
+
+    tauri::Builder::default()
+        .manage(state)
+        .setup(|app| {
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                loop {
+                    interval.tick().await;
+                    let state = handle.state::<AppState>();
+                    if state.check_idle_autolock() {
+                        let _ = handle.emit("vault:locked", ());
+                    }
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            // Phase 1: Vault, Folders, Sessions, KnownHosts, PTY, SSHv2
+            commands::vault_status,
+            commands::vault_init,
+            commands::vault_unlock,
+            commands::vault_lock,
+            commands::vault_rotate_password,
+            commands::set_vault_timeout_minutes,
+            commands::list_folders,
+            commands::create_folder,
+            commands::delete_folder,
+            commands::list_sessions,
+            commands::search_sessions,
+            commands::upsert_session,
+            commands::delete_session,
+            commands::list_known_hosts,
+            commands::remove_known_host,
+            commands::open_local_tab,
+            commands::open_ssh_tab,
+            commands::respond_host_key,
+            commands::tab_write,
+            commands::tab_broadcast,
+            commands::tab_resize,
+            commands::tab_close,
+            // Phase 2: Multiplexed SFTP
+            commands::sftp_list_dir,
+            commands::sftp_read_text,
+            commands::sftp_write_text,
+            commands::sftp_mkdir,
+            commands::sftp_delete_file,
+            // Phase 3: Serial, Telnet, Tunnels, Snippets
+            commands::list_serial_ports,
+            commands::open_serial_tab,
+            commands::open_telnet_tab,
+            commands::list_tunnels,
+            commands::start_tunnel,
+            commands::stop_tunnel,
+            commands::list_snippets,
+            commands::upsert_snippet,
+            // Phase 4: Daemons, KeyGen, Subnet/Scanner, Diff, X11, Packages, Customizer
+            commands::start_daemon,
+            commands::stop_daemon,
+            commands::generate_ssh_key,
+            commands::calculate_subnet,
+            commands::scan_subnet,
+            commands::diff_text_cmd,
+            commands::detect_x11,
+            commands::list_packages,
+            commands::export_profile_bundle,
+            commands::import_profile_bundle,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running RustTerm Tauri application");
+}

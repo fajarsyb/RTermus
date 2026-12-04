@@ -13,7 +13,7 @@ use russh::keys::{decode_secret_key, load_secret_key, ssh_key, PrivateKeyWithHas
 use russh::ChannelMsg;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::known_hosts::{trust_host_key, verify_host_key, HostKeyDecision};
 use crate::store::Store;
@@ -126,6 +126,7 @@ enum SshCommand {
 pub struct SshHandle {
     cmd_tx: mpsc::UnboundedSender<SshCommand>,
     session_handle: Arc<tokio::sync::Mutex<Handle<RustTermSshHandler>>>,
+    _jump_handles: Vec<Handle<RustTermSshHandler>>,
 }
 
 impl SshHandle {
@@ -160,7 +161,7 @@ pub struct RustTermSshHandler {
     store: Arc<Mutex<Store>>,
     jump_chain: Vec<String>,
     host_port: String,
-    trust_rx: Option<oneshot::Receiver<bool>>,
+    trust_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<bool>>>,
     events: mpsc::UnboundedSender<SshEvent>,
 }
 
@@ -195,9 +196,9 @@ impl Handler for RustTermSshHandler {
                     key_type: key_type.clone(),
                     fingerprint: fingerprint_sha256,
                 });
-                let trusted = match self.trust_rx.take() {
-                    Some(rx) => rx.await.unwrap_or(false),
-                    None => false,
+                let trusted = {
+                    let mut rx = self.trust_rx.lock().await;
+                    rx.recv().await.unwrap_or(false)
                 };
                 if trusted {
                     let guard = self.store.lock().expect("store mutex poisoned");
@@ -319,36 +320,37 @@ async fn authenticate_session(
 pub async fn connect_ssh(
     params: SshConnectParams,
     store: Arc<Mutex<Store>>,
-    trust_rx: oneshot::Receiver<bool>,
+    trust_rx: mpsc::UnboundedReceiver<bool>,
     events: mpsc::UnboundedSender<SshEvent>,
 ) -> Result<SshHandle, SshError> {
     params.validate()?;
 
+    let shared_trust_rx = Arc::new(tokio::sync::Mutex::new(trust_rx));
     let jump_chain: Vec<String> = params.jump_hosts.iter().map(|h| h.host_port()).collect();
     let cfg = build_russh_config(params.keepalive_secs, params.legacy_compat);
+    let mut jump_handles: Vec<Handle<RustTermSshHandler>> = Vec::new();
 
     let mut session = if params.jump_hosts.is_empty() {
         let handler = RustTermSshHandler {
             store: Arc::clone(&store),
             jump_chain: vec![],
             host_port: params.host_port(),
-            trust_rx: Some(trust_rx),
+            trust_rx: Arc::clone(&shared_trust_rx),
             events: events.clone(),
         };
         client::connect(cfg, (params.host.as_str(), params.port), handler)
             .await
             .map_err(|e| SshError::ConnectFailed(e.to_string()))?
     } else {
-        // Multi-hop SSH Gateway / Jump Host chaining (FR-109)
+        // Multi-hop SSH Gateway / Jump Host chaining (FR-109):
+        // every bastion hop goes through strict TOFU/MITM verification and stays alive in `jump_handles`.
         let first_hop = &params.jump_hosts[0];
         let mut hop_session = {
-            let (auto_tx, auto_rx) = oneshot::channel();
-            let _ = auto_tx.send(true);
             let hop_handler = RustTermSshHandler {
                 store: Arc::clone(&store),
                 jump_chain: vec![],
                 host_port: first_hop.host_port(),
-                trust_rx: Some(auto_rx),
+                trust_rx: Arc::clone(&shared_trust_rx),
                 events: events.clone(),
             };
             let hop_cfg = build_russh_config(first_hop.keepalive_secs, first_hop.legacy_compat);
@@ -365,13 +367,11 @@ pub async fn connect_ssh(
                 .channel_open_direct_tcpip(hop.host.clone(), u32::from(hop.port), "127.0.0.1", 0)
                 .await
                 .map_err(|e| SshError::ConnectFailed(format!("direct-tcpip to {}: {e}", hop.host_port())))?;
-            let (auto_tx, auto_rx) = oneshot::channel();
-            let _ = auto_tx.send(true);
             let next_handler = RustTermSshHandler {
                 store: Arc::clone(&store),
                 jump_chain: traversed.clone(),
                 host_port: hop.host_port(),
-                trust_rx: Some(auto_rx),
+                trust_rx: Arc::clone(&shared_trust_rx),
                 events: events.clone(),
             };
             let hop_cfg = build_russh_config(hop.keepalive_secs, hop.legacy_compat);
@@ -380,6 +380,7 @@ pub async fn connect_ssh(
                 .map_err(|e| SshError::ConnectFailed(format!("jump hop {}: {e}", hop.host_port())))?;
             authenticate_session(&mut next_s, &hop.username, &hop.auth).await?;
             traversed.push(hop.host_port());
+            jump_handles.push(hop_session);
             hop_session = next_s;
         }
 
@@ -387,12 +388,13 @@ pub async fn connect_ssh(
             .channel_open_direct_tcpip(params.host.clone(), u32::from(params.port), "127.0.0.1", 0)
             .await
             .map_err(|e| SshError::ConnectFailed(format!("direct-tcpip to target: {e}")))?;
+        jump_handles.push(hop_session);
 
         let target_handler = RustTermSshHandler {
             store: Arc::clone(&store),
             jump_chain,
             host_port: params.host_port(),
-            trust_rx: Some(trust_rx),
+            trust_rx: Arc::clone(&shared_trust_rx),
             events: events.clone(),
         };
         client::connect_stream(cfg, target_channel.into_stream(), target_handler)
@@ -475,6 +477,7 @@ pub async fn connect_ssh(
     Ok(SshHandle {
         cmd_tx,
         session_handle: session_arc,
+        _jump_handles: jump_handles,
     })
 }
 
@@ -519,7 +522,7 @@ mod tests {
     async fn connecting_to_closed_local_port_fails_cleanly_without_panic() {
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let (tx_ev, _rx_ev) = mpsc::unbounded_channel();
-        let (_tx_trust, rx_trust) = oneshot::channel();
+        let (_tx_trust, rx_trust) = mpsc::unbounded_channel();
         // Bind and immediately drop a TCP listener to obtain an unused ephemeral port
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unused_port = listener.local_addr().unwrap().port();

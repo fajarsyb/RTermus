@@ -85,13 +85,15 @@ export type HostKeyModalState =
   | null
   | {
       kind: "tofu";
-      session: SessionConfig;
+      tabId?: string;
+      session?: SessionConfig;
       hostPort: string;
       keyType: string;
       fingerprint: string;
     }
   | {
       kind: "mitm";
+      tabId?: string;
       hostPort: string;
       expected: string;
       actual: string;
