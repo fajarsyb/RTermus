@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   FolderOpen,
@@ -131,6 +131,7 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const [injectedByTab, setInjectedByTab] = useState<Record<string, { seq: number; command: string }>>({});
+  const pendingBackendOpenRef = useRef<Map<string, SessionConfig>>(new Map());
 
   const hostKeyModal: HostKeyModalState = hostKeyQueue[0] ?? null;
 
@@ -175,8 +176,8 @@ export function App() {
       })
       .catch(() => {});
 
-    // Open one real backing local PTY tab on desktop startup
-    const bootTab = makeTabFromSession({
+    // Queue one real backing local PTY tab on desktop startup (spawns once TerminalView listener is live)
+    const bootSession: SessionConfig = {
       id: "local-boot",
       folderId: "root",
       name: "Local Shell",
@@ -185,12 +186,11 @@ export function App() {
       profile: "local",
       syntaxHighlight: true,
       loggingEnabled: false,
-    });
+    };
+    const bootTab = makeTabFromSession(bootSession);
+    pendingBackendOpenRef.current.set(bootTab.id, bootSession);
     setTabs([bootTab]);
     setActiveTabId(bootTab.id);
-    rusttermIpc
-      .openLocalTab({ tabId: bootTab.id, syntaxHighlight: true, loggingEnabled: false })
-      .catch((e) => showToast(`Local PTY error: ${String(e)}`));
 
     rusttermIpc
       .onVaultLocked(() => {
@@ -256,6 +256,62 @@ export function App() {
     [tabs, activeTabId]
   );
 
+  const spawnBackendForTab = (tabId: string, sess: SessionConfig, cols: number, rows: number) => {
+    if (!native) return;
+    if (sess.protocol === "local") {
+      rusttermIpc
+        .openLocalTab({
+          tabId,
+          cols,
+          rows,
+          syntaxHighlight,
+          loggingEnabled,
+        })
+        .catch((e) => showToast(`Local PTY error: ${String(e)}`));
+    } else if (sess.protocol === "serial" && sess.serialDevice) {
+      rusttermIpc
+        .openSerialTab({
+          tabId,
+          config: {
+            device: sess.serialDevice,
+            baud_rate: sess.baudRate ?? 9600,
+            data_bits: 8,
+            parity: "none",
+            stop_bits: 1,
+            flow_control: "none",
+          },
+          syntaxHighlight,
+        })
+        .catch((e) => showToast(`Serial error: ${String(e)}`));
+    } else if (sess.protocol === "telnet" && sess.host) {
+      rusttermIpc
+        .openTelnetTab({
+          tabId,
+          host: sess.host,
+          port: sess.port ?? 23,
+          syntaxHighlight,
+        })
+        .catch((e) => showToast(`Telnet error: ${String(e)}`));
+    } else if (sess.protocol === "ssh" && sess.host) {
+      rusttermIpc
+        .openSshTab({
+          tab_id: tabId,
+          host: sess.host,
+          port: sess.port ?? 22,
+          username: sess.username ?? "root",
+          private_key_path: sess.keyPath,
+          use_agent: sess.authType === "agent",
+          saved_session_id: sess.id,
+          cols,
+          rows,
+          legacy_compat: sess.profile === "cisco",
+          syntax_highlight: syntaxHighlight,
+          logging_enabled: loggingEnabled,
+        })
+        .catch((e) => showToast(`SSH error: ${String(e)}`));
+    }
+  };
+
   const openSession = (sess: SessionConfig) => {
     const existing = tabs.find((t) => t.sessionId === sess.id);
     if (existing) {
@@ -264,59 +320,11 @@ export function App() {
       return;
     }
     const newTab = makeTabFromSession(sess);
+    if (native) {
+      pendingBackendOpenRef.current.set(newTab.id, sess);
+    }
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(newTab.id);
-
-    if (native) {
-      if (sess.protocol === "local") {
-        rusttermIpc
-          .openLocalTab({
-            tabId: newTab.id,
-            syntaxHighlight,
-            loggingEnabled,
-          })
-          .catch((e) => showToast(`Local PTY error: ${String(e)}`));
-      } else if (sess.protocol === "serial" && sess.serialDevice) {
-        rusttermIpc
-          .openSerialTab({
-            tabId: newTab.id,
-            config: {
-              device: sess.serialDevice,
-              baud_rate: sess.baudRate ?? 9600,
-              data_bits: 8,
-              parity: "none",
-              stop_bits: 1,
-              flow_control: "none",
-            },
-            syntaxHighlight,
-          })
-          .catch((e) => showToast(`Serial error: ${String(e)}`));
-      } else if (sess.protocol === "telnet" && sess.host) {
-        rusttermIpc
-          .openTelnetTab({
-            tabId: newTab.id,
-            host: sess.host,
-            port: sess.port ?? 23,
-            syntaxHighlight,
-          })
-          .catch((e) => showToast(`Telnet error: ${String(e)}`));
-      } else if (sess.protocol === "ssh" && sess.host) {
-        rusttermIpc
-          .openSshTab({
-            tab_id: newTab.id,
-            host: sess.host,
-            port: sess.port ?? 22,
-            username: sess.username ?? "root",
-            private_key_path: sess.keyPath,
-            use_agent: sess.authType === "agent",
-            saved_session_id: sess.id,
-            legacy_compat: sess.profile === "cisco",
-            syntax_highlight: syntaxHighlight,
-            logging_enabled: loggingEnabled,
-          })
-          .catch((e) => showToast(`SSH error: ${String(e)}`));
-      }
-    }
 
     if (sess.protocol === "ssh") {
       setSidebarMode("sftp");
@@ -366,11 +374,13 @@ export function App() {
     <div className="app-shell">
       <header className="window-titlebar">
         <div className="titlebar-left">
-          <div className="traffic-lights">
-            <span className="traffic-dot" style={{ background: "#ff5f56" }} />
-            <span className="traffic-dot" style={{ background: "#ffbd2e" }} />
-            <span className="traffic-dot" style={{ background: "#27c93f" }} />
-          </div>
+          {!native && (
+            <div className="traffic-lights">
+              <span className="traffic-dot" style={{ background: "#ff5f56" }} />
+              <span className="traffic-dot" style={{ background: "#ffbd2e" }} />
+              <span className="traffic-dot" style={{ background: "#27c93f" }} />
+            </div>
+          )}
           <div className="app-title">
             <span className="brand-dot" />
             <span>RustTerm</span>
@@ -667,6 +677,13 @@ export function App() {
                     multiExec={multiExec}
                     multiExecTargetIds={allTabIds}
                     externalCommand={injectedByTab[paneTab.id] ?? null}
+                    onReady={(tabId, cols, rows) => {
+                      const pending = pendingBackendOpenRef.current.get(tabId);
+                      if (pending) {
+                        pendingBackendOpenRef.current.delete(tabId);
+                        spawnBackendForTab(tabId, pending, cols, rows);
+                      }
+                    }}
                     onCwdChange={(tabId, newCwd) => {
                       if (!followFolder) return;
                       setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));

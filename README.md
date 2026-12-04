@@ -15,18 +15,17 @@
 ## Quick Start
 
 ```bash
-# 1. Install frontend dependencies & build web assets
+# 1. Install frontend dependencies
 npm install
-npm run build
 
-# 2. Run all Rust tests across rustterm-core + src-tauri
+# 2. Launch native desktop app (builds dist/ + embeds UI in Tauri binary)
+npm run desktop
+
+# 3. Run all Rust tests across rustterm-core + src-tauri
 cargo test --workspace
 
-# 3. Preview UI in browser
+# 4. Preview UI in browser only (interactive simulator)
 npm run dev
-
-# 4. Run full native desktop app (requires Tauri CLI: cargo install tauri-cli)
-cargo tauri dev
 ```
 
 ## Documentation

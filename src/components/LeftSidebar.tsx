@@ -196,6 +196,56 @@ export function LeftSidebar({
               </div>
             );
           })}
+
+          {(() => {
+            const folderIds = new Set(folders.map((f) => f.id));
+            const unfiled = filtered.filter((s) => !folderIds.has(s.folderId));
+            if (unfiled.length === 0 && folders.length === 0) {
+              return (
+                <div style={{ padding: "14px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                  No saved sessions yet. Click <strong>+ New</strong> to save SSH, Serial, Telnet, or Local Shell sessions.
+                </div>
+              );
+            }
+            if (unfiled.length === 0) return null;
+            return (
+              <div>
+                <div className="folder-row" style={{ cursor: "default" }}>
+                  <span>Saved Hosts</span>
+                  <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                    {unfiled.length}
+                  </span>
+                </div>
+                {unfiled.map((sess) => {
+                  const isActive = activeTab?.sessionId === sess.id;
+                  const sub =
+                    sess.protocol === "ssh" || sess.protocol === "telnet"
+                      ? `${sess.host}:${sess.port}`
+                      : sess.protocol === "serial"
+                        ? sess.serialDevice ?? "/dev/tty.usbserial"
+                        : "/bin/zsh";
+                  return (
+                    <button
+                      key={sess.id}
+                      className={`session-item ${isActive ? "active" : ""}`}
+                      onClick={() => onOpenSession(sess)}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                        <span className={`dot ${isActive ? "green" : sess.protocol === "local" ? "cyan" : "muted"}`} />
+                        <div className="session-meta">
+                          <span className="session-name">{sess.name}</span>
+                          <span className="session-host">{sub}</span>
+                        </div>
+                      </div>
+                      <span className={`proto-badge ${sess.protocol}`}>
+                        {sess.protocol === "serial" ? "SER" : sess.protocol === "local" ? "PTY" : sess.protocol.toUpperCase()}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
         </div>
 
         <div className="sidebar-footer-card">

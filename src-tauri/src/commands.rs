@@ -583,7 +583,7 @@ fn spawn_output_pump(
     syntax_highlight: bool,
     mut logger: Option<SessionLogger>,
 ) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let mut utf8 = Utf8StreamDecoder::default();
         let mut batch = Vec::<u8>::new();
         let mut ticker = tokio::time::interval(Duration::from_millis(12));
@@ -651,7 +651,7 @@ pub struct OpenLocalTabInput {
 }
 
 #[tauri::command]
-pub fn open_local_tab(
+pub async fn open_local_tab(
     app: AppHandle,
     state: State<'_, AppState>,
     input: Option<OpenLocalTabInput>,
@@ -911,7 +911,7 @@ pub async fn open_ssh_tab(
         None
     };
 
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let mut utf8 = Utf8StreamDecoder::default();
         let mut batch = Vec::<u8>::new();
         let mut ticker = tokio::time::interval(Duration::from_millis(12));
@@ -1044,7 +1044,7 @@ pub fn list_serial_ports() -> Vec<SerialPortInfo> {
 }
 
 #[tauri::command]
-pub fn open_serial_tab(
+pub async fn open_serial_tab(
     app: AppHandle,
     state: State<'_, AppState>,
     tab_id: Option<String>,
@@ -1394,7 +1394,7 @@ pub async fn start_daemon(
 
     let (log_tx, mut log_rx) = mpsc::unbounded_channel::<DaemonLogEvent>();
     let app_logs = app.clone();
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         while let Some(ev) = log_rx.recv().await {
             let _ = app_logs.emit("daemon:log", ev);
         }

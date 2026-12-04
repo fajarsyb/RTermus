@@ -17,6 +17,7 @@ interface TerminalViewProps {
   multiExec?: boolean;
   multiExecTargetIds?: string[];
   externalCommand?: { seq: number; command: string } | null;
+  onReady?: (tabId: string, cols: number, rows: number) => void;
   onCwdChange?: (tabId: string, newCwd: string) => void;
   onCommandSubmitted?: (tabId: string, command: string) => void;
 }
@@ -27,6 +28,7 @@ export function TerminalView({
   multiExec = false,
   multiExecTargetIds = [],
   externalCommand,
+  onReady,
   onCwdChange,
   onCommandSubmitted,
 }: TerminalViewProps) {
@@ -119,6 +121,7 @@ export function TerminalView({
             fn();
           } else {
             unlistenOutput = fn;
+            onReady?.(tabRef.current.id, Math.max(term.cols, 80), Math.max(term.rows, 24));
           }
         })
         .catch(() => {});
