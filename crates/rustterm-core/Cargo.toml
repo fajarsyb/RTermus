@@ -7,7 +7,6 @@ authors.workspace = true
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-async-trait = "0.1"
 bytes = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -25,7 +24,6 @@ sha2 = "0.10"
 base64 = "0.22"
 ssh-key = { version = "0.6", features = ["ed25519", "rsa", "rand_core", "encryption"] }
 rsa = "0.9"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
 
 # SQLite Storage (FR-103, FR-106)
 rusqlite = { version = "0.32", features = ["bundled"] }
