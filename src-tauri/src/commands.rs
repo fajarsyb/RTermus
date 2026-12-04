@@ -72,6 +72,8 @@ pub struct TrackedTunnel {
     pub _handle: RunningTunnel,
 }
 
+pub type ViewerSessionMap = Arc<Mutex<HashMap<String, mpsc::Sender<ViewerInputEvent>>>>;
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub logs_dir: PathBuf,
@@ -85,7 +87,7 @@ pub struct AppState {
     pub pending_trust: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<bool>>>>,
     pub running_tunnels: Arc<Mutex<HashMap<String, TrackedTunnel>>>,
     pub running_daemons: Arc<Mutex<HashMap<String, RunningDaemon>>>,
-    pub viewer_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<ViewerInputEvent>>>>,
+    pub viewer_sessions: ViewerSessionMap,
     pub viewer_auto_sync: Arc<Mutex<HashMap<String, bool>>>,
     pub shared_clipboard: Arc<Mutex<String>>,
 }
@@ -2370,7 +2372,7 @@ fn spawn_viewer_event_pump(
     tab_id: String,
     source_label: String,
     own_tx: mpsc::Sender<ViewerInputEvent>,
-    viewer_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<ViewerInputEvent>>>>,
+    viewer_sessions: ViewerSessionMap,
     viewer_auto_sync: Arc<Mutex<HashMap<String, bool>>>,
     shared_clipboard: Arc<Mutex<String>>,
     mut event_rx: mpsc::Receiver<ViewerEvent>,
@@ -2590,19 +2592,16 @@ pub async fn open_rdp_viewer(
 
     let trusted_cert_sha256 = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        if let Some(ref fp) = input.trust_cert_sha256 {
-            let norm = fp.replace(':', "").to_ascii_lowercase();
-            if !norm.is_empty() {
-                store
-                    .save_known_host(RDP_TLS_KNOWN_HOSTS_SCOPE, &host_port, "rdp-tls", &norm)
-                    .map_err(|e| e.to_string())?;
-                Some(norm)
-            } else {
-                store
-                    .get_known_host(RDP_TLS_KNOWN_HOSTS_SCOPE, &host_port)
-                    .map_err(|e| e.to_string())?
-                    .map(|r| r.fingerprint_sha256)
-            }
+        let explicit_norm = input
+            .trust_cert_sha256
+            .as_deref()
+            .map(|fp| fp.replace(':', "").to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if let Some(norm) = explicit_norm {
+            store
+                .save_known_host(RDP_TLS_KNOWN_HOSTS_SCOPE, &host_port, "rdp-tls", &norm)
+                .map_err(|e| e.to_string())?;
+            Some(norm)
         } else {
             store
                 .get_known_host(RDP_TLS_KNOWN_HOSTS_SCOPE, &host_port)
