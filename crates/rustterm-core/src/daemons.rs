@@ -3,6 +3,7 @@
 //! - Async HTTP Static & Directory Listing Server (HTML/XSS-escaped, symlink-jailed)
 //! - Syslog UDP Receiver (RFC 3164/5424)
 //! - Authenticated FTP Control Server (RFC 959)
+//!
 //! Covers FR-401.
 
 use std::collections::HashMap;

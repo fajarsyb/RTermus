@@ -7,3 +7,25 @@
 .agents/
 src-tauri/target
 src-tauri/gen
+
+# Never commit secrets, keys, vaults, or local credentials
+.env
+.env.*
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.p12
+*.pfx
+*.enc
+*.rustterm.enc
+*.rdp
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+secrets.*
