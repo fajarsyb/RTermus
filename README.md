@@ -32,5 +32,3 @@ npm run dev
 
 - **Cross-Platform Run & Build Guide (macOS, Windows, Linux):** [docs/CROSS_PLATFORM_GUIDE.md](docs/CROSS_PLATFORM_GUIDE.md)
 - Product Requirements Document: [docs/PRD.md](docs/PRD.md)
-- Cross-Platform Design Spec: [docs/superpowers/specs/2026-12-04-rustterm-cross-platform-design.md](docs/superpowers/specs/2026-12-04-rustterm-cross-platform-design.md)
-- Phase 1 Implementation Plan: [docs/superpowers/plans/2026-12-04-rustterm-phase1-mvp.md](docs/superpowers/plans/2026-12-04-rustterm-phase1-mvp.md)

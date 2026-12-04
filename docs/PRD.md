@@ -3,7 +3,6 @@
 > **Status:** Approved Baseline (v1.2 — Cross-Platform Verified)
 > **Date:** 2026-12-04
 > **Reference Benchmark:** `https://mobaxterm.mobatek.net/features.html` (18/18 core capabilities mapped)
-> **Architecture Spec:** `docs/superpowers/specs/2026-12-04-rustterm-cross-platform-design.md`
 > **Document Role:** Single Source of Truth (SSOT) — Seluruh arsitektur, implementation plan, kode, dan pengujian **wajib** mengacu pada Requirement ID (`FR-xxx` / `NFR-xxx`) di dokumen ini.
 
 ---
