@@ -112,6 +112,13 @@ export interface LaunchRemoteDesktopResultDto {
   message: string;
 }
 
+export interface RemoteClientStatusDto {
+  protocol: string;
+  installed: boolean;
+  client_name: string;
+  install_hint: string;
+}
+
 export interface KnownHostDto {
   jump_chain_hash: string;
   host_port: string;
@@ -393,6 +400,8 @@ export const rusttermIpc = {
   diffText: (oldText: string, newText: string) =>
     invoke<DiffLineDto[]>("diff_text_cmd", { oldText, newText }),
   detectX11: () => invoke<X11EnvDto>("detect_x11"),
+  detectRemoteClient: (protocol: "rdp" | "vnc" | "xdmcp") =>
+    invoke<RemoteClientStatusDto>("detect_remote_client_cmd", { protocol }),
   probeRemoteDesktop: (opts: {
     protocol: "rdp" | "vnc" | "xdmcp";
     host?: string;

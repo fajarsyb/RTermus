@@ -94,6 +94,7 @@ pub fn run() {
             commands::scan_subnet,
             commands::diff_text_cmd,
             commands::detect_x11,
+            commands::detect_remote_client_cmd,
             commands::probe_remote_desktop,
             commands::launch_remote_desktop,
             commands::list_packages,

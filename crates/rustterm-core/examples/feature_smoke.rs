@@ -11,10 +11,10 @@ use rustterm_core::customizer::{
 };
 use rustterm_core::daemons::{
     build_http_response_async, handle_ftp_command, parse_syslog_datagram, parse_tftp_packet,
-    safe_join_root, start_ftp_server, start_http_server, start_syslog_receiver, start_tftp_server,
-    TftpEngine, TftpPacket,
+    safe_join_root, start_ftp_server, start_ftp_server_with_root, start_http_server,
+    start_syslog_receiver, start_tftp_server, TftpEngine, TftpPacket,
 };
-use rustterm_core::ftp::{parse_epsv_port, parse_ftp_list_line, parse_pasv_addr};
+use rustterm_core::ftp::{parse_epsv_port, parse_ftp_list_line, parse_pasv_addr, FtpClient, FtpConnectParams};
 use rustterm_core::highlighter::{highlight_line, strip_ansi};
 use rustterm_core::known_hosts::{trust_host_key, verify_host_key, HostKeyDecision};
 use rustterm_core::logger::SessionLogger;
@@ -25,16 +25,18 @@ use rustterm_core::packages::{build_install_command, curated_network_packages};
 use rustterm_core::pty::{spawn_local_pty, PtyConfig};
 use rustterm_core::remote_desktop::{
     build_external_rdp_command, build_external_vnc_command, build_external_xdmcp_command,
-    build_mosh_command, detect_local_x11, encode_xdmcp_query, probe_rdp_stream, probe_vnc_stream,
-    XdmcpLaunchOptions, XdmcpMode,
+    build_mosh_command, detect_local_x11, detect_remote_client, encode_xdmcp_query,
+    generate_rdp_file_content, probe_rdp, probe_rdp_stream, probe_vnc, probe_vnc_stream,
+    probe_xdmcp, RdpLaunchOptions, XdmcpLaunchOptions, XdmcpMode,
 };
-use rustterm_core::rsh::{attach_rsh_stream, encode_rsh_handshake};
+use rustterm_core::rsh::{attach_rsh_stream, connect_rsh, encode_rsh_handshake, RshConfig};
 use rustterm_core::serial::{list_serial_ports, SerialConfig};
 use rustterm_core::sftp::parse_osc7_cwd;
 use rustterm_core::store::{AuthType, Protocol, SessionRecord, Store, StoredSnippet, StoredTunnel};
-use rustterm_core::telnet::{attach_telnet_stream, TelnetParser};
+use rustterm_core::telnet::{attach_telnet_stream, connect_telnet, TelnetParser};
 use rustterm_core::tools::{
-    calculate_ipv4_subnet, diff_folders, diff_text, generate_ssh_keypair, KeyAlgorithm,
+    calculate_ipv4_subnet, diff_folders, diff_text, generate_ssh_keypair, scan_subnet_ports,
+    KeyAlgorithm,
 };
 use rustterm_core::tunnels::parse_socks5_connect_request;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -378,6 +380,187 @@ async fn main() {
         b"node-pass"
     );
     pass("Phase 4: KeyGen, CIDR Calc, Diff, RDP/VNC/Mosh Guards, Packages & Portable .rustterm.enc");
+
+    // 9. Optional Live Real-Socket Loopback Suite (run with LIVE_SOCKET_TESTS=1)
+    if std::env::var("LIVE_SOCKET_TESTS").as_deref() == Ok("1") {
+        use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+        // 9a. Live Built-in FTP Daemon <-> RustTerm FTP Client over real TCP 127.0.0.1
+        let ftp_root = tempfile::tempdir().unwrap();
+        let (fltx, _flrx) = mpsc::unbounded_channel();
+        let ftp_srv = start_ftp_server_with_root(
+            "127.0.0.1:0",
+            ftp_root.path().to_path_buf(),
+            "rustterm".into(),
+            "rustterm".into(),
+            fltx,
+        )
+        .await
+        .expect("start live ftp server");
+        let ftp_cli = FtpClient::connect(FtpConnectParams {
+            host: "127.0.0.1".into(),
+            port: ftp_srv.bind_addr.port(),
+            username: "rustterm".into(),
+            password: "rustterm".into(),
+        })
+        .await
+        .expect("live ftp connect");
+        ftp_cli.mkdir("/lab").await.expect("live ftp mkdir");
+        ftp_cli.write_text("/lab/switch.cfg", "hostname SW1\n").await.expect("live ftp stor");
+        assert_eq!(ftp_cli.read_text("/lab/switch.cfg").await.expect("live ftp retr"), "hostname SW1\n");
+        let listed = ftp_cli.list_dir("/lab").await.expect("live ftp list");
+        assert!(listed.iter().any(|e| e.name == "switch.cfg"));
+        ftp_cli.rename("/lab/switch.cfg", "/lab/switch2.cfg").await.expect("live ftp rename");
+        ftp_cli.delete_file("/lab/switch2.cfg").await.expect("live ftp dele");
+        ftp_cli.delete_dir("/lab").await.expect("live ftp rmd");
+        ftp_cli.quit().await;
+        drop(ftp_srv);
+        pass("LIVE TCP: Built-in FTP Server <-> RustTerm FTP Client (EPSV/LIST/MKD/STOR/RETR/RNFR/DELE/RMD)");
+
+        // 9b. Live RDP X.224 TCP Probe + .rdp generator + OS client check
+        let rdp_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rdp_p = rdp_l.local_addr().unwrap().port();
+        let rdp_t = tokio::spawn(async move {
+            let (mut s, _) = rdp_l.accept().await.unwrap();
+            let mut b = [0u8; 64];
+            let _ = s.read(&mut b).await.unwrap();
+            let cc: [u8; 19] = [0x03, 0, 0, 19, 14, 0xD0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 2, 0, 0, 0];
+            s.write_all(&cc).await.unwrap();
+        });
+        let rdp_res = probe_rdp("127.0.0.1", rdp_p, 2000).await.expect("live probe_rdp");
+        assert!(rdp_res.reachable && rdp_res.summary.contains("CredSSP"));
+        rdp_t.await.unwrap();
+        let rdp_txt = generate_rdp_file_content(&RdpLaunchOptions {
+            host: "127.0.0.1".into(),
+            port: rdp_p,
+            username: Some("admin".into()),
+            domain: None,
+            resolution: Some("1280x800".into()),
+            fullscreen: false,
+        })
+        .unwrap();
+        assert!(rdp_txt.contains("full address:s:127.0.0.1:"));
+        let rdp_cli_status = detect_remote_client("rdp");
+        pass(&format!(
+            "LIVE TCP: RDP X.224 CredSSP Probe + .rdp Profile (OS client: {}, installed={})",
+            rdp_cli_status.client_name, rdp_cli_status.installed
+        ));
+
+        // 9c. Live VNC RFB TCP Probe
+        let vnc_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vnc_p = vnc_l.local_addr().unwrap().port();
+        let vnc_t = tokio::spawn(async move {
+            let (mut s, _) = vnc_l.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut v = [0u8; 12];
+            s.read_exact(&mut v).await.unwrap();
+            s.write_all(&[1u8, 2u8]).await.unwrap();
+        });
+        let vnc_res = probe_vnc("127.0.0.1", vnc_p, 2000).await.expect("live probe_vnc");
+        assert!(vnc_res.reachable && vnc_res.summary.contains("RFB 003.008"));
+        vnc_t.await.unwrap();
+        pass("LIVE TCP: VNC RFB 003.008 Handshake & Security-Type Probe");
+
+        // 9d. Live XDMCP UDP Probe (Query -> Willing)
+        let xdm_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let xdm_p = xdm_sock.local_addr().unwrap().port();
+        let xdm_t = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let (n, peer) = xdm_sock.recv_from(&mut b).await.unwrap();
+            assert_eq!(&b[..n], encode_xdmcp_query(XdmcpMode::Query).as_slice());
+            let host = b"x11-host";
+            let st = b"Willing";
+            let mut body = Vec::new();
+            body.extend_from_slice(&0u16.to_be_bytes());
+            body.extend_from_slice(&(host.len() as u16).to_be_bytes());
+            body.extend_from_slice(host);
+            body.extend_from_slice(&(st.len() as u16).to_be_bytes());
+            body.extend_from_slice(st);
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&1u16.to_be_bytes());
+            pkt.extend_from_slice(&5u16.to_be_bytes());
+            pkt.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            pkt.extend_from_slice(&body);
+            xdm_sock.send_to(&pkt, peer).await.unwrap();
+        });
+        let xdm_res = probe_xdmcp(Some("127.0.0.1"), xdm_p, XdmcpMode::Query, 2000)
+            .await
+            .expect("live probe_xdmcp");
+        assert!(xdm_res.reachable && xdm_res.summary.contains("Willing"));
+        xdm_t.await.unwrap();
+        pass("LIVE UDP: XDMCP v1 Query -> Willing Probe");
+
+        // 9e. Live Telnet & Live RSH over real TCP
+        let tel_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tel_p = tel_l.local_addr().unwrap().port();
+        let tel_t = tokio::spawn(async move {
+            let (mut s, _) = tel_l.accept().await.unwrap();
+            s.write_all(&[255, 253, 24, b'S', b'W', b'>']).await.unwrap();
+            let mut b = [0u8; 32];
+            let _ = s.read(&mut b).await.unwrap();
+        });
+        let (ttx, mut trx) = mpsc::unbounded_channel();
+        let tel_h = connect_telnet("127.0.0.1", tel_p, ttx).await.expect("live telnet");
+        assert_eq!(trx.recv().await.unwrap(), b"SW>");
+        tel_h.write_input(b"quit\r\n".to_vec()).unwrap();
+        tel_t.await.unwrap();
+
+        let rsh_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rsh_p = rsh_l.local_addr().unwrap().port();
+        let rsh_t = tokio::spawn(async move {
+            let (mut s, _) = rsh_l.accept().await.unwrap();
+            let mut h = vec![0u8; b"0\0ops\0root\0uname\0".len()];
+            s.read_exact(&mut h).await.unwrap();
+            s.write_all(&[0u8]).await.unwrap();
+            s.write_all(b"Darwin\n").await.unwrap();
+        });
+        let (rtx, mut rrx) = mpsc::unbounded_channel();
+        let _rsh_h = connect_rsh(
+            RshConfig {
+                host: "127.0.0.1".into(),
+                port: rsh_p,
+                local_user: "ops".into(),
+                remote_user: "root".into(),
+                command: Some("uname".into()),
+            },
+            rtx,
+        )
+        .await
+        .expect("live rsh");
+        assert_eq!(rrx.recv().await.unwrap(), b"Darwin\r\n");
+        rsh_t.await.unwrap();
+        pass("LIVE TCP: Telnet RFC 854 & RSH RFC 1282 Real Socket Clients");
+
+        // 9f. Live HTTP Daemon, Syslog UDP Receiver, & TCP Port Scanner
+        let (hltx, _hlrx) = mpsc::unbounded_channel();
+        let http_srv = start_http_server("127.0.0.1:0", droot.path().to_path_buf(), hltx.clone())
+            .await
+            .expect("live http");
+        let http_port = http_srv.bind_addr.port();
+        let mut hs = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        hs.write_all(b"GET /fw.bin HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        let mut hresp = Vec::new();
+        hs.read_to_end(&mut hresp).await.unwrap();
+        assert!(String::from_utf8_lossy(&hresp).starts_with("HTTP/1.1 200 OK"));
+
+        let scanned = scan_subnet_ports("127.0.0.1/32", &[http_port], 500, 8)
+            .await
+            .expect("live scanner");
+        assert_eq!(scanned.len(), 1);
+        assert!(scanned[0].open_ports.contains(&http_port));
+
+        let (sltx, mut slrx) = mpsc::unbounded_channel();
+        let sys_srv = start_syslog_receiver("127.0.0.1:0", sltx).await.expect("live syslog");
+        let cs = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cs.send_to(b"<134>LiveSyslogOK", sys_srv.bind_addr).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), slrx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ev.message.contains("LiveSyslogOK"));
+        drop((http_srv, sys_srv));
+        pass("LIVE TCP/UDP: HTTP Server, Syslog Receiver & Async TCP Port Scanner");
+    }
 
     println!("=== ALL AUTOMATED FEATURE SMOKE CHECKS PASSED ===");
 }

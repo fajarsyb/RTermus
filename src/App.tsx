@@ -1078,6 +1078,8 @@ export function App() {
             setEditingSession(null);
             if (connectNow) {
               openSession(newSess);
+            } else if (!vaultUnlocked && newSess.password) {
+              showToast(`Saved "${storedMeta.name}" (unlock Vault to persist password)`);
             } else {
               showToast(`Saved "${storedMeta.name}"`);
             }

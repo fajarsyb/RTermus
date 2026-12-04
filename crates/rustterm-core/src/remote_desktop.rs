@@ -168,6 +168,250 @@ pub struct RemoteProbeResult {
     pub details: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteClientStatus {
+    pub protocol: String,
+    pub installed: bool,
+    pub client_name: String,
+    pub install_hint: String,
+}
+
+fn find_in_paths(candidates: &[&str]) -> Option<String> {
+    for &c in candidates {
+        if c.contains('/') || c.contains('\\') {
+            if Path::new(c).exists() {
+                return Some(c.to_string());
+            }
+        } else if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let full = dir.join(c);
+                if full.is_file() {
+                    return Some(full.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detects whether a native OS client is installed for RDP, VNC, or XDMCP.
+pub fn detect_remote_client(protocol: &str) -> RemoteClientStatus {
+    match protocol.to_lowercase().as_str() {
+        "rdp" => match current_os() {
+            HostOs::Windows => RemoteClientStatus {
+                protocol: "RDP".into(),
+                installed: true,
+                client_name: "Windows Remote Desktop (mstsc.exe)".into(),
+                install_hint: String::new(),
+            },
+            HostOs::MacOs => {
+                if Path::new("/Applications/Windows App.app").exists() {
+                    RemoteClientStatus {
+                        protocol: "RDP".into(),
+                        installed: true,
+                        client_name: "Windows App.app".into(),
+                        install_hint: String::new(),
+                    }
+                } else if Path::new("/Applications/Microsoft Remote Desktop.app").exists() {
+                    RemoteClientStatus {
+                        protocol: "RDP".into(),
+                        installed: true,
+                        client_name: "Microsoft Remote Desktop.app".into(),
+                        install_hint: String::new(),
+                    }
+                } else if let Some(bin) = find_in_paths(&[
+                    "/opt/homebrew/bin/sdl-freerdp3",
+                    "/opt/homebrew/bin/sdl-freerdp",
+                    "/opt/homebrew/bin/xfreerdp3",
+                    "/opt/homebrew/bin/xfreerdp",
+                    "/usr/local/bin/sdl-freerdp3",
+                    "/usr/local/bin/sdl-freerdp",
+                    "/usr/local/bin/xfreerdp3",
+                    "/usr/local/bin/xfreerdp",
+                    "sdl-freerdp3",
+                    "sdl-freerdp",
+                    "xfreerdp3",
+                    "xfreerdp",
+                ]) {
+                    RemoteClientStatus {
+                        protocol: "RDP".into(),
+                        installed: true,
+                        client_name: bin,
+                        install_hint: String::new(),
+                    }
+                } else {
+                    RemoteClientStatus {
+                        protocol: "RDP".into(),
+                        installed: false,
+                        client_name: "Not installed".into(),
+                        install_hint: "brew install --cask windows-app".into(),
+                    }
+                }
+            }
+            _ => {
+                if let Some(bin) = find_in_paths(&["xfreerdp3", "xfreerdp", "sdl-freerdp3", "sdl-freerdp"]) {
+                    RemoteClientStatus {
+                        protocol: "RDP".into(),
+                        installed: true,
+                        client_name: bin,
+                        install_hint: String::new(),
+                    }
+                } else {
+                    RemoteClientStatus {
+                        protocol: "RDP".into(),
+                        installed: false,
+                        client_name: "Not installed".into(),
+                        install_hint: "sudo apt install freerdp2-x11".into(),
+                    }
+                }
+            }
+        },
+        "vnc" => match current_os() {
+            HostOs::MacOs => {
+                let name = if Path::new("/System/Library/CoreServices/Applications/Screen Sharing.app").exists() {
+                    "macOS Screen Sharing"
+                } else if Path::new("/Applications/minimalVNC.app").exists() {
+                    "minimalVNC.app"
+                } else {
+                    "macOS vnc:// handler"
+                };
+                RemoteClientStatus {
+                    protocol: "VNC".into(),
+                    installed: true,
+                    client_name: name.into(),
+                    install_hint: String::new(),
+                }
+            }
+            HostOs::Windows => {
+                if let Some(bin) = find_in_paths(&["vncviewer.exe", "vncviewer"]) {
+                    RemoteClientStatus {
+                        protocol: "VNC".into(),
+                        installed: true,
+                        client_name: bin,
+                        install_hint: String::new(),
+                    }
+                } else {
+                    RemoteClientStatus {
+                        protocol: "VNC".into(),
+                        installed: false,
+                        client_name: "Not installed".into(),
+                        install_hint: "winget install TigerVNC.TigerVNC".into(),
+                    }
+                }
+            }
+            _ => {
+                if let Some(bin) = find_in_paths(&["vncviewer", "xtigervncviewer"]) {
+                    RemoteClientStatus {
+                        protocol: "VNC".into(),
+                        installed: true,
+                        client_name: bin,
+                        install_hint: String::new(),
+                    }
+                } else {
+                    RemoteClientStatus {
+                        protocol: "VNC".into(),
+                        installed: false,
+                        client_name: "Not installed".into(),
+                        install_hint: "sudo apt install tigervnc-viewer".into(),
+                    }
+                }
+            }
+        },
+        "xdmcp" => {
+            let x11 = detect_local_x11();
+            let has_bin = match current_os() {
+                HostOs::MacOs => find_in_paths(&["/opt/X11/bin/Xephyr", "/opt/X11/bin/Xquartz", "Xephyr"]).is_some(),
+                HostOs::Windows => find_in_paths(&["vcxsrv.exe"]).is_some(),
+                _ => find_in_paths(&["Xephyr", "Xnest"]).is_some(),
+            };
+            RemoteClientStatus {
+                protocol: "XDMCP".into(),
+                installed: has_bin || x11.available,
+                client_name: if has_bin || x11.available {
+                    x11.provider_hint.clone()
+                } else {
+                    "Not installed".into()
+                },
+                install_hint: match current_os() {
+                    HostOs::MacOs => "brew install --cask xquartz".into(),
+                    HostOs::Windows => "winget install marha.VcXsrv".into(),
+                    _ => "sudo apt install xserver-xephyr".into(),
+                },
+            }
+        }
+        other => RemoteClientStatus {
+            protocol: other.to_uppercase(),
+            installed: false,
+            client_name: "Unsupported".into(),
+            install_hint: String::new(),
+        },
+    }
+}
+
+/// Generates a strictly validated Microsoft `.rdp` connection file (zero passwords on disk).
+pub fn generate_rdp_file_content(opts: &RdpLaunchOptions) -> Result<String, RemoteDesktopError> {
+    validate_safe_token("host", &opts.host, true)?;
+    if opts.port == 0 {
+        return Err(RemoteDesktopError::InvalidInput {
+            field: "port",
+            reason: "port must be non-zero".into(),
+        });
+    }
+    let clean_user = opts.username.as_deref().filter(|u| !u.is_empty());
+    if let Some(u) = clean_user {
+        validate_safe_token("username", u, false)?;
+    }
+    let clean_domain = opts.domain.as_deref().filter(|d| !d.is_empty());
+    if let Some(d) = clean_domain {
+        validate_safe_token("domain", d, false)?;
+    }
+    let parsed_res = match opts
+        .resolution
+        .as_deref()
+        .filter(|r| !r.is_empty() && *r != "dynamic")
+    {
+        Some(r) => Some(validate_resolution(r)?),
+        None => None,
+    };
+
+    let mut lines = vec![
+        format!("full address:s:{}:{}", opts.host, opts.port),
+        "prompt for credentials:i:1".to_string(),
+        "administrative session:i:0".to_string(),
+    ];
+    match (clean_domain, clean_user) {
+        (Some(d), Some(u)) => lines.push(format!("username:s:{d}\\{u}")),
+        (None, Some(u)) => lines.push(format!("username:s:{u}")),
+        _ => {}
+    }
+    if opts.fullscreen {
+        lines.push("screen mode id:i:2".to_string());
+    } else if let Some((w, h)) = parsed_res {
+        lines.push("screen mode id:i:1".to_string());
+        lines.push(format!("desktopwidth:i:{w}"));
+        lines.push(format!("desktopheight:i:{h}"));
+    } else {
+        lines.push("screen mode id:i:1".to_string());
+        lines.push("dynamic resolution:i:1".to_string());
+    }
+    Ok(lines.join("\r\n") + "\r\n")
+}
+
+/// Writes a temporary `.rdp` file for OS-native RDP launchers (`Windows App`, `Microsoft Remote Desktop`, `mstsc.exe`).
+pub fn write_temp_rdp_file(opts: &RdpLaunchOptions) -> Result<std::path::PathBuf, RemoteDesktopError> {
+    let content = generate_rdp_file_content(opts)?;
+    let safe_host: String = opts
+        .host
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+        .collect();
+    let path = std::env::temp_dir().join(format!("rustterm-{safe_host}-{}.rdp", opts.port));
+    std::fs::write(&path, content).map_err(|e| {
+        RemoteDesktopError::LaunchFailed(format!("failed writing .rdp profile: {e}"))
+    })?;
+    Ok(path)
+}
+
 // =========================================================================
 // 1. RDP (TCP 3389): X.224 Connection Request Probe & Safe Launcher
 // =========================================================================
@@ -242,53 +486,84 @@ pub fn build_rdp_command_with_options(
             }
         }
         HostOs::MacOs => {
-            // Prefer xfreerdp if installed and Windows App/MRD is absent; otherwise use macOS `rdp://` URI
-            let has_macos_rdp_app = Path::new("/Applications/Windows App.app").exists()
-                || Path::new("/Applications/Microsoft Remote Desktop.app").exists();
-            let xfreerdp_path = ["/opt/homebrew/bin/xfreerdp", "/usr/local/bin/xfreerdp"]
-                .into_iter()
-                .find(|p| Path::new(p).exists());
+            // 1. Prefer Microsoft Windows App / Microsoft Remote Desktop via standard .rdp file
+            // (macOS `open` rejects `rdp://full%20address=s:...` as an invalid RFC 3986 URL!)
+            let mac_app = if Path::new("/Applications/Windows App.app").exists() {
+                Some("Windows App")
+            } else if Path::new("/Applications/Microsoft Remote Desktop.app").exists() {
+                Some("Microsoft Remote Desktop")
+            } else {
+                None
+            };
 
-            if !has_macos_rdp_app {
-                if let Some(bin) = xfreerdp_path {
-                    let mut args = vec![format!("/v:{}:{}", opts.host, opts.port)];
-                    if let Some(u) = clean_user {
-                        args.push(format!("/u:{u}"));
-                    }
-                    if let Some(d) = clean_domain {
-                        args.push(format!("/d:{d}"));
-                    }
-                    if opts.fullscreen {
-                        args.push("/f".into());
-                    } else if let Some((w, h)) = parsed_res {
-                        args.push(format!("/size:{w}x{h}"));
-                    } else {
-                        args.push("/dynamic-resolution".into());
-                    }
-                    return Ok(ExternalCommandSpec {
-                        program: bin.into(),
-                        args,
-                    });
+            if let Some(app_name) = mac_app {
+                let safe_host: String = opts
+                    .host
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+                    .collect();
+                let rdp_path = std::env::temp_dir()
+                    .join(format!("rustterm-{safe_host}-{}.rdp", opts.port))
+                    .to_string_lossy()
+                    .into_owned();
+                return Ok(ExternalCommandSpec {
+                    program: "open".into(),
+                    args: vec!["-a".into(), app_name.into(), "--".into(), rdp_path],
+                });
+            }
+
+            // 2. Fallback to Homebrew FreeRDP (v3 or v2) if installed
+            if let Some(bin) = find_in_paths(&[
+                "/opt/homebrew/bin/sdl-freerdp3",
+                "/opt/homebrew/bin/sdl-freerdp",
+                "/opt/homebrew/bin/xfreerdp3",
+                "/opt/homebrew/bin/xfreerdp",
+                "/usr/local/bin/sdl-freerdp3",
+                "/usr/local/bin/sdl-freerdp",
+                "/usr/local/bin/xfreerdp3",
+                "/usr/local/bin/xfreerdp",
+                "sdl-freerdp3",
+                "sdl-freerdp",
+                "xfreerdp3",
+                "xfreerdp",
+            ]) {
+                let mut args = vec![format!("/v:{}:{}", opts.host, opts.port)];
+                if let Some(u) = clean_user {
+                    args.push(format!("/u:{u}"));
                 }
+                if let Some(d) = clean_domain {
+                    args.push(format!("/d:{d}"));
+                }
+                if opts.fullscreen {
+                    args.push("/f".into());
+                } else if let Some((w, h)) = parsed_res {
+                    args.push(format!("/size:{w}x{h}"));
+                } else {
+                    args.push("/dynamic-resolution".into());
+                }
+                return Ok(ExternalCommandSpec { program: bin, args });
             }
 
-            let enc_host = percent_encode_uri_component(&format!("{}:{}", opts.host, opts.port));
-            let mut uri = format!("rdp://full%20address=s:{enc_host}");
-            if let Some(u) = full_user {
-                let enc_user = percent_encode_uri_component(&u);
-                uri.push_str(&format!("&username=s:{enc_user}"));
-            }
-            if opts.fullscreen {
-                uri.push_str("&screen%20mode%20id=i:2");
-            } else if let Some((w, h)) = parsed_res {
-                uri.push_str(&format!("&desktopwidth=i:{w}&desktopheight=i:{h}"));
-            }
+            // 3. No macOS RDP client installed yet: return a valid `.rdp` preview path so dry_run works,
+            // while actual launch reports the exact install command cleanly.
+            let _ = full_user;
+            let safe_host: String = opts
+                .host
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+                .collect();
+            let rdp_path = std::env::temp_dir()
+                .join(format!("rustterm-{safe_host}-{}.rdp", opts.port))
+                .to_string_lossy()
+                .into_owned();
             ExternalCommandSpec {
                 program: "open".into(),
-                args: vec!["--".into(), uri],
+                args: vec!["-a".into(), "Windows App".into(), "--".into(), rdp_path],
             }
         }
         _ => {
+            let bin = find_in_paths(&["xfreerdp3", "xfreerdp", "sdl-freerdp3", "sdl-freerdp"])
+                .unwrap_or_else(|| "xfreerdp".into());
             let mut args = vec![format!("/v:{}:{}", opts.host, opts.port)];
             if let Some(u) = clean_user {
                 args.push(format!("/u:{u}"));
@@ -303,10 +578,7 @@ pub fn build_rdp_command_with_options(
             } else {
                 args.push("/dynamic-resolution".into());
             }
-            ExternalCommandSpec {
-                program: "xfreerdp".into(),
-                args,
-            }
+            ExternalCommandSpec { program: bin, args }
         }
     })
 }
@@ -853,7 +1125,36 @@ pub fn build_external_xdmcp_command(
 }
 
 /// Spawns a pre-validated external client directly without shell interpolation.
+/// On macOS, `/usr/bin/open` is awaited via `.output()` so LaunchServices failures
+/// (e.g. missing application handler) are reported honestly instead of falsely claiming success.
 pub fn spawn_external_command(spec: &ExternalCommandSpec) -> Result<String, RemoteDesktopError> {
+    if spec.program == "open" {
+        let out = std::process::Command::new(&spec.program)
+            .args(&spec.args)
+            .output()
+            .map_err(|e| {
+                RemoteDesktopError::LaunchFailed(format!("failed running '{}': {e}", spec.program))
+            })?;
+        if out.status.success() {
+            return Ok(format!("Launched: {}", spec.display_preview()));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let hint = if stderr.contains("Windows App") || spec.args.iter().any(|a| a.ends_with(".rdp")) {
+            " Install Microsoft Windows App (`brew install --cask windows-app`) or FreeRDP (`brew install freerdp`)."
+        } else {
+            ""
+        };
+        return Err(RemoteDesktopError::LaunchFailed(format!(
+            "{}{}",
+            if stderr.is_empty() {
+                format!("open exited with {}", out.status)
+            } else {
+                stderr
+            },
+            hint
+        )));
+    }
+
     std::process::Command::new(&spec.program)
         .args(&spec.args)
         .spawn()
@@ -864,7 +1165,9 @@ pub fn spawn_external_command(spec: &ExternalCommandSpec) -> Result<String, Remo
                     "Xephyr" | "/opt/X11/bin/Xephyr" | "/opt/X11/bin/Xquartz" => {
                         "Install XQuartz on macOS (`brew install --cask xquartz`) or `xserver-xephyr` on Linux"
                     }
-                    "xfreerdp" => "Install FreeRDP (`brew install freerdp` or `apt install freerdp2-x11`)",
+                    "xfreerdp" | "xfreerdp3" | "sdl-freerdp" | "sdl-freerdp3" => {
+                        "Install FreeRDP (`brew install freerdp` or `apt install freerdp2-x11`) or Microsoft Windows App (`brew install --cask windows-app`)"
+                    }
                     "vncviewer" => "Install TigerVNC (`apt install tigervnc-viewer`)",
                     "vcxsrv.exe" => "Install VcXsrv Windows X Server (`winget install marha.VcXsrv`)",
                     _ => "Ensure the required native client binary is installed in PATH",
@@ -917,6 +1220,20 @@ mod tests {
             .args
             .iter()
             .any(|a| a.contains("10.20.1.5") && a.contains("3389")));
+
+        let rdp_file = generate_rdp_file_content(&RdpLaunchOptions {
+            host: "10.20.1.5".into(),
+            port: 3389,
+            username: Some("admin".into()),
+            domain: Some("CORP".into()),
+            resolution: Some("1280x800".into()),
+            fullscreen: false,
+        })
+        .unwrap();
+        assert!(rdp_file.contains("full address:s:10.20.1.5:3389"));
+        assert!(rdp_file.contains("username:s:CORP\\admin"));
+        assert!(rdp_file.contains("desktopwidth:i:1280"));
+        assert!(!detect_remote_client("rdp").client_name.is_empty());
 
         let vnc = build_external_vnc_command("10.20.1.6", 5900).unwrap();
         assert!(vnc.args.iter().any(|a| a.contains("10.20.1.6")));

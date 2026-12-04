@@ -21,8 +21,8 @@ use rustterm_core::customizer::{
     export_encrypted_profile, import_encrypted_profile, WorkspaceProfileBundle, WorkspaceSettings,
 };
 use rustterm_core::daemons::{
-    start_ftp_server, start_http_server, start_syslog_receiver, start_tftp_server, DaemonLogEvent,
-    RunningDaemon,
+    start_ftp_server_with_root, start_http_server, start_syslog_receiver, start_tftp_server,
+    DaemonLogEvent, RunningDaemon,
 };
 use rustterm_core::ftp::{FtpClient, FtpConnectParams};
 use rustterm_core::highlighter::highlight_line;
@@ -33,9 +33,10 @@ use rustterm_core::platform::{app_data_dir, default_logs_dir, vault_db_path};
 use rustterm_core::pty::{spawn_local_pty, PtyConfig};
 use rustterm_core::remote_desktop::{
     build_external_xdmcp_command, build_rdp_command_with_options, build_vnc_command_with_options,
-    detect_local_x11, probe_rdp, probe_vnc, probe_xdmcp, spawn_external_command,
-    ExternalCommandSpec, RdpLaunchOptions, RemoteProbeResult, VncLaunchOptions, X11Environment,
-    XdmcpLaunchOptions, XdmcpMode,
+    detect_local_x11, detect_remote_client, probe_rdp, probe_vnc, probe_xdmcp,
+    spawn_external_command, write_temp_rdp_file, ExternalCommandSpec, RdpLaunchOptions,
+    RemoteClientStatus, RemoteProbeResult, VncLaunchOptions, X11Environment, XdmcpLaunchOptions,
+    XdmcpMode,
 };
 use rustterm_core::rsh::{connect_rsh, RshConfig};
 use rustterm_core::serial::{
@@ -1917,7 +1918,7 @@ pub async fn start_daemon(
         "syslog" => start_syslog_receiver(&bind, log_tx)
             .await
             .map_err(|e| e.to_string())?,
-        "ftp" => start_ftp_server(&bind, "rustterm".into(), "rustterm".into(), log_tx)
+        "ftp" => start_ftp_server_with_root(&bind, root, "rustterm".into(), "rustterm".into(), log_tx)
             .await
             .map_err(|e| e.to_string())?,
         other => return Err(format!("Unsupported daemon kind: {other}")),
@@ -1991,6 +1992,11 @@ pub fn detect_x11() -> X11Environment {
     detect_local_x11()
 }
 
+#[tauri::command]
+pub fn detect_remote_client_cmd(protocol: String) -> RemoteClientStatus {
+    detect_remote_client(&protocol)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct LaunchRemoteDesktopInput {
     pub protocol: String,
@@ -2046,20 +2052,26 @@ pub async fn probe_remote_desktop(
 pub fn launch_remote_desktop(
     input: LaunchRemoteDesktopInput,
 ) -> Result<LaunchRemoteDesktopResult, String> {
-    let spec = match input.protocol.to_lowercase().as_str() {
+    let proto_lower = input.protocol.to_lowercase();
+    let dry_run = input.dry_run.unwrap_or(false);
+    let mut rdp_opts_for_file: Option<RdpLaunchOptions> = None;
+
+    let spec = match proto_lower.as_str() {
         "rdp" => {
             let h = input
                 .host
                 .ok_or_else(|| "RDP host is required".to_string())?;
-            build_rdp_command_with_options(&RdpLaunchOptions {
+            let opts = RdpLaunchOptions {
                 host: h,
                 port: input.port,
                 username: input.username,
                 domain: input.domain,
                 resolution: input.resolution,
                 fullscreen: input.fullscreen.unwrap_or(false),
-            })
-            .map_err(|e| e.to_string())?
+            };
+            let s = build_rdp_command_with_options(&opts).map_err(|e| e.to_string())?;
+            rdp_opts_for_file = Some(opts);
+            s
         }
         "vnc" => {
             let h = input
@@ -2084,12 +2096,27 @@ pub fn launch_remote_desktop(
     };
 
     let command_preview = spec.display_preview();
-    if input.dry_run.unwrap_or(false) {
+    if dry_run {
         return Ok(LaunchRemoteDesktopResult {
             command_preview,
             launched: false,
             message: "Command preview ready".into(),
         });
+    }
+
+    if proto_lower == "rdp" {
+        let client_status = detect_remote_client("rdp");
+        if !client_status.installed {
+            return Err(format!(
+                "No native RDP client installed on this OS. Run `{}` (or `brew install freerdp` on macOS) and try again.",
+                client_status.install_hint
+            ));
+        }
+        if let Some(ref opts) = rdp_opts_for_file {
+            if spec.args.iter().any(|a| a.ends_with(".rdp")) {
+                write_temp_rdp_file(opts).map_err(|e| e.to_string())?;
+            }
+        }
     }
 
     let message = spawn_external_command(&spec).map_err(|e| e.to_string())?;

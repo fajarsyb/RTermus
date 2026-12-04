@@ -616,6 +616,45 @@ pub async fn start_ftp_server(
     password: String,
     logs: mpsc::UnboundedSender<DaemonLogEvent>,
 ) -> Result<RunningDaemon, DaemonError> {
+    let fallback_root = std::env::temp_dir().join("rustterm-ftp-root");
+    let _ = std::fs::create_dir_all(&fallback_root);
+    start_ftp_server_with_root(bind, fallback_root, username, password, logs).await
+}
+
+fn ftp_resolve_rel(cwd: &str, arg: &str) -> String {
+    let combined = if arg.starts_with('/') {
+        arg.to_string()
+    } else if cwd == "/" || cwd.is_empty() {
+        format!("/{arg}")
+    } else {
+        format!("{}/{arg}", cwd.trim_end_matches('/'))
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Full passive-mode (EPSV/PASV) RFC 959 FTP server jailed to `root_dir` via `safe_join_root`.
+pub async fn start_ftp_server_with_root(
+    bind: &str,
+    root_dir: PathBuf,
+    username: String,
+    password: String,
+    logs: mpsc::UnboundedSender<DaemonLogEvent>,
+) -> Result<RunningDaemon, DaemonError> {
+    let _ = std::fs::create_dir_all(&root_dir);
     let listener = TcpListener::bind(bind).await.map_err(|e| DaemonError::BindFailed {
         addr: bind.to_string(),
         reason: e.to_string(),
@@ -634,26 +673,258 @@ pub async fn start_ftp_server(
                     let Ok((stream, peer)) = res else { break; };
                     let u = username.clone();
                     let p = password.clone();
+                    let root = root_dir.clone();
                     let logs = logs.clone();
+                    let ctrl_ip = local_addr.ip();
                     tokio::spawn(async move {
                         let (r, mut w) = stream.into_split();
                         let mut reader = BufReader::new(r);
                         let _ = w.write_all(b"220 RustTerm FTP Server ready.\r\n").await;
                         let mut cur_user = None;
                         let mut authed = false;
+                        let mut cwd = "/".to_string();
+                        let mut pending_data: Option<TcpListener> = None;
+                        let mut rename_from: Option<PathBuf> = None;
                         let mut line = String::new();
                         loop {
                             line.clear();
                             match reader.read_line(&mut line).await {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => {
-                                    let (resp, quit) = handle_ftp_command(&line, &u, &p, &mut cur_user, &mut authed);
+                                    let trimmed = line.trim();
+                                    let mut parts = trimmed.splitn(2, ' ');
+                                    let cmd = parts.next().unwrap_or("").to_uppercase();
+                                    let arg = parts.next().unwrap_or("").trim();
+
+                                    let mut quit = false;
+                                    let resp: String = match cmd.as_str() {
+                                        "USER" | "PASS" | "SYST" | "TYPE" | "NOOP" | "QUIT" => {
+                                            let (r_str, q) = handle_ftp_command(&line, &u, &p, &mut cur_user, &mut authed);
+                                            quit = q;
+                                            r_str.to_string()
+                                        }
+                                        "PWD" => {
+                                            if authed {
+                                                format!("257 \"{cwd}\" is current directory.\r\n")
+                                            } else {
+                                                "530 Please login with USER and PASS.\r\n".into()
+                                            }
+                                        }
+                                        "CWD" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else {
+                                                let next = ftp_resolve_rel(&cwd, arg);
+                                                let rel = next.trim_start_matches('/');
+                                                match safe_join_root(&root, rel) {
+                                                    Ok(target) if target.is_dir() => {
+                                                        cwd = next;
+                                                        "250 Directory changed.\r\n".into()
+                                                    }
+                                                    _ => "550 Directory not found.\r\n".into(),
+                                                }
+                                            }
+                                        }
+                                        "EPSV" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else if let Ok(dl) = TcpListener::bind((ctrl_ip, 0)).await {
+                                                let dp = dl.local_addr().map(|a| a.port()).unwrap_or(0);
+                                                pending_data = Some(dl);
+                                                format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n")
+                                            } else {
+                                                "425 Cannot open passive socket.\r\n".into()
+                                            }
+                                        }
+                                        "PASV" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else if let Ok(dl) = TcpListener::bind((ctrl_ip, 0)).await {
+                                                let dp = dl.local_addr().map(|a| a.port()).unwrap_or(0);
+                                                let octets = match ctrl_ip {
+                                                    std::net::IpAddr::V4(v4) => v4.octets(),
+                                                    std::net::IpAddr::V6(_) => [127, 0, 0, 1],
+                                                };
+                                                pending_data = Some(dl);
+                                                format!(
+                                                    "227 Entering Passive Mode ({},{},{},{},{},{})\r\n",
+                                                    octets[0], octets[1], octets[2], octets[3], dp >> 8, dp & 0xff
+                                                )
+                                            } else {
+                                                "425 Cannot open passive socket.\r\n".into()
+                                            }
+                                        }
+                                        "LIST" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else if let Some(dl) = pending_data.take() {
+                                                let target_rel = if arg.is_empty() || arg.starts_with('-') {
+                                                    cwd.trim_start_matches('/').to_string()
+                                                } else {
+                                                    ftp_resolve_rel(&cwd, arg).trim_start_matches('/').to_string()
+                                                };
+                                                match safe_join_root(&root, &target_rel) {
+                                                    Ok(dir_path) if dir_path.is_dir() => {
+                                                        let _ = w.write_all(b"150 Opening data connection for LIST.\r\n").await;
+                                                        if let Ok((mut ds, _)) = dl.accept().await {
+                                                            let mut listing = String::new();
+                                                            if let Ok(rd) = std::fs::read_dir(&dir_path) {
+                                                                for entry in rd.flatten() {
+                                                                    let name = entry.file_name().to_string_lossy().into_owned();
+                                                                    let meta = entry.metadata().ok();
+                                                                    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                                                                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                                                                    let perm = if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" };
+                                                                    listing.push_str(&format!(
+                                                                        "{perm} 1 rustterm rustterm {size} Jan 01 00:00 {name}\r\n"
+                                                                    ));
+                                                                }
+                                                            }
+                                                            let _ = ds.write_all(listing.as_bytes()).await;
+                                                            let _ = ds.shutdown().await;
+                                                            "226 Transfer complete.\r\n".into()
+                                                        } else {
+                                                            "425 Data connection failed.\r\n".into()
+                                                        }
+                                                    }
+                                                    _ => "550 Path not found.\r\n".into(),
+                                                }
+                                            } else {
+                                                "425 Use EPSV or PASV first.\r\n".into()
+                                            }
+                                        }
+                                        "RETR" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else if let Some(dl) = pending_data.take() {
+                                                let rel = ftp_resolve_rel(&cwd, arg);
+                                                match safe_join_root(&root, rel.trim_start_matches('/')) {
+                                                    Ok(file_path) if file_path.is_file() => {
+                                                        match tokio::fs::read(&file_path).await {
+                                                            Ok(bytes) => {
+                                                                let _ = w.write_all(b"150 Opening data connection for RETR.\r\n").await;
+                                                                if let Ok((mut ds, _)) = dl.accept().await {
+                                                                    let _ = ds.write_all(&bytes).await;
+                                                                    let _ = ds.shutdown().await;
+                                                                    "226 Transfer complete.\r\n".into()
+                                                                } else {
+                                                                    "425 Data connection failed.\r\n".into()
+                                                                }
+                                                            }
+                                                            Err(_) => "550 Read failed.\r\n".into(),
+                                                        }
+                                                    }
+                                                    _ => "550 File not found.\r\n".into(),
+                                                }
+                                            } else {
+                                                "425 Use EPSV or PASV first.\r\n".into()
+                                            }
+                                        }
+                                        "STOR" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else if let Some(dl) = pending_data.take() {
+                                                let rel = ftp_resolve_rel(&cwd, arg);
+                                                match safe_join_root(&root, rel.trim_start_matches('/')) {
+                                                    Ok(file_path) => {
+                                                        let _ = w.write_all(b"150 Opening data connection for STOR.\r\n").await;
+                                                        if let Ok((mut ds, _)) = dl.accept().await {
+                                                            let mut buf = Vec::new();
+                                                            let _ = ds.read_to_end(&mut buf).await;
+                                                            if let Some(parent) = file_path.parent() {
+                                                                let _ = std::fs::create_dir_all(parent);
+                                                            }
+                                                            if tokio::fs::write(&file_path, &buf).await.is_ok() {
+                                                                "226 Upload complete.\r\n".into()
+                                                            } else {
+                                                                "550 Write failed.\r\n".into()
+                                                            }
+                                                        } else {
+                                                            "425 Data connection failed.\r\n".into()
+                                                        }
+                                                    }
+                                                    Err(_) => "550 Access denied.\r\n".into(),
+                                                }
+                                            } else {
+                                                "425 Use EPSV or PASV first.\r\n".into()
+                                            }
+                                        }
+                                        "MKD" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else {
+                                                let rel = ftp_resolve_rel(&cwd, arg);
+                                                match safe_join_root(&root, rel.trim_start_matches('/')) {
+                                                    Ok(p) if std::fs::create_dir_all(&p).is_ok() => {
+                                                        format!("257 \"{rel}\" directory created.\r\n")
+                                                    }
+                                                    _ => "550 Failed to create directory.\r\n".into(),
+                                                }
+                                            }
+                                        }
+                                        "RMD" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else {
+                                                let rel = ftp_resolve_rel(&cwd, arg);
+                                                match safe_join_root(&root, rel.trim_start_matches('/')) {
+                                                    Ok(p) if std::fs::remove_dir(&p).is_ok() => {
+                                                        "250 Directory removed.\r\n".into()
+                                                    }
+                                                    _ => "550 Failed to remove directory.\r\n".into(),
+                                                }
+                                            }
+                                        }
+                                        "DELE" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else {
+                                                let rel = ftp_resolve_rel(&cwd, arg);
+                                                match safe_join_root(&root, rel.trim_start_matches('/')) {
+                                                    Ok(p) if std::fs::remove_file(&p).is_ok() => {
+                                                        "250 File deleted.\r\n".into()
+                                                    }
+                                                    _ => "550 Failed to delete file.\r\n".into(),
+                                                }
+                                            }
+                                        }
+                                        "RNFR" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else {
+                                                let rel = ftp_resolve_rel(&cwd, arg);
+                                                match safe_join_root(&root, rel.trim_start_matches('/')) {
+                                                    Ok(p) if p.exists() => {
+                                                        rename_from = Some(p);
+                                                        "350 Ready for destination name.\r\n".into()
+                                                    }
+                                                    _ => "550 Source not found.\r\n".into(),
+                                                }
+                                            }
+                                        }
+                                        "RNTO" => {
+                                            if !authed {
+                                                "530 Please login.\r\n".into()
+                                            } else if let Some(src) = rename_from.take() {
+                                                let rel = ftp_resolve_rel(&cwd, arg);
+                                                match safe_join_root(&root, rel.trim_start_matches('/')) {
+                                                    Ok(dst) if std::fs::rename(&src, &dst).is_ok() => {
+                                                        "250 Rename successful.\r\n".into()
+                                                    }
+                                                    _ => "550 Rename failed.\r\n".into(),
+                                                }
+                                            } else {
+                                                "503 Send RNFR first.\r\n".into()
+                                            }
+                                        }
+                                        _ => "502 Command not implemented.\r\n".into(),
+                                    };
+
                                     let _ = w.write_all(resp.as_bytes()).await;
-                                    let cmd_head = line.split_whitespace().next().unwrap_or("");
                                     let _ = logs.send(DaemonLogEvent {
                                         daemon: "FTP".into(),
                                         severity: "info".into(),
-                                        message: format!("{peer} {cmd_head} -> {}", resp.trim()),
+                                        message: format!("{peer} {cmd} -> {}", resp.trim()),
                                     });
                                     if quit {
                                         break;

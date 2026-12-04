@@ -12,6 +12,7 @@ import {
 import {
   isTauriRuntime,
   rusttermIpc,
+  type RemoteClientStatusDto,
   type RemoteProbeResultDto,
   type X11EnvDto,
 } from "../lib/ipc";
@@ -46,7 +47,8 @@ export function RemoteDesktopView({
   const [probeResult, setProbeResult] = useState<RemoteProbeResultDto | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [commandPreview, setCommandPreview] = useState<string>("");
-  const [launchFeedback, setLaunchFeedback] = useState<string | null>(null);
+  const [launchFeedback, setLaunchFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [clientStatus, setClientStatus] = useState<RemoteClientStatusDto | null>(null);
   const [x11Env, setX11Env] = useState<X11EnvDto | null>(null);
 
   const buildLaunchPayload = (dryRun: boolean) => ({
@@ -94,6 +96,10 @@ export function RemoteDesktopView({
   useEffect(() => {
     if (!isTauriRuntime()) return;
     rusttermIpc
+      .detectRemoteClient(protocol)
+      .then(setClientStatus)
+      .catch(() => {});
+    rusttermIpc
       .launchRemoteDesktop(buildLaunchPayload(true))
       .then((res) => setCommandPreview(res.command_preview))
       .catch(() => {});
@@ -110,11 +116,11 @@ export function RemoteDesktopView({
     try {
       const res = await rusttermIpc.launchRemoteDesktop(buildLaunchPayload(false));
       setCommandPreview(res.command_preview);
-      setLaunchFeedback(res.message);
+      setLaunchFeedback({ ok: true, text: res.message });
       onNotify(res.message);
     } catch (err) {
       const msg = String(err);
-      setLaunchFeedback(msg);
+      setLaunchFeedback({ ok: false, text: msg });
       onNotify(msg);
     }
   };
@@ -155,6 +161,38 @@ export function RemoteDesktopView({
           </div>
         </div>
 
+        {clientStatus && !clientStatus.installed && (
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: 6,
+              background: "var(--status-yellow-soft)",
+              border: "1px solid var(--status-yellow)",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ fontSize: 11, color: "var(--status-yellow)" }}>
+              <strong>Native {clientStatus.protocol} client not installed.</strong>{" "}
+              {clientStatus.install_hint && (
+                <span className="mono">Install: {clientStatus.install_hint}</span>
+              )}
+            </div>
+            {clientStatus.install_hint && (
+              <button
+                className="btn btn-secondary"
+                style={{ padding: "4px 10px", fontSize: 11 }}
+                onClick={() => onCopyText("Install command", clientStatus.install_hint)}
+              >
+                <Copy size={11} /> Copy Install Command
+              </button>
+            )}
+          </div>
+        )}
+
         {launchFeedback && (
           <div
             className="mono"
@@ -162,12 +200,12 @@ export function RemoteDesktopView({
               padding: "10px 12px",
               borderRadius: 6,
               background: "var(--bg-terminal)",
-              border: "1px solid var(--border-subtle)",
+              border: `1px solid ${launchFeedback.ok ? "var(--border-subtle)" : "var(--status-red)"}`,
               fontSize: 11,
-              color: "var(--status-cyan)",
+              color: launchFeedback.ok ? "var(--status-cyan)" : "var(--status-red)",
             }}
           >
-            {launchFeedback}
+            {launchFeedback.text}
           </div>
         )}
       </div>
@@ -228,6 +266,14 @@ export function RemoteDesktopView({
 
           <div className="mono" style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 11, color: "var(--text-secondary)" }}>
             <div>Protocol: {protocol.toUpperCase()}</div>
+            {clientStatus && (
+              <div>
+                Native Client:{" "}
+                <span style={{ color: clientStatus.installed ? "var(--status-green)" : "var(--status-yellow)" }}>
+                  {clientStatus.client_name}
+                </span>
+              </div>
+            )}
             {cfg?.host && <div>Host: {cfg.host}:{port}</div>}
             {protocol === "rdp" && cfg?.username && <div>Username: {cfg.username}</div>}
             {protocol === "rdp" && cfg?.rdpDomain && <div>Domain: {cfg.rdpDomain}</div>}
