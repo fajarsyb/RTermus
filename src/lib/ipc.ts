@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { LocalEntry } from "../types/rustterm";
 
 /**
  * Detects whether the frontend is running inside the native Tauri v2 desktop shell.
@@ -91,6 +92,31 @@ export interface X11EnvDto {
 export interface OpenFileTabResponseDto {
   tab_id: string;
   initial_path: string;
+}
+
+export interface DefaultLocalDirsDto {
+  home_dir: string;
+  downloads_dir: string;
+}
+
+export interface TransferResultDto {
+  transfer_id: string;
+  remote_path: string;
+  local_path: string | null;
+  bytes_transferred: number;
+}
+
+export interface TransferProgressEvent {
+  transfer_id: string;
+  tab_id: string;
+  protocol: "sftp" | "ftp";
+  direction: "upload" | "download";
+  filename: string;
+  bytes_transferred: number;
+  total_bytes: number;
+  done: boolean;
+  cancelled: boolean;
+  error: string | null;
 }
 
 export interface FtpRawReplyDto {
@@ -382,6 +408,12 @@ export const rusttermIpc = {
     invoke<void>("tab_resize", { tabId, cols, rows }),
   tabClose: (tabId: string) => invoke<void>("tab_close", { tabId }),
 
+  // Local Filesystem & File Transfer Cancellation
+  localDefaultDirs: () => invoke<DefaultLocalDirsDto>("local_default_dirs"),
+  localListDir: (path: string) => invoke<LocalEntry[]>("local_list_dir", { path }),
+  cancelFileTransfer: (transferId: string) =>
+    invoke<boolean>("cancel_file_transfer", { transferId }),
+
   // SFTP
   sftpListDir: (tabId: string, path: string) =>
     invoke<Array<{ name: string; is_dir: boolean; size: number; permissions: string; mode: number }>>(
@@ -400,8 +432,36 @@ export const rusttermIpc = {
     invoke<void>("sftp_delete_file", { tabId, remotePath }),
   sftpDeleteDir: (tabId: string, remotePath: string) =>
     invoke<void>("sftp_delete_dir", { tabId, remotePath }),
+  sftpDeleteDirRecursive: (tabId: string, remotePath: string) =>
+    invoke<void>("sftp_delete_dir_recursive", { tabId, remotePath }),
   sftpChmod: (tabId: string, remotePath: string, mode: number) =>
     invoke<void>("sftp_chmod", { tabId, remotePath, mode }),
+  sftpUploadFile: (
+    tabId: string,
+    localPath: string,
+    remotePath: string,
+    transferId?: string
+  ) =>
+    invoke<TransferResultDto>("sftp_upload_file", {
+      tabId,
+      localPath,
+      remotePath,
+      transferId: transferId ?? null,
+    }),
+  sftpDownloadFile: (
+    tabId: string,
+    remotePath: string,
+    localDir?: string,
+    transferId?: string
+  ) =>
+    invoke<TransferResultDto>("sftp_download_file", {
+      tabId,
+      remotePath,
+      localDir: localDir ?? null,
+      transferId: transferId ?? null,
+    }),
+  sftpUploadBytes: (tabId: string, remotePath: string, dataB64: string) =>
+    invoke<number>("sftp_upload_bytes", { tabId, remotePath, dataB64 }),
 
   // FTP Client
   ftpListDir: (tabId: string, path: string) =>
@@ -421,6 +481,36 @@ export const rusttermIpc = {
     invoke<void>("ftp_delete_file", { tabId, remotePath }),
   ftpDeleteDir: (tabId: string, remotePath: string) =>
     invoke<void>("ftp_delete_dir", { tabId, remotePath }),
+  ftpDeleteDirRecursive: (tabId: string, remotePath: string) =>
+    invoke<void>("ftp_delete_dir_recursive", { tabId, remotePath }),
+  ftpChmod: (tabId: string, remotePath: string, mode: number) =>
+    invoke<void>("ftp_chmod", { tabId, remotePath, mode }),
+  ftpUploadFile: (
+    tabId: string,
+    localPath: string,
+    remotePath: string,
+    transferId?: string
+  ) =>
+    invoke<TransferResultDto>("ftp_upload_file", {
+      tabId,
+      localPath,
+      remotePath,
+      transferId: transferId ?? null,
+    }),
+  ftpDownloadFile: (
+    tabId: string,
+    remotePath: string,
+    localDir?: string,
+    transferId?: string
+  ) =>
+    invoke<TransferResultDto>("ftp_download_file", {
+      tabId,
+      remotePath,
+      localDir: localDir ?? null,
+      transferId: transferId ?? null,
+    }),
+  ftpUploadBytes: (tabId: string, remotePath: string, dataB64: string) =>
+    invoke<number>("ftp_upload_bytes", { tabId, remotePath, dataB64 }),
   ftpRawCommand: (tabId: string, command: string) =>
     invoke<FtpRawReplyDto>("ftp_raw_command", { tabId, command }),
 
@@ -589,4 +679,8 @@ export const rusttermIpc = {
     listen<RemoteStatusEvent>("remote:error", (e) => cb(e.payload)),
   onRemoteDisconnected: (cb: (payload: RemoteDisconnectedEvent) => void): Promise<UnlistenFn> =>
     listen<RemoteDisconnectedEvent>("remote:disconnected", (e) => cb(e.payload)),
+  onTransferProgress: (
+    cb: (payload: TransferProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<TransferProgressEvent>("transfer:progress", (e) => cb(e.payload)),
 };

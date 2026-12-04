@@ -9,7 +9,8 @@
 //! - Stateful UTF-8 stream decoder + ~12ms terminal frame coalescing + unified `terminal:closed` event
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,8 +25,11 @@ use rustterm_core::daemons::{
     start_ftp_server_with_root, start_http_server, start_syslog_receiver, start_tftp_server,
     DaemonLogEvent, RunningDaemon,
 };
-use rustterm_core::ftp::{FtpClient, FtpConnectParams};
+use rustterm_core::ftp::{FtpClient, FtpConnectParams, FtpError};
 use rustterm_core::highlighter::highlight_line;
+use rustterm_core::local_fs::{
+    default_local_dirs, list_local_dir, safe_download_target, DefaultLocalDirs, LocalEntry,
+};
 use rustterm_core::logger::SessionLogger;
 use rustterm_core::manager::{ActiveSession, SessionManager};
 use rustterm_core::packages::{build_install_command, curated_network_packages, CliPackageEntry};
@@ -46,7 +50,9 @@ use rustterm_core::rsh::{connect_rsh, RshConfig};
 use rustterm_core::serial::{
     list_serial_ports as core_list_serial_ports, open_serial, SerialConfig, SerialPortInfo,
 };
-use rustterm_core::sftp::{parse_osc7_cwd, RemoteEntry, SftpClient};
+use rustterm_core::sftp::{
+    parse_osc7_cwd, RemoteEntry, SftpClient, SftpError, TransferProgress,
+};
 use rustterm_core::ssh::{
     connect_ssh, connect_ssh_sftp_only, expand_tilde, SshAuth, SshConnectParams, SshEvent,
 };
@@ -73,6 +79,7 @@ pub struct TrackedTunnel {
 }
 
 pub type ViewerSessionMap = Arc<Mutex<HashMap<String, mpsc::Sender<ViewerInputEvent>>>>;
+pub type TransferRegistry = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -84,6 +91,7 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub sftp_clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<SftpClient>>>>,
     pub ftp_clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<FtpClient>>>>,
+    pub active_transfers: TransferRegistry,
     pub pending_trust: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<bool>>>>,
     pub running_tunnels: Arc<Mutex<HashMap<String, TrackedTunnel>>>,
     pub running_daemons: Arc<Mutex<HashMap<String, RunningDaemon>>>,
@@ -113,6 +121,7 @@ impl AppState {
             sessions: Arc::new(SessionManager::new()),
             sftp_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ftp_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            active_transfers: Arc::new(Mutex::new(HashMap::new())),
             pending_trust: Arc::new(Mutex::new(HashMap::new())),
             running_tunnels: Arc::new(Mutex::new(HashMap::new())),
             running_daemons: Arc::new(Mutex::new(HashMap::new())),
@@ -120,6 +129,31 @@ impl AppState {
             viewer_auto_sync: Arc::new(Mutex::new(HashMap::new())),
             shared_clipboard: Arc::new(Mutex::new(String::new())),
         }
+    }
+
+    /// Registers an active file transfer and returns its cancellation token.
+    pub fn register_transfer(&self, transfer_id: &str) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.active_transfers.lock() {
+            guard.insert(transfer_id.to_string(), Arc::clone(&token));
+        }
+        token
+    }
+
+    /// Marks an active transfer as cancelled if still registered; returns whether it existed.
+    pub fn cancel_transfer_inner(&self, transfer_id: &str) -> bool {
+        if let Ok(guard) = self.active_transfers.lock() {
+            if let Some(token) = guard.get(transfer_id) {
+                token.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Removes a completed, failed, or cancelled transfer token from the active registry.
+    pub fn finish_transfer(&self, transfer_id: &str) {
+        remove_transfer_entry(&self.active_transfers, transfer_id);
     }
 
     pub fn register_viewer(
@@ -1700,6 +1734,526 @@ pub async fn sftp_chmod(
 }
 
 // =========================================================================
+// 4A. Local Filesystem & Streaming Transfer Helpers (SFTP + FTP)
+// =========================================================================
+
+const MAX_INLINE_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INLINE_UPLOAD_B64_LEN: usize = MAX_INLINE_UPLOAD_BYTES.div_ceil(3) * 4;
+const TRANSFER_PROGRESS_INTERVAL: Duration = Duration::from_millis(60);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferResultDto {
+    pub transfer_id: String,
+    pub remote_path: String,
+    pub local_path: Option<String>,
+    pub bytes_transferred: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferProgressEvent {
+    pub transfer_id: String,
+    pub tab_id: String,
+    pub protocol: String,
+    pub direction: String,
+    pub filename: String,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub done: bool,
+    pub cancelled: bool,
+    pub error: Option<String>,
+}
+
+fn remove_transfer_entry(registry: &TransferRegistry, transfer_id: &str) {
+    if let Ok(mut guard) = registry.lock() {
+        guard.remove(transfer_id);
+    }
+}
+
+/// RAII drop guard ensuring `active_transfers` is always cleaned up on `Ok`, `Err`, or cancel.
+struct TransferGuard {
+    registry: TransferRegistry,
+    transfer_id: String,
+}
+
+impl TransferGuard {
+    fn new(registry: TransferRegistry, transfer_id: String) -> Self {
+        Self {
+            registry,
+            transfer_id,
+        }
+    }
+}
+
+impl Drop for TransferGuard {
+    fn drop(&mut self) {
+        remove_transfer_entry(&self.registry, &self.transfer_id);
+    }
+}
+
+/// Rate-limits intermediate `transfer:progress` events so LAN transfers do not flood WebView IPC.
+struct ProgressThrottle {
+    last_emit: Option<Instant>,
+    interval: Duration,
+}
+
+impl ProgressThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            last_emit: None,
+            interval,
+        }
+    }
+
+    fn should_emit(&mut self, now: Instant) -> bool {
+        let emit = self
+            .last_emit
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
+        if emit {
+            self.last_emit = Some(now);
+        }
+        emit
+    }
+}
+
+struct TransferSpec {
+    tab_id: String,
+    protocol: &'static str,
+    direction: &'static str,
+    fallback_filename: String,
+}
+
+struct TransferSession {
+    app: AppHandle,
+    transfer_id: String,
+    tab_id: String,
+    protocol: &'static str,
+    direction: &'static str,
+    fallback_filename: String,
+    token: Arc<AtomicBool>,
+    _guard: TransferGuard,
+    throttle: ProgressThrottle,
+    last_bytes: u64,
+    last_total: u64,
+    last_filename: Option<String>,
+}
+
+impl TransferSession {
+    fn start(
+        app: AppHandle,
+        state: &AppState,
+        spec: TransferSpec,
+        transfer_id: Option<String>,
+    ) -> Self {
+        let tid = transfer_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("tx-{}", Uuid::new_v4()));
+        let token = state.register_transfer(&tid);
+        let guard = TransferGuard::new(Arc::clone(&state.active_transfers), tid.clone());
+        Self {
+            app,
+            transfer_id: tid,
+            tab_id: spec.tab_id,
+            protocol: spec.protocol,
+            direction: spec.direction,
+            fallback_filename: spec.fallback_filename,
+            token,
+            _guard: guard,
+            throttle: ProgressThrottle::new(TRANSFER_PROGRESS_INTERVAL),
+            last_bytes: 0,
+            last_total: 0,
+            last_filename: None,
+        }
+    }
+
+    fn transfer_id(&self) -> &str {
+        &self.transfer_id
+    }
+
+    fn token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.token)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.token.load(Ordering::Relaxed)
+    }
+
+    fn emit_event(
+        &self,
+        bytes_transferred: u64,
+        total_bytes: u64,
+        done: bool,
+        cancelled: bool,
+        error: Option<String>,
+    ) {
+        let filename = self
+            .last_filename
+            .clone()
+            .unwrap_or_else(|| self.fallback_filename.clone());
+        let _ = self.app.emit(
+            "transfer:progress",
+            TransferProgressEvent {
+                transfer_id: self.transfer_id.clone(),
+                tab_id: self.tab_id.clone(),
+                protocol: self.protocol.to_string(),
+                direction: self.direction.to_string(),
+                filename,
+                bytes_transferred,
+                total_bytes,
+                done,
+                cancelled,
+                error,
+            },
+        );
+    }
+
+    fn on_progress(&mut self, p: TransferProgress) {
+        self.last_bytes = p.bytes_transferred;
+        self.last_total = p.total_bytes;
+        self.last_filename = Some(p.filename);
+        if p.done {
+            return;
+        }
+        if self.throttle.should_emit(Instant::now()) {
+            self.emit_event(self.last_bytes, self.last_total, false, false, None);
+        }
+    }
+
+    fn finish_err(&self, cancelled: bool, error: String) -> String {
+        self.emit_event(
+            self.last_bytes,
+            self.last_total,
+            true,
+            cancelled,
+            Some(error.clone()),
+        );
+        error
+    }
+
+    fn finish_result<E: std::fmt::Display>(
+        &self,
+        res: Result<u64, E>,
+        is_cancelled: fn(&E) -> bool,
+        remote_path: String,
+        local_path: Option<String>,
+    ) -> Result<TransferResultDto, String> {
+        match res {
+            Ok(bytes) => {
+                let total = self.last_total.max(bytes);
+                self.emit_event(bytes, total, true, false, None);
+                Ok(TransferResultDto {
+                    transfer_id: self.transfer_id.clone(),
+                    remote_path,
+                    local_path,
+                    bytes_transferred: bytes,
+                })
+            }
+            Err(err) => Err(self.finish_err(is_cancelled(&err), err.to_string())),
+        }
+    }
+}
+
+fn filename_from_path(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn resolve_download_target(local_dir: Option<String>, remote_path: &str) -> Result<PathBuf, String> {
+    let target_dir = match local_dir {
+        Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(default_local_dirs().downloads_dir),
+    };
+    safe_download_target(&target_dir, remote_path)
+}
+
+fn decode_upload_bytes_b64(data_b64: &str) -> Result<Vec<u8>, String> {
+    if data_b64.len() > MAX_INLINE_UPLOAD_B64_LEN {
+        return Err(
+            "Inline upload exceeds the 32 MiB limit; use Dual-Pane streaming upload for larger files"
+                .to_string(),
+        );
+    }
+    let bytes = B64
+        .decode(data_b64.as_bytes())
+        .map_err(|e| format!("Invalid base64 upload payload: {e}"))?;
+    if bytes.len() > MAX_INLINE_UPLOAD_BYTES {
+        return Err(
+            "Inline upload exceeds the 32 MiB limit; use Dual-Pane streaming upload for larger files"
+                .to_string(),
+        );
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub fn local_default_dirs() -> DefaultLocalDirs {
+    default_local_dirs()
+}
+
+#[tauri::command]
+pub async fn local_list_dir(path: String) -> Result<Vec<LocalEntry>, String> {
+    tokio::task::spawn_blocking(move || list_local_dir(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[derive(Copy, Clone)]
+enum TransferProtocol {
+    Sftp,
+    Ftp,
+}
+
+impl TransferProtocol {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sftp => "sftp",
+            Self::Ftp => "ftp",
+        }
+    }
+
+    fn cancelled_message(self) -> String {
+        match self {
+            Self::Sftp => SftpError::Cancelled.to_string(),
+            Self::Ftp => FtpError::Cancelled.to_string(),
+        }
+    }
+}
+
+enum TransferClient {
+    Sftp(Arc<SftpClient>),
+    Ftp(Arc<FtpClient>),
+}
+
+async fn resolve_transfer_client(
+    state: &AppState,
+    protocol: TransferProtocol,
+    tab_id: &str,
+) -> Result<TransferClient, String> {
+    match protocol {
+        TransferProtocol::Sftp => get_or_open_sftp(state, tab_id)
+            .await
+            .map(TransferClient::Sftp),
+        TransferProtocol::Ftp => get_ftp_client(state, tab_id)
+            .await
+            .map(TransferClient::Ftp),
+    }
+}
+
+struct TransferTarget {
+    protocol: TransferProtocol,
+    tab_id: String,
+}
+
+async fn run_upload_transfer(
+    app: AppHandle,
+    state: &AppState,
+    target: TransferTarget,
+    local_path: String,
+    remote_path: String,
+    transfer_id: Option<String>,
+) -> Result<TransferResultDto, String> {
+    state.touch();
+    let mut session = TransferSession::start(
+        app,
+        state,
+        TransferSpec {
+            tab_id: target.tab_id.clone(),
+            protocol: target.protocol.label(),
+            direction: "upload",
+            fallback_filename: filename_from_path(&local_path),
+        },
+        transfer_id,
+    );
+    if session.is_cancelled() {
+        return Err(session.finish_err(true, target.protocol.cancelled_message()));
+    }
+    let client = match resolve_transfer_client(state, target.protocol, &target.tab_id).await {
+        Ok(c) => c,
+        Err(e) => return Err(session.finish_err(session.is_cancelled(), e)),
+    };
+    let tid = session.transfer_id().to_string();
+    let token = session.token();
+    let local_ref = Path::new(&local_path);
+    match client {
+        TransferClient::Sftp(c) => {
+            let res = c
+                .upload_file(&tid, local_ref, &remote_path, token, |p| {
+                    session.on_progress(p);
+                })
+                .await;
+            session.finish_result(
+                res,
+                |e| matches!(e, SftpError::Cancelled),
+                remote_path,
+                Some(local_path),
+            )
+        }
+        TransferClient::Ftp(c) => {
+            let res = c
+                .upload_file(&tid, local_ref, &remote_path, token, |p| {
+                    session.on_progress(p);
+                })
+                .await;
+            session.finish_result(
+                res,
+                |e| matches!(e, FtpError::Cancelled),
+                remote_path,
+                Some(local_path),
+            )
+        }
+    }
+}
+
+async fn run_download_transfer(
+    app: AppHandle,
+    state: &AppState,
+    target: TransferTarget,
+    remote_path: String,
+    local_dir: Option<String>,
+    transfer_id: Option<String>,
+) -> Result<TransferResultDto, String> {
+    state.touch();
+    let mut session = TransferSession::start(
+        app,
+        state,
+        TransferSpec {
+            tab_id: target.tab_id.clone(),
+            protocol: target.protocol.label(),
+            direction: "download",
+            fallback_filename: filename_from_path(&remote_path),
+        },
+        transfer_id,
+    );
+    if session.is_cancelled() {
+        return Err(session.finish_err(true, target.protocol.cancelled_message()));
+    }
+    let target_path = match resolve_download_target(local_dir, &remote_path) {
+        Ok(p) => p,
+        Err(e) => return Err(session.finish_err(session.is_cancelled(), e)),
+    };
+    let client = match resolve_transfer_client(state, target.protocol, &target.tab_id).await {
+        Ok(c) => c,
+        Err(e) => return Err(session.finish_err(session.is_cancelled(), e)),
+    };
+    let tid = session.transfer_id().to_string();
+    let token = session.token();
+    let local_str = target_path.to_string_lossy().into_owned();
+    match client {
+        TransferClient::Sftp(c) => {
+            let res = c
+                .download_file(&tid, &remote_path, &target_path, token, |p| {
+                    session.on_progress(p);
+                })
+                .await;
+            session.finish_result(
+                res,
+                |e| matches!(e, SftpError::Cancelled),
+                remote_path,
+                Some(local_str),
+            )
+        }
+        TransferClient::Ftp(c) => {
+            let res = c
+                .download_file(&tid, &remote_path, &target_path, token, |p| {
+                    session.on_progress(p);
+                })
+                .await;
+            session.finish_result(
+                res,
+                |e| matches!(e, FtpError::Cancelled),
+                remote_path,
+                Some(local_str),
+            )
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn sftp_upload_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+    local_path: String,
+    remote_path: String,
+    transfer_id: Option<String>,
+) -> Result<TransferResultDto, String> {
+    run_upload_transfer(
+        app,
+        &state,
+        TransferTarget {
+            protocol: TransferProtocol::Sftp,
+            tab_id,
+        },
+        local_path,
+        remote_path,
+        transfer_id,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn sftp_download_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+    local_dir: Option<String>,
+    transfer_id: Option<String>,
+) -> Result<TransferResultDto, String> {
+    run_download_transfer(
+        app,
+        &state,
+        TransferTarget {
+            protocol: TransferProtocol::Sftp,
+            tab_id,
+        },
+        remote_path,
+        local_dir,
+        transfer_id,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn sftp_upload_bytes(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+    data_b64: String,
+) -> Result<u64, String> {
+    state.touch();
+    let bytes = decode_upload_bytes_b64(&data_b64)?;
+    let client = get_or_open_sftp(&state, &tab_id).await?;
+    client
+        .upload_bytes(&remote_path, &bytes)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn sftp_delete_dir_recursive(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+) -> Result<(), String> {
+    state.touch();
+    let client = get_or_open_sftp(&state, &tab_id).await?;
+    client
+        .delete_dir_recursive(&remote_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn cancel_file_transfer(
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> Result<bool, String> {
+    Ok(state.cancel_transfer_inner(&transfer_id))
+}
+
+// =========================================================================
 // 4B. FTP Client Commands (RFC 959 / RFC 2428)
 // =========================================================================
 
@@ -1812,6 +2366,97 @@ pub async fn ftp_raw_command(
         .await
         .map_err(|e| e.to_string())?;
     Ok(FtpRawReplyDto { code, message })
+}
+
+#[tauri::command]
+pub async fn ftp_upload_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+    local_path: String,
+    remote_path: String,
+    transfer_id: Option<String>,
+) -> Result<TransferResultDto, String> {
+    run_upload_transfer(
+        app,
+        &state,
+        TransferTarget {
+            protocol: TransferProtocol::Ftp,
+            tab_id,
+        },
+        local_path,
+        remote_path,
+        transfer_id,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn ftp_download_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+    local_dir: Option<String>,
+    transfer_id: Option<String>,
+) -> Result<TransferResultDto, String> {
+    run_download_transfer(
+        app,
+        &state,
+        TransferTarget {
+            protocol: TransferProtocol::Ftp,
+            tab_id,
+        },
+        remote_path,
+        local_dir,
+        transfer_id,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn ftp_upload_bytes(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+    data_b64: String,
+) -> Result<u64, String> {
+    state.touch();
+    let bytes = decode_upload_bytes_b64(&data_b64)?;
+    let client = get_ftp_client(&state, &tab_id).await?;
+    client
+        .upload_bytes(&remote_path, &bytes)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ftp_chmod(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+    mode: u32,
+) -> Result<(), String> {
+    state.touch();
+    let client = get_ftp_client(&state, &tab_id).await?;
+    client
+        .chmod(&remote_path, mode)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ftp_delete_dir_recursive(
+    state: State<'_, AppState>,
+    tab_id: String,
+    remote_path: String,
+) -> Result<(), String> {
+    state.touch();
+    let client = get_ftp_client(&state, &tab_id).await?;
+    client
+        .delete_dir_recursive(&remote_path)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // =========================================================================
@@ -3287,5 +3932,106 @@ mod tests {
             rx_b.try_recv().unwrap(),
             ViewerInputEvent::Disconnect
         ));
+    }
+
+    #[test]
+    fn transfer_registry_registers_cancels_and_cleans_up_tokens() {
+        let state = test_state();
+        let token = state.register_transfer("tx-1");
+        assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(state.cancel_transfer_inner("tx-1"));
+        assert!(token.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!state.cancel_transfer_inner("tx-missing"));
+        state.finish_transfer("tx-1");
+        assert!(!state.cancel_transfer_inner("tx-1"));
+    }
+
+    #[test]
+    fn transfer_guard_cleans_up_active_transfer_on_drop() {
+        let state = test_state();
+        let token = state.register_transfer("tx-guard");
+        {
+            let _guard = TransferGuard::new(Arc::clone(&state.active_transfers), "tx-guard".into());
+            assert!(state.cancel_transfer_inner("tx-guard"));
+            assert!(token.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        assert!(!state.cancel_transfer_inner("tx-guard"));
+    }
+
+    #[tokio::test]
+    async fn local_dir_commands_list_entries_and_return_default_dirs() {
+        let defaults = local_default_dirs();
+        assert!(!defaults.home_dir.is_empty());
+        assert!(!defaults.downloads_dir.is_empty());
+
+        let tmp_root = std::env::temp_dir().join(format!("rustterm-cmd-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_root.join("subdir")).unwrap();
+        std::fs::write(tmp_root.join("sample.bin"), b"\x00\x01\x02\x03").unwrap();
+
+        let entries = local_list_dir(tmp_root.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].name, "subdir");
+        assert!(!entries[1].is_dir);
+        assert_eq!(entries[1].name, "sample.bin");
+        assert_eq!(entries[1].size, 4);
+
+        let missing = tmp_root.join("does-not-exist").to_string_lossy().into_owned();
+        assert!(local_list_dir(missing).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn upload_bytes_decoder_enforces_32_mib_cap_and_rejects_invalid_base64() {
+        assert_eq!(decode_upload_bytes_b64("").unwrap(), Vec::<u8>::new());
+        assert_eq!(decode_upload_bytes_b64("SGVsbG8=").unwrap(), b"Hello");
+
+        let exact = B64.encode(vec![0x5Au8; MAX_INLINE_UPLOAD_BYTES]);
+        assert_eq!(
+            decode_upload_bytes_b64(&exact).unwrap().len(),
+            MAX_INLINE_UPLOAD_BYTES
+        );
+
+        let over_one = B64.encode(vec![0x5Au8; MAX_INLINE_UPLOAD_BYTES + 1]);
+        let err = decode_upload_bytes_b64(&over_one).unwrap_err();
+        assert!(err.contains("32 MiB"));
+        assert!(err.contains("Dual-Pane"));
+
+        let oversized_raw = "A".repeat(MAX_INLINE_UPLOAD_B64_LEN + 4);
+        let err_raw = decode_upload_bytes_b64(&oversized_raw).unwrap_err();
+        assert!(err_raw.contains("32 MiB"));
+
+        assert!(decode_upload_bytes_b64("not-valid-base64!!!").is_err());
+    }
+
+    #[test]
+    fn download_target_resolver_blocks_traversal_and_falls_back_to_downloads_dir() {
+        let defaults = local_default_dirs();
+        let resolved = resolve_download_target(None, "/var/log/syslog.gz").unwrap();
+        assert_eq!(
+            resolved,
+            PathBuf::from(&defaults.downloads_dir).join("syslog.gz")
+        );
+
+        let custom_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let resolved_custom =
+            resolve_download_target(Some(custom_dir.clone()), "/etc/hosts").unwrap();
+        assert_eq!(resolved_custom, PathBuf::from(&custom_dir).join("hosts"));
+
+        assert!(resolve_download_target(Some(custom_dir), "../evil.sh").is_err());
+    }
+
+    #[test]
+    fn progress_throttle_emits_first_and_respects_interval() {
+        let mut throttle = ProgressThrottle::new(Duration::from_millis(60));
+        let t0 = Instant::now();
+        assert!(throttle.should_emit(t0));
+        assert!(!throttle.should_emit(t0 + Duration::from_millis(20)));
+        assert!(!throttle.should_emit(t0 + Duration::from_millis(59)));
+        assert!(throttle.should_emit(t0 + Duration::from_millis(60)));
+        assert!(!throttle.should_emit(t0 + Duration::from_millis(80)));
     }
 }

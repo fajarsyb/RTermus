@@ -72,7 +72,27 @@ export interface SftpEntry {
   type: "dir" | "file";
   size: string;
   perms: string;
+  mode?: number;
   content?: string;
+}
+
+export interface LocalEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface TransferItem {
+  transferId: string;
+  tabId: string;
+  protocol: "sftp" | "ftp";
+  direction: "upload" | "download";
+  filename: string;
+  bytesTransferred: number;
+  totalBytes: number;
+  status: "active" | "completed" | "cancelled" | "error";
+  error?: string;
 }
 
 export interface TunnelRule {
