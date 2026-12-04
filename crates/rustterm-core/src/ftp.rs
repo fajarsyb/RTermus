@@ -3,7 +3,10 @@
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -12,7 +15,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use zeroize::Zeroize;
 
-use crate::sftp::RemoteEntry;
+use crate::sftp::{join_remote_path, RemoteEntry, TransferProgress};
 
 trait FtpStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> FtpStream for T {}
@@ -25,6 +28,7 @@ type DataConnector = Box<
 >;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
+const CHUNK_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum FtpError {
@@ -42,6 +46,8 @@ pub enum FtpError {
     Io(#[from] std::io::Error),
     #[error("FTP operation timed out")]
     Timeout,
+    #[error("FTP transfer cancelled by user")]
+    Cancelled,
 }
 
 #[derive(Clone)]
@@ -160,6 +166,95 @@ impl FtpInner {
 
         (self.open_data)(port).await
     }
+
+    async fn pwd(&mut self) -> Result<String, FtpError> {
+        let (code, msg) = self.send_command("PWD").await?;
+        if code != 257 {
+            return Err(FtpError::ServerError { code, message: msg });
+        }
+        Ok(parse_pwd_reply(&msg))
+    }
+
+    async fn cwd_only(&mut self, path: &str) -> Result<(), FtpError> {
+        if path != "." && !path.is_empty() {
+            let (code, msg) = self.send_command(&format!("CWD {path}")).await?;
+            if code != 250 {
+                return Err(FtpError::ServerError { code, message: msg });
+            }
+        }
+        Ok(())
+    }
+
+    async fn open_transfer(&mut self, verb: &str, arg: Option<&str>) -> Result<BoxedStream, FtpError> {
+        let data = self.open_passive_data().await?;
+        let cmd = match arg {
+            Some(a) => format!("{verb} {a}"),
+            None => verb.to_string(),
+        };
+        let (code, msg) = self.send_command(&cmd).await?;
+        if code != 150 && code != 125 {
+            return Err(FtpError::ServerError { code, message: msg });
+        }
+        Ok(data)
+    }
+
+    async fn finish_transfer(&mut self) -> Result<(), FtpError> {
+        let (done_code, done_msg) = self.read_response().await?;
+        if done_code != 226 && done_code != 250 {
+            return Err(FtpError::ServerError {
+                code: done_code,
+                message: done_msg,
+            });
+        }
+        Ok(())
+    }
+
+    async fn list_dir(&mut self, path: &str) -> Result<Vec<RemoteEntry>, FtpError> {
+        self.cwd_only(path).await?;
+        let mut data = self.open_transfer("LIST", None).await?;
+        let mut raw = Vec::new();
+        tokio::time::timeout(self.timeout, data.read_to_end(&mut raw))
+            .await
+            .map_err(|_| FtpError::Timeout)??;
+        drop(data);
+        self.finish_transfer().await?;
+
+        let listing = String::from_utf8_lossy(&raw);
+        let mut entries: Vec<RemoteEntry> = listing
+            .lines()
+            .filter_map(parse_ftp_list_line)
+            .collect();
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        Ok(entries)
+    }
+
+    async fn delete_dir(&mut self, path: &str) -> Result<(), FtpError> {
+        let (code, msg) = self.send_command(&format!("RMD {path}")).await?;
+        if code != 250 {
+            return Err(FtpError::ServerError { code, message: msg });
+        }
+        Ok(())
+    }
+
+    async fn delete_file(&mut self, path: &str) -> Result<(), FtpError> {
+        let (code, msg) = self.send_command(&format!("DELE {path}")).await?;
+        if code != 250 {
+            return Err(FtpError::ServerError { code, message: msg });
+        }
+        Ok(())
+    }
+
+    async fn query_size(&mut self, remote_path: &str) -> Result<Option<u64>, FtpError> {
+        let (code, msg) = self.send_command(&format!("SIZE {remote_path}")).await?;
+        match code {
+            213 => Ok(msg
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())),
+            500 | 502 | 504 | 550 => Ok(None),
+            _ => Err(FtpError::ServerError { code, message: msg }),
+        }
+    }
 }
 
 pub struct FtpClient {
@@ -255,64 +350,23 @@ impl FtpClient {
 
     pub async fn pwd(&self) -> Result<String, FtpError> {
         let mut inner = self.inner.lock().await;
-        let (code, msg) = inner.send_command("PWD").await?;
-        if code != 257 {
-            return Err(FtpError::ServerError { code, message: msg });
-        }
-        Ok(parse_pwd_reply(&msg))
+        inner.pwd().await
     }
 
     pub async fn cwd(&self, path: &str) -> Result<String, FtpError> {
         sanitize_ftp_arg("path", path)?;
         let mut inner = self.inner.lock().await;
-        if path != "." && !path.is_empty() {
-            let (code, msg) = inner.send_command(&format!("CWD {path}")).await?;
-            if code != 250 {
-                return Err(FtpError::ServerError { code, message: msg });
-            }
-        }
-        let (code, msg) = inner.send_command("PWD").await?;
-        if code == 257 {
-            Ok(parse_pwd_reply(&msg))
-        } else {
-            Ok(path.to_string())
+        inner.cwd_only(path).await?;
+        match inner.pwd().await {
+            Ok(p) => Ok(p),
+            Err(_) => Ok(path.to_string()),
         }
     }
 
     pub async fn list_dir(&self, path: &str) -> Result<Vec<RemoteEntry>, FtpError> {
         sanitize_ftp_arg("path", path)?;
         let mut inner = self.inner.lock().await;
-        if !path.is_empty() && path != "." {
-            let (code, msg) = inner.send_command(&format!("CWD {path}")).await?;
-            if code != 250 {
-                return Err(FtpError::ServerError { code, message: msg });
-            }
-        }
-        let mut data = inner.open_passive_data().await?;
-        let (code, msg) = inner.send_command("LIST").await?;
-        if code != 150 && code != 125 {
-            return Err(FtpError::ServerError { code, message: msg });
-        }
-        let mut raw = Vec::new();
-        tokio::time::timeout(inner.timeout, data.read_to_end(&mut raw))
-            .await
-            .map_err(|_| FtpError::Timeout)??;
-        drop(data);
-        let (done_code, done_msg) = inner.read_response().await?;
-        if done_code != 226 && done_code != 250 {
-            return Err(FtpError::ServerError {
-                code: done_code,
-                message: done_msg,
-            });
-        }
-
-        let listing = String::from_utf8_lossy(&raw);
-        let mut entries: Vec<RemoteEntry> = listing
-            .lines()
-            .filter_map(parse_ftp_list_line)
-            .collect();
-        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-        Ok(entries)
+        inner.list_dir(path).await
     }
 
     pub async fn mkdir(&self, path: &str) -> Result<(), FtpError> {
@@ -328,9 +382,47 @@ impl FtpClient {
     pub async fn delete_dir(&self, path: &str) -> Result<(), FtpError> {
         sanitize_ftp_arg("path", path)?;
         let mut inner = self.inner.lock().await;
-        let (code, msg) = inner.send_command(&format!("RMD {path}")).await?;
-        if code != 250 {
-            return Err(FtpError::ServerError { code, message: msg });
+        inner.delete_dir(path).await
+    }
+
+    /// Recursively deletes a remote directory and all its descendants bottom-up.
+    pub async fn delete_dir_recursive(&self, path: &str) -> Result<(), FtpError> {
+        sanitize_ftp_arg("path", path)?;
+        let mut inner = self.inner.lock().await;
+        let original_cwd = inner.pwd().await.ok();
+        let root_path = if path.starts_with('/') {
+            path.to_string()
+        } else if let Some(ref base) = original_cwd {
+            join_remote_path(base, path)
+        } else {
+            path.to_string()
+        };
+
+        let mut stack = vec![(root_path, false)];
+        while let Some((dir_path, expanded)) = stack.pop() {
+            if expanded {
+                let prefix = format!("{}/", dir_path.trim_end_matches('/'));
+                let safe_cwd = original_cwd
+                    .as_deref()
+                    .filter(|orig| *orig != dir_path && !orig.starts_with(&prefix))
+                    .unwrap_or("/");
+                let _ = inner.cwd_only(safe_cwd).await;
+                inner.delete_dir(&dir_path).await?;
+                continue;
+            }
+            stack.push((dir_path.clone(), true));
+            let entries = inner.list_dir(&dir_path).await?;
+            for entry in entries {
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                let child_path = join_remote_path(&dir_path, &entry.name);
+                if entry.is_dir {
+                    stack.push((child_path, false));
+                } else {
+                    inner.delete_file(&child_path).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -338,8 +430,26 @@ impl FtpClient {
     pub async fn delete_file(&self, path: &str) -> Result<(), FtpError> {
         sanitize_ftp_arg("path", path)?;
         let mut inner = self.inner.lock().await;
-        let (code, msg) = inner.send_command(&format!("DELE {path}")).await?;
-        if code != 250 {
+        inner.delete_file(path).await
+    }
+
+    /// Queries the byte length of a remote file via RFC 3659 `SIZE`.
+    pub async fn size(&self, remote_path: &str) -> Result<Option<u64>, FtpError> {
+        sanitize_ftp_arg("remote_path", remote_path)?;
+        let mut inner = self.inner.lock().await;
+        let _ = inner.send_command("TYPE I").await;
+        inner.query_size(remote_path).await
+    }
+
+    /// Changes remote file permissions via `SITE CHMOD`.
+    pub async fn chmod(&self, remote_path: &str, mode: u32) -> Result<(), FtpError> {
+        sanitize_ftp_arg("remote_path", remote_path)?;
+        let mut inner = self.inner.lock().await;
+        let octal = mode & 0o7777;
+        let (code, msg) = inner
+            .send_command(&format!("SITE CHMOD {octal:03o} {remote_path}"))
+            .await?;
+        if code != 200 && code != 250 {
             return Err(FtpError::ServerError { code, message: msg });
         }
         Ok(())
@@ -367,48 +477,188 @@ impl FtpClient {
         sanitize_ftp_arg("remote_path", remote_path)?;
         let mut inner = self.inner.lock().await;
         let _ = inner.send_command("TYPE I").await;
-        let mut data = inner.open_passive_data().await?;
-        let (code, msg) = inner.send_command(&format!("RETR {remote_path}")).await?;
-        if code != 150 && code != 125 {
-            return Err(FtpError::ServerError { code, message: msg });
-        }
+        let mut data = inner.open_transfer("RETR", Some(remote_path)).await?;
         let mut raw = Vec::new();
         tokio::time::timeout(inner.timeout, data.read_to_end(&mut raw))
             .await
             .map_err(|_| FtpError::Timeout)??;
         drop(data);
-        let (done_code, done_msg) = inner.read_response().await?;
-        if done_code != 226 && done_code != 250 {
-            return Err(FtpError::ServerError {
-                code: done_code,
-                message: done_msg,
-            });
-        }
+        inner.finish_transfer().await?;
         Ok(String::from_utf8_lossy(&raw).into_owned())
     }
 
     pub async fn write_text(&self, remote_path: &str, content: &str) -> Result<(), FtpError> {
+        self.upload_bytes(remote_path, content.as_bytes()).await?;
+        Ok(())
+    }
+
+    /// Uploads raw bytes directly to a remote file in binary (`TYPE I`) mode.
+    pub async fn upload_bytes(&self, remote_path: &str, data: &[u8]) -> Result<u64, FtpError> {
         sanitize_ftp_arg("remote_path", remote_path)?;
         let mut inner = self.inner.lock().await;
         let _ = inner.send_command("TYPE I").await;
-        let mut data = inner.open_passive_data().await?;
-        let (code, msg) = inner.send_command(&format!("STOR {remote_path}")).await?;
-        if code != 150 && code != 125 {
-            return Err(FtpError::ServerError { code, message: msg });
+        let mut data_conn = inner.open_transfer("STOR", Some(remote_path)).await?;
+        for chunk in data.chunks(CHUNK_SIZE) {
+            tokio::time::timeout(inner.timeout, data_conn.write_all(chunk))
+                .await
+                .map_err(|_| FtpError::Timeout)??;
         }
-        tokio::time::timeout(inner.timeout, data.write_all(content.as_bytes()))
-            .await
-            .map_err(|_| FtpError::Timeout)??;
-        let _ = data.shutdown().await;
-        drop(data);
-        let (done_code, done_msg) = inner.read_response().await?;
-        if done_code != 226 && done_code != 250 {
-            return Err(FtpError::ServerError {
-                code: done_code,
-                message: done_msg,
+        let _ = data_conn.shutdown().await;
+        drop(data_conn);
+        inner.finish_transfer().await?;
+        Ok(data.len() as u64)
+    }
+
+    /// Streams a local file to a remote FTP path in 64KB binary chunks with cancellation & progress.
+    pub async fn upload_file<F>(
+        &self,
+        transfer_id: &str,
+        local_path: &Path,
+        remote_path: &str,
+        cancel: Arc<AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<u64, FtpError>
+    where
+        F: FnMut(TransferProgress),
+    {
+        sanitize_ftp_arg("remote_path", remote_path)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FtpError::Cancelled);
+        }
+        let mut src = tokio::fs::File::open(local_path).await?;
+        let total_bytes = src.metadata().await?.len();
+        let filename = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| remote_path.to_string());
+
+        let mut inner = self.inner.lock().await;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FtpError::Cancelled);
+        }
+        let _ = inner.send_command("TYPE I").await;
+        let mut data_conn = inner.open_transfer("STOR", Some(remote_path)).await?;
+
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut transferred = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = data_conn.shutdown().await;
+                drop(data_conn);
+                let _ = inner.read_response().await;
+                return Err(FtpError::Cancelled);
+            }
+            let n = src.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            tokio::time::timeout(inner.timeout, data_conn.write_all(&buf[..n]))
+                .await
+                .map_err(|_| FtpError::Timeout)??;
+            transferred += n as u64;
+            on_progress(TransferProgress {
+                transfer_id: transfer_id.to_string(),
+                filename: filename.clone(),
+                bytes_transferred: transferred,
+                total_bytes,
+                done: false,
             });
         }
-        Ok(())
+        let _ = data_conn.shutdown().await;
+        drop(data_conn);
+        inner.finish_transfer().await?;
+        on_progress(TransferProgress {
+            transfer_id: transfer_id.to_string(),
+            filename,
+            bytes_transferred: transferred,
+            total_bytes,
+            done: true,
+        });
+        Ok(transferred)
+    }
+
+    /// Streams a remote FTP file to `local_path` in binary mode, cleaning up partial files on cancel.
+    pub async fn download_file<F>(
+        &self,
+        transfer_id: &str,
+        remote_path: &str,
+        local_path: &Path,
+        cancel: Arc<AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<u64, FtpError>
+    where
+        F: FnMut(TransferProgress),
+    {
+        sanitize_ftp_arg("remote_path", remote_path)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FtpError::Cancelled);
+        }
+        let mut inner = self.inner.lock().await;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FtpError::Cancelled);
+        }
+        let _ = inner.send_command("TYPE I").await;
+        let queried_total = inner.query_size(remote_path).await?.unwrap_or(0);
+        let mut data_conn = inner.open_transfer("RETR", Some(remote_path)).await?;
+
+        let mut dst = match tokio::fs::File::create(local_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                drop(data_conn);
+                let _ = inner.read_response().await;
+                return Err(FtpError::Io(e));
+            }
+        };
+
+        let filename = remote_path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(remote_path)
+            .to_string();
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut transferred = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                drop(dst);
+                let _ = tokio::fs::remove_file(local_path).await;
+                drop(data_conn);
+                let _ = inner.read_response().await;
+                return Err(FtpError::Cancelled);
+            }
+            let n = tokio::time::timeout(inner.timeout, data_conn.read(&mut buf))
+                .await
+                .map_err(|_| FtpError::Timeout)??;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).await?;
+            transferred += n as u64;
+            on_progress(TransferProgress {
+                transfer_id: transfer_id.to_string(),
+                filename: filename.clone(),
+                bytes_transferred: transferred,
+                total_bytes: queried_total,
+                done: false,
+            });
+        }
+        dst.flush().await?;
+        drop(dst);
+        drop(data_conn);
+        inner.finish_transfer().await?;
+        let total_bytes = if queried_total == 0 {
+            transferred
+        } else {
+            queried_total
+        };
+        on_progress(TransferProgress {
+            transfer_id: transfer_id.to_string(),
+            filename,
+            bytes_transferred: transferred,
+            total_bytes,
+            done: true,
+        });
+        Ok(transferred)
     }
 
     pub async fn raw_command(&self, command: &str) -> Result<(u16, String), FtpError> {
@@ -774,6 +1024,430 @@ mod tests {
         client.delete_dir("configs").await.unwrap();
         client.quit().await;
 
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ftp_streams_binary_multichunk_and_zero_byte_files_cancels_and_deletes_recursively() {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (client_ctrl, server_ctrl) = tokio::io::duplex(8192);
+        let data_table: Arc<std::sync::Mutex<HashMap<u16, tokio::io::DuplexStream>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let server_data_table = Arc::clone(&data_table);
+        let chmod_log: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_chmod_log = Arc::clone(&chmod_log);
+
+        let server = tokio::spawn(async move {
+            let (rh, mut wh) = tokio::io::split(server_ctrl);
+            let mut reader = BufReader::new(rh);
+            let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut dirs: BTreeSet<String> = BTreeSet::from(["/".to_string()]);
+            let mut cwd = "/".to_string();
+            let mut next_port: u16 = 42000;
+            let mut pending_server_data: Option<tokio::io::DuplexStream> = None;
+
+            let resolve = |cwd: &str, arg: &str| -> String {
+                if arg.is_empty() || arg == "." {
+                    cwd.to_string()
+                } else if arg.starts_with('/') {
+                    let parts: Vec<&str> = arg.split('/').filter(|s| !s.is_empty()).collect();
+                    if parts.is_empty() {
+                        "/".to_string()
+                    } else {
+                        format!("/{}", parts.join("/"))
+                    }
+                } else if cwd == "/" {
+                    format!("/{}", arg.trim_start_matches('/'))
+                } else {
+                    format!("{}/{}", cwd.trim_end_matches('/'), arg)
+                }
+            };
+
+            wh.write_all(b"220 Ready\r\n").await.unwrap();
+
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let cmd_line = line.trim_end_matches(&['\r', '\n'][..]);
+                let mut parts = cmd_line.splitn(2, ' ');
+                let verb = parts.next().unwrap_or("").to_uppercase();
+                let arg = parts.next().unwrap_or("").to_string();
+
+                match verb.as_str() {
+                    "USER" => wh.write_all(b"331 Password required\r\n").await.unwrap(),
+                    "PASS" => wh.write_all(b"230 Login OK\r\n").await.unwrap(),
+                    "TYPE" => wh.write_all(b"200 Type set\r\n").await.unwrap(),
+                    "PWD" => {
+                        let r = format!("257 \"{cwd}\" is current directory\r\n");
+                        wh.write_all(r.as_bytes()).await.unwrap();
+                    }
+                    "CWD" => {
+                        let target = resolve(&cwd, arg.trim());
+                        if dirs.contains(&target) {
+                            cwd = target;
+                            wh.write_all(b"250 CWD successful\r\n").await.unwrap();
+                        } else {
+                            wh.write_all(b"550 Directory not found\r\n").await.unwrap();
+                        }
+                    }
+                    "EPSV" => {
+                        let dp = next_port;
+                        next_port += 1;
+                        let (c_data, s_data) = tokio::io::duplex(8192);
+                        server_data_table.lock().unwrap().insert(dp, c_data);
+                        pending_server_data = Some(s_data);
+                        let r = format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
+                        wh.write_all(r.as_bytes()).await.unwrap();
+                    }
+                    "LIST" => {
+                        let mut ds = pending_server_data.take().unwrap();
+                        wh.write_all(b"150 Opening data connection\r\n").await.unwrap();
+                        let prefix = if cwd == "/" {
+                            "/".to_string()
+                        } else {
+                            format!("{cwd}/")
+                        };
+                        let mut body = String::from(
+                            "drwxr-xr-x 2 root root 4096 Dec 04 12:00 .\r\n\
+                             drwxr-xr-x 2 root root 4096 Dec 04 12:00 ..\r\n",
+                        );
+                        for d in &dirs {
+                            if let Some(rest) = d.strip_prefix(&prefix) {
+                                if !rest.is_empty() && !rest.contains('/') {
+                                    body.push_str(&format!(
+                                        "drwxr-xr-x 2 root root 4096 Dec 04 12:00 {rest}\r\n"
+                                    ));
+                                }
+                            }
+                        }
+                        for (k, v) in &files {
+                            if let Some(rest) = k.strip_prefix(&prefix) {
+                                if !rest.is_empty() && !rest.contains('/') {
+                                    body.push_str(&format!(
+                                        "-rw-r--r-- 1 root root {} Dec 04 12:00 {rest}\r\n",
+                                        v.len()
+                                    ));
+                                }
+                            }
+                        }
+                        ds.write_all(body.as_bytes()).await.unwrap();
+                        ds.shutdown().await.unwrap();
+                        drop(ds);
+                        wh.write_all(b"226 Transfer complete\r\n").await.unwrap();
+                    }
+                    "MKD" => {
+                        let target = resolve(&cwd, arg.trim());
+                        dirs.insert(target);
+                        wh.write_all(b"257 Directory created\r\n").await.unwrap();
+                    }
+                    "RMD" => {
+                        let target = resolve(&cwd, arg.trim());
+                        let prefix = format!("{}/", target.trim_end_matches('/'));
+                        let has_children = dirs.iter().any(|d| d.starts_with(&prefix))
+                            || files.keys().any(|f| f.starts_with(&prefix));
+                        if target == cwd || has_children {
+                            wh.write_all(b"550 Directory not empty or busy\r\n")
+                                .await
+                                .unwrap();
+                        } else if dirs.remove(&target) {
+                            wh.write_all(b"250 Directory removed\r\n").await.unwrap();
+                        } else {
+                            wh.write_all(b"550 Directory not found\r\n").await.unwrap();
+                        }
+                    }
+                    "DELE" => {
+                        let target = resolve(&cwd, arg.trim());
+                        if files.remove(&target).is_some() {
+                            wh.write_all(b"250 Deleted\r\n").await.unwrap();
+                        } else {
+                            wh.write_all(b"550 File not found\r\n").await.unwrap();
+                        }
+                    }
+                    "SIZE" => {
+                        let target = resolve(&cwd, arg.trim());
+                        if let Some(val) = files.get(&target) {
+                            let r = format!("213 {}\r\n", val.len());
+                            wh.write_all(r.as_bytes()).await.unwrap();
+                        } else {
+                            wh.write_all(b"550 Not found\r\n").await.unwrap();
+                        }
+                    }
+                    "SITE" => {
+                        let mut site_parts = arg.splitn(3, ' ');
+                        let sub = site_parts.next().unwrap_or("").to_uppercase();
+                        let mode_str = site_parts.next().unwrap_or("");
+                        let path_arg = site_parts.next().unwrap_or("");
+                        if sub == "CHMOD" && !mode_str.is_empty() && !path_arg.is_empty() {
+                            server_chmod_log
+                                .lock()
+                                .unwrap()
+                                .push((mode_str.to_string(), path_arg.to_string()));
+                            wh.write_all(b"200 SITE CHMOD ok\r\n").await.unwrap();
+                        } else {
+                            wh.write_all(b"500 Syntax error\r\n").await.unwrap();
+                        }
+                    }
+                    "STOR" => {
+                        let mut ds = pending_server_data.take().unwrap();
+                        let target = resolve(&cwd, arg.trim());
+                        wh.write_all(b"150 Ready to receive\r\n").await.unwrap();
+                        let mut buf = Vec::new();
+                        ds.read_to_end(&mut buf).await.unwrap();
+                        files.insert(target, buf);
+                        wh.write_all(b"226 Upload complete\r\n").await.unwrap();
+                    }
+                    "RETR" => {
+                        let mut ds = pending_server_data.take().unwrap();
+                        let target = resolve(&cwd, arg.trim());
+                        if let Some(val) = files.get(&target) {
+                            wh.write_all(b"150 Sending file\r\n").await.unwrap();
+                            let write_res = ds.write_all(val).await;
+                            let _ = ds.shutdown().await;
+                            drop(ds);
+                            if write_res.is_ok() {
+                                wh.write_all(b"226 Download complete\r\n").await.unwrap();
+                            } else {
+                                wh.write_all(b"426 Transfer aborted\r\n").await.unwrap();
+                            }
+                        } else {
+                            drop(ds);
+                            wh.write_all(b"550 Not found\r\n").await.unwrap();
+                        }
+                    }
+                    "QUIT" => {
+                        wh.write_all(b"221 Goodbye\r\n").await.unwrap();
+                        break;
+                    }
+                    _ => wh.write_all(b"502 Not implemented\r\n").await.unwrap(),
+                }
+            }
+        });
+
+        let client_data_table = Arc::clone(&data_table);
+        let connector: DataConnector = Box::new(move |port: u16| {
+            let tbl = Arc::clone(&client_data_table);
+            Box::pin(async move {
+                let ds = tbl
+                    .lock()
+                    .unwrap()
+                    .remove(&port)
+                    .ok_or_else(|| FtpError::ConnectFailed(format!("missing duplex port {port}")))?;
+                Ok(Box::new(ds) as BoxedStream)
+            })
+        });
+
+        let client = FtpClient::connect_over_transport(
+            Box::new(client_ctrl),
+            connector,
+            "admin",
+            "secret123",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. 140KB binary payload with 0x00, 0xFF, \r\n round-trips bit-for-bit
+        let payload: Vec<u8> = (0..(140 * 1024))
+            .map(|i| match i % 5 {
+                0 => 0x00,
+                1 => 0xFF,
+                2 => b'\r',
+                3 => b'\n',
+                _ => (i % 251) as u8,
+            })
+            .collect();
+        let src_bin = tmp.path().join("firmware 140k.bin");
+        std::fs::write(&src_bin, &payload).unwrap();
+
+        let mut up_events = Vec::new();
+        let uploaded = client
+            .upload_file(
+                "up-140k",
+                &src_bin,
+                "/firmware 140k.bin",
+                Arc::new(AtomicBool::new(false)),
+                |p| up_events.push(p),
+            )
+            .await
+            .unwrap();
+        assert_eq!(uploaded, payload.len() as u64);
+        assert!(up_events.len() >= 3);
+        assert!(up_events.last().unwrap().done);
+        assert_eq!(up_events.last().unwrap().bytes_transferred, payload.len() as u64);
+        assert_eq!(
+            client.size("/firmware 140k.bin").await.unwrap(),
+            Some(payload.len() as u64)
+        );
+
+        let dst_bin = tmp.path().join("downloaded 140k.bin");
+        let mut dl_events = Vec::new();
+        let downloaded = client
+            .download_file(
+                "dl-140k",
+                "/firmware 140k.bin",
+                &dst_bin,
+                Arc::new(AtomicBool::new(false)),
+                |p| dl_events.push(p),
+            )
+            .await
+            .unwrap();
+        assert_eq!(downloaded, payload.len() as u64);
+        assert!(dl_events.last().unwrap().done);
+        assert_eq!(dl_events.last().unwrap().total_bytes, payload.len() as u64);
+        assert_eq!(std::fs::read(&dst_bin).unwrap(), payload);
+
+        // 2. 0-byte file succeeds with total_bytes == 0 and done == true
+        let empty_src = tmp.path().join("zero.bin");
+        std::fs::write(&empty_src, b"").unwrap();
+        let mut zero_up = Vec::new();
+        let z_up = client
+            .upload_file(
+                "up-zero",
+                &empty_src,
+                "/zero.bin",
+                Arc::new(AtomicBool::new(false)),
+                |p| zero_up.push(p),
+            )
+            .await
+            .unwrap();
+        assert_eq!(z_up, 0);
+        assert_eq!(zero_up.len(), 1);
+        assert_eq!(zero_up[0].total_bytes, 0);
+        assert_eq!(zero_up[0].bytes_transferred, 0);
+        assert!(zero_up[0].done);
+
+        let empty_dst = tmp.path().join("zero_dl.bin");
+        let mut zero_dl = Vec::new();
+        let z_dl = client
+            .download_file(
+                "dl-zero",
+                "/zero.bin",
+                &empty_dst,
+                Arc::new(AtomicBool::new(false)),
+                |p| zero_dl.push(p),
+            )
+            .await
+            .unwrap();
+        assert_eq!(z_dl, 0);
+        assert_eq!(zero_dl.len(), 1);
+        assert_eq!(zero_dl[0].total_bytes, 0);
+        assert!(zero_dl[0].done);
+        assert_eq!(std::fs::read(&empty_dst).unwrap(), b"");
+
+        // 3. Pre-cancelled and mid-transfer cancel leave no partial local file
+        let pre_cancel_dst = tmp.path().join("pre_cancel.bin");
+        let pre_res = client
+            .download_file(
+                "dl-pre-cancel",
+                "/firmware 140k.bin",
+                &pre_cancel_dst,
+                Arc::new(AtomicBool::new(true)),
+                |_| {},
+            )
+            .await;
+        assert!(matches!(pre_res, Err(FtpError::Cancelled)));
+        assert!(!pre_cancel_dst.exists());
+
+        let mid_cancel_dst = tmp.path().join("mid_cancel.bin");
+        let mid_cancel = Arc::new(AtomicBool::new(false));
+        let mid_flag = Arc::clone(&mid_cancel);
+        let mid_res = client
+            .download_file(
+                "dl-mid-cancel",
+                "/firmware 140k.bin",
+                &mid_cancel_dst,
+                mid_cancel,
+                move |_| {
+                    mid_flag.store(true, Ordering::Relaxed);
+                },
+            )
+            .await;
+        assert!(matches!(mid_res, Err(FtpError::Cancelled)));
+        assert!(!mid_cancel_dst.exists());
+
+        let mid_up_cancel = Arc::new(AtomicBool::new(false));
+        let mid_up_flag = Arc::clone(&mid_up_cancel);
+        let mid_up_res = client
+            .upload_file(
+                "up-mid-cancel",
+                &src_bin,
+                "/aborted_up.bin",
+                mid_up_cancel,
+                move |_| {
+                    mid_up_flag.store(true, Ordering::Relaxed);
+                },
+            )
+            .await;
+        assert!(matches!(mid_up_res, Err(FtpError::Cancelled)));
+
+        // 4. delete_dir_recursive removes child files & nested dirs before parent RMD (absolute & relative)
+        client.mkdir("/tree").await.unwrap();
+        client.mkdir("/tree/sub").await.unwrap();
+        assert_eq!(
+            client.upload_bytes("/tree/root.bin", b"abc").await.unwrap(),
+            3
+        );
+        assert_eq!(
+            client
+                .upload_bytes("/tree/sub/nested.bin", b"xyz")
+                .await
+                .unwrap(),
+            3
+        );
+        client.delete_dir_recursive("/tree").await.unwrap();
+        let root_entries = client.list_dir("/").await.unwrap();
+        assert!(!root_entries.iter().any(|e| e.name == "tree"));
+
+        client.mkdir("/work").await.unwrap();
+        client.cwd("/work").await.unwrap();
+        client.mkdir("rel_tree").await.unwrap();
+        client.mkdir("rel_tree/inner").await.unwrap();
+        client
+            .upload_bytes("rel_tree/inner/data.bin", b"123")
+            .await
+            .unwrap();
+        client.delete_dir_recursive("rel_tree").await.unwrap();
+        assert_eq!(client.pwd().await.unwrap(), "/work");
+        let work_entries = client.list_dir("/work").await.unwrap();
+        assert!(!work_entries.iter().any(|e| e.name == "rel_tree"));
+
+        // 5. chmod sends `SITE CHMOD 755 <path>` and rejects CR/LF/NUL injection across methods
+        client.chmod("/firmware 140k.bin", 0o755).await.unwrap();
+        assert_eq!(
+            chmod_log.lock().unwrap().as_slice(),
+            &[("755".to_string(), "/firmware 140k.bin".to_string())]
+        );
+        assert!(matches!(
+            client.chmod("/bad\r\nSITE HACK", 0o755).await,
+            Err(FtpError::InvalidParam(_))
+        ));
+        assert!(matches!(
+            client.chmod("/bad\0file", 0o755).await,
+            Err(FtpError::InvalidParam(_))
+        ));
+        assert!(matches!(
+            client.size("/bad\nfile").await,
+            Err(FtpError::InvalidParam(_))
+        ));
+        assert!(matches!(
+            client.upload_bytes("/bad\rfile", b"x").await,
+            Err(FtpError::InvalidParam(_))
+        ));
+        assert!(matches!(
+            client.delete_dir_recursive("/bad\0dir").await,
+            Err(FtpError::InvalidParam(_))
+        ));
+
+        client.quit().await;
         server.await.unwrap();
     }
 }

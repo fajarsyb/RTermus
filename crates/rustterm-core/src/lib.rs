@@ -6,6 +6,7 @@ pub mod daemons;
 pub mod ftp;
 pub mod highlighter;
 pub mod known_hosts;
+pub mod local_fs;
 pub mod logger;
 pub mod macros;
 pub mod manager;

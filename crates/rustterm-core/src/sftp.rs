@@ -134,6 +134,31 @@ impl SftpClient {
             .map_err(|e| SftpError::Protocol(e.to_string()))
     }
 
+    /// Recursively deletes a directory and all its descendants bottom-up.
+    pub async fn delete_dir_recursive(&self, path: &str) -> Result<(), SftpError> {
+        let mut stack = vec![(path.to_string(), false)];
+        while let Some((dir_path, expanded)) = stack.pop() {
+            if expanded {
+                self.delete_dir(&dir_path).await?;
+                continue;
+            }
+            stack.push((dir_path.clone(), true));
+            let entries = self.list_dir(&dir_path).await?;
+            for entry in entries {
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                let child_path = join_remote_path(&dir_path, &entry.name);
+                if entry.is_dir {
+                    stack.push((child_path, false));
+                } else {
+                    self.delete_file(&child_path).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn chmod(&self, path: &str, mode: u32) -> Result<(), SftpError> {
         let attrs = FileAttributes {
             permissions: Some(mode),
@@ -157,10 +182,29 @@ impl SftpClient {
 
     /// Writes updated text content back to the remote file on save (FR-205).
     pub async fn write_text(&self, remote_path: &str, content: &str) -> Result<(), SftpError> {
-        self.session
-            .write(remote_path, content.as_bytes())
+        self.upload_bytes(remote_path, content.as_bytes()).await?;
+        Ok(())
+    }
+
+    /// Uploads raw bytes directly to a remote file, creating or truncating it.
+    pub async fn upload_bytes(&self, remote_path: &str, data: &[u8]) -> Result<u64, SftpError> {
+        let mut dst = self
+            .session
+            .create(remote_path)
             .await
-            .map_err(|e| SftpError::Protocol(e.to_string()))
+            .map_err(|e| SftpError::Protocol(e.to_string()))?;
+        if !data.is_empty() {
+            dst.write_all(data)
+                .await
+                .map_err(|e| SftpError::Protocol(e.to_string()))?;
+        }
+        dst.flush()
+            .await
+            .map_err(|e| SftpError::Protocol(e.to_string()))?;
+        dst.shutdown()
+            .await
+            .map_err(|e| SftpError::Protocol(e.to_string()))?;
+        Ok(data.len() as u64)
     }
 
     /// Chunked, cancellable file upload with progress reporting (FR-203).
@@ -175,6 +219,9 @@ impl SftpClient {
     where
         F: FnMut(TransferProgress),
     {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SftpError::Cancelled);
+        }
         let mut src = tokio::fs::File::open(local_path).await?;
         let total_bytes = src.metadata().await?.len();
         let filename = local_path
@@ -213,6 +260,9 @@ impl SftpClient {
         dst.flush()
             .await
             .map_err(|e| SftpError::Protocol(e.to_string()))?;
+        dst.shutdown()
+            .await
+            .map_err(|e| SftpError::Protocol(e.to_string()))?;
         on_progress(TransferProgress {
             transfer_id: transfer_id.to_string(),
             filename,
@@ -235,6 +285,9 @@ impl SftpClient {
     where
         F: FnMut(TransferProgress),
     {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SftpError::Cancelled);
+        }
         let meta = self
             .session
             .metadata(remote_path)
@@ -258,6 +311,8 @@ impl SftpClient {
         let mut transferred = 0u64;
         loop {
             if cancel.load(Ordering::Relaxed) {
+                drop(dst);
+                let _ = tokio::fs::remove_file(local_path).await;
                 return Err(SftpError::Cancelled);
             }
             let n = src
@@ -286,6 +341,25 @@ impl SftpClient {
             done: true,
         });
         Ok(transferred)
+    }
+}
+
+/// Joins a remote POSIX directory path and child name without duplicate slashes.
+pub fn join_remote_path(base: &str, child: &str) -> String {
+    let child_clean = child.trim_start_matches('/');
+    let trimmed_base = base.trim_end_matches('/');
+    if base.starts_with('/') && trimmed_base.is_empty() {
+        if child_clean.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{child_clean}")
+        }
+    } else if trimmed_base.is_empty() || trimmed_base == "." {
+        child_clean.to_string()
+    } else if child_clean.is_empty() {
+        trimmed_base.to_string()
+    } else {
+        format!("{trimmed_base}/{child_clean}")
     }
 }
 
@@ -368,5 +442,385 @@ mod tests {
         );
 
         assert_eq!(parse_osc7_cwd(b"plain terminal output without osc7"), None);
+    }
+
+    #[test]
+    fn joins_remote_paths_without_duplicate_slashes_and_preserves_spaces() {
+        assert_eq!(join_remote_path("/", "etc"), "/etc");
+        assert_eq!(join_remote_path("///", "etc"), "/etc");
+        assert_eq!(
+            join_remote_path("/var/log/", "app log.txt"),
+            "/var/log/app log.txt"
+        );
+        assert_eq!(
+            join_remote_path("/var/log", "/café ☕.log"),
+            "/var/log/café ☕.log"
+        );
+        assert_eq!(join_remote_path(".", "config.cfg"), "config.cfg");
+        assert_eq!(join_remote_path("", "config.cfg"), "config.cfg");
+    }
+
+    #[derive(Default)]
+    struct MockSftpFs {
+        dirs: std::collections::BTreeSet<String>,
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+        next_handle: u64,
+        open_files: std::collections::HashMap<String, (String, bool)>,
+        open_dirs: std::collections::HashMap<String, Option<Vec<russh_sftp::protocol::File>>>,
+    }
+
+    struct MockSftpServer {
+        fs: Arc<tokio::sync::Mutex<MockSftpFs>>,
+    }
+
+    impl MockSftpServer {
+        fn new() -> (Self, Arc<tokio::sync::Mutex<MockSftpFs>>) {
+            let mut root = MockSftpFs::default();
+            root.dirs.insert("/".to_string());
+            let fs = Arc::new(tokio::sync::Mutex::new(root));
+            (Self { fs: Arc::clone(&fs) }, fs)
+        }
+    }
+
+    impl russh_sftp::server::Handler for MockSftpServer {
+        type Error = russh_sftp::protocol::StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            russh_sftp::protocol::StatusCode::OpUnsupported
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: String,
+            pflags: russh_sftp::protocol::OpenFlags,
+            _attrs: FileAttributes,
+        ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+            let mut fs = self.fs.lock().await;
+            let write = pflags.contains(russh_sftp::protocol::OpenFlags::WRITE)
+                || pflags.contains(russh_sftp::protocol::OpenFlags::CREATE);
+            if write {
+                if pflags.contains(russh_sftp::protocol::OpenFlags::TRUNCATE)
+                    || !fs.files.contains_key(&filename)
+                {
+                    fs.files.insert(filename.clone(), Vec::new());
+                }
+            } else if !fs.files.contains_key(&filename) {
+                return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
+            }
+            fs.next_handle += 1;
+            let handle = format!("f{}", fs.next_handle);
+            fs.open_files.insert(handle.clone(), (filename, write));
+            Ok(russh_sftp::protocol::Handle { id, handle })
+        }
+
+        async fn close(
+            &mut self,
+            id: u32,
+            handle: String,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut fs = self.fs.lock().await;
+            fs.open_files.remove(&handle);
+            fs.open_dirs.remove(&handle);
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            })
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            handle: String,
+            offset: u64,
+            len: u32,
+        ) -> Result<russh_sftp::protocol::Data, Self::Error> {
+            let fs = self.fs.lock().await;
+            let (path, _) = fs
+                .open_files
+                .get(&handle)
+                .ok_or(russh_sftp::protocol::StatusCode::Failure)?;
+            let data = fs
+                .files
+                .get(path)
+                .ok_or(russh_sftp::protocol::StatusCode::NoSuchFile)?;
+            let start = offset as usize;
+            if start >= data.len() {
+                return Err(russh_sftp::protocol::StatusCode::Eof);
+            }
+            let end = usize::min(data.len(), start + len as usize);
+            Ok(russh_sftp::protocol::Data {
+                id,
+                data: data[start..end].to_vec(),
+            })
+        }
+
+        async fn write(
+            &mut self,
+            id: u32,
+            handle: String,
+            offset: u64,
+            data: Vec<u8>,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut fs = self.fs.lock().await;
+            let (path, _) = fs
+                .open_files
+                .get(&handle)
+                .cloned()
+                .ok_or(russh_sftp::protocol::StatusCode::Failure)?;
+            let buf = fs
+                .files
+                .get_mut(&path)
+                .ok_or(russh_sftp::protocol::StatusCode::NoSuchFile)?;
+            let start = offset as usize;
+            let end = start + data.len();
+            if buf.len() < end {
+                buf.resize(end, 0);
+            }
+            buf[start..end].copy_from_slice(&data);
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            })
+        }
+
+        async fn stat(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            let fs = self.fs.lock().await;
+            if fs.dirs.contains(&path) {
+                Ok(russh_sftp::protocol::Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        permissions: Some(0o040755),
+                        size: Some(0),
+                        ..Default::default()
+                    },
+                })
+            } else if let Some(data) = fs.files.get(&path) {
+                Ok(russh_sftp::protocol::Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        permissions: Some(0o100644),
+                        size: Some(data.len() as u64),
+                        ..Default::default()
+                    },
+                })
+            } else {
+                Err(russh_sftp::protocol::StatusCode::NoSuchFile)
+            }
+        }
+
+        async fn opendir(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+            let mut fs = self.fs.lock().await;
+            if !fs.dirs.contains(&path) {
+                return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
+            }
+            let prefix = if path == "/" {
+                "/".to_string()
+            } else {
+                format!("{}/", path.trim_end_matches('/'))
+            };
+            let mut entries = vec![
+                russh_sftp::protocol::File::new(
+                    ".",
+                    FileAttributes {
+                        permissions: Some(0o040755),
+                        ..Default::default()
+                    },
+                ),
+                russh_sftp::protocol::File::new(
+                    "..",
+                    FileAttributes {
+                        permissions: Some(0o040755),
+                        ..Default::default()
+                    },
+                ),
+            ];
+            for dir in &fs.dirs {
+                if let Some(rest) = dir.strip_prefix(&prefix) {
+                    if !rest.is_empty() && !rest.contains('/') {
+                        entries.push(russh_sftp::protocol::File::new(
+                            rest,
+                            FileAttributes {
+                                permissions: Some(0o040755),
+                                size: Some(0),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
+            }
+            for (file, data) in &fs.files {
+                if let Some(rest) = file.strip_prefix(&prefix) {
+                    if !rest.is_empty() && !rest.contains('/') {
+                        entries.push(russh_sftp::protocol::File::new(
+                            rest,
+                            FileAttributes {
+                                permissions: Some(0o100644),
+                                size: Some(data.len() as u64),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
+            }
+            fs.next_handle += 1;
+            let handle = format!("d{}", fs.next_handle);
+            fs.open_dirs.insert(handle.clone(), Some(entries));
+            Ok(russh_sftp::protocol::Handle { id, handle })
+        }
+
+        async fn readdir(
+            &mut self,
+            id: u32,
+            handle: String,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            let mut fs = self.fs.lock().await;
+            let slot = fs
+                .open_dirs
+                .get_mut(&handle)
+                .ok_or(russh_sftp::protocol::StatusCode::Failure)?;
+            match slot.take() {
+                Some(files) => Ok(russh_sftp::protocol::Name { id, files }),
+                None => Err(russh_sftp::protocol::StatusCode::Eof),
+            }
+        }
+
+        async fn mkdir(
+            &mut self,
+            id: u32,
+            path: String,
+            _attrs: FileAttributes,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut fs = self.fs.lock().await;
+            fs.dirs.insert(path);
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            })
+        }
+
+        async fn remove(
+            &mut self,
+            id: u32,
+            filename: String,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut fs = self.fs.lock().await;
+            if fs.files.remove(&filename).is_none() {
+                return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
+            }
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            })
+        }
+
+        async fn rmdir(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut fs = self.fs.lock().await;
+            let prefix = format!("{}/", path.trim_end_matches('/'));
+            let has_children = fs.dirs.iter().any(|d| d.starts_with(&prefix))
+                || fs.files.keys().any(|f| f.starts_with(&prefix));
+            if has_children {
+                return Err(russh_sftp::protocol::StatusCode::Failure);
+            }
+            if !fs.dirs.remove(&path) {
+                return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
+            }
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_upload_bytes_cancel_cleanup_and_recursive_delete() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (handler, fs) = MockSftpServer::new();
+        russh_sftp::server::run(server_stream, handler).await;
+        let session = SftpSession::new(client_stream).await.unwrap();
+        let client = SftpClient { session };
+
+        // 1. 140KB binary upload_bytes + 0-byte upload_bytes
+        let payload: Vec<u8> = (0..(140 * 1024))
+            .map(|i| match i % 5 {
+                0 => 0x00,
+                1 => 0xFF,
+                2 => b'\r',
+                3 => b'\n',
+                _ => (i % 251) as u8,
+            })
+            .collect();
+        let written = client.upload_bytes("/blob.bin", &payload).await.unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(fs.lock().await.files.get("/blob.bin").unwrap(), &payload);
+
+        let zero_written = client.upload_bytes("/empty.bin", b"").await.unwrap();
+        assert_eq!(zero_written, 0);
+        assert_eq!(fs.lock().await.files.get("/empty.bin").unwrap(), b"");
+
+        // 2. Download round-trip & mid-transfer cancel cleanup
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_local = tmp.path().join("blob.bin");
+        let dl_bytes = client
+            .download_file(
+                "sftp-ok",
+                "/blob.bin",
+                &ok_local,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_bytes, payload.len() as u64);
+        assert_eq!(std::fs::read(&ok_local).unwrap(), payload);
+
+        let cancel_local = tmp.path().join("partial.bin");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancel);
+        let res = client
+            .download_file("sftp-cancel", "/blob.bin", &cancel_local, cancel, move |_| {
+                cancel_flag.store(true, Ordering::Relaxed);
+            })
+            .await;
+        assert!(matches!(res, Err(SftpError::Cancelled)));
+        assert!(!cancel_local.exists());
+
+        // 3. Non-empty recursive delete
+        client.mkdir("/tree").await.unwrap();
+        client.mkdir("/tree/nested dir").await.unwrap();
+        client.upload_bytes("/tree/top file.bin", b"top").await.unwrap();
+        client
+            .upload_bytes("/tree/nested dir/café ☕.bin", b"deep")
+            .await
+            .unwrap();
+
+        client.delete_dir_recursive("/tree").await.unwrap();
+        let guard = fs.lock().await;
+        assert!(!guard.dirs.contains("/tree"));
+        assert!(!guard.dirs.contains("/tree/nested dir"));
+        assert!(!guard.files.contains_key("/tree/top file.bin"));
+        assert!(!guard.files.contains_key("/tree/nested dir/café ☕.bin"));
     }
 }
