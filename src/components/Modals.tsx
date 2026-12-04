@@ -10,36 +10,47 @@ import type {
   SftpEntry,
 } from "../types/rustterm";
 
-/* --- 1. NEW SESSION MODAL (FR-103, FR-105, FR-109, FR-301, FR-302) --- */
+/* --- 1. NEW / EDIT SESSION MODAL (FR-103, FR-105, FR-109, FR-301, FR-302) --- */
 interface NewSessionModalProps {
   folders: Folder[];
   savedSessions: SessionConfig[];
+  editingSession?: SessionConfig | null;
   onClose: () => void;
-  onSave: (session: SessionConfig) => void;
+  onSave: (session: SessionConfig, connectNow: boolean) => void;
 }
 
 export function NewSessionModal({
   folders,
   savedSessions,
+  editingSession = null,
   onClose,
   onSave,
 }: NewSessionModalProps) {
-  const [protocol, setProtocol] = useState<Protocol>("ssh");
-  const [name, setName] = useState("");
-  const [folderId, setFolderId] = useState<string>("");
-  const [host, setHost] = useState("");
-  const [port, setPort] = useState("22");
-  const [username, setUsername] = useState("");
+  const isEditing = !!editingSession;
+  const [protocol, setProtocol] = useState<Protocol>(editingSession?.protocol ?? "ssh");
+  const [name, setName] = useState(editingSession?.name ?? "");
+  const [folderId, setFolderId] = useState<string>(editingSession?.folderId ?? "");
+  const [host, setHost] = useState(editingSession?.host ?? "");
+  const [port, setPort] = useState(
+    String(editingSession?.port ?? (editingSession?.protocol === "telnet" ? 23 : 22))
+  );
+  const [username, setUsername] = useState(editingSession?.username ?? "");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [jumpHostId, setJumpHostId] = useState("");
-  const [authType, setAuthType] = useState<AuthType>("password");
-  const [keyPath, setKeyPath] = useState("");
-  const [serialDevice, setSerialDevice] = useState("");
+  const [jumpHostId, setJumpHostId] = useState(editingSession?.jumpHostId ?? "");
+  const [authType, setAuthType] = useState<AuthType>(
+    editingSession?.authType && editingSession.authType !== "none"
+      ? editingSession.authType
+      : "password"
+  );
+  const [keyPath, setKeyPath] = useState(editingSession?.keyPath ?? "");
+  const [serialDevice, setSerialDevice] = useState(editingSession?.serialDevice ?? "");
   const [serialPorts, setSerialPorts] = useState<SerialPortInfoDto[]>([]);
-  const [baudRate, setBaudRate] = useState("9600");
-  const [profile, setProfile] = useState<"cisco" | "linux" | "local">("cisco");
-  const [legacyCompat, setLegacyCompat] = useState(true);
+  const [baudRate, setBaudRate] = useState(String(editingSession?.baudRate ?? 9600));
+  const [profile, setProfile] = useState<"cisco" | "linux" | "local">(
+    editingSession?.profile ?? "cisco"
+  );
+  const [legacyCompat, setLegacyCompat] = useState(editingSession?.legacyCompat ?? true);
 
   useEffect(() => {
     if (protocol === "serial" && isTauriRuntime()) {
@@ -55,13 +66,14 @@ export function NewSessionModal({
     }
   }, [protocol, serialDevice]);
 
-  const sshJumpCandidates = savedSessions.filter((s) => s.protocol === "ssh");
+  const sshJumpCandidates = savedSessions.filter(
+    (s) => s.protocol === "ssh" && s.id !== editingSession?.id
+  );
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const finalName = name.trim() || (protocol === "local" ? "Local Shell" : host.trim() || "New Session");
-    onSave({
-      id: `s-${Date.now()}`,
+  const buildSession = (): SessionConfig => {
+    const finalName = name.trim() || (protocol === "local" ? "Local Shell" : host.trim() || "Session");
+    return {
+      id: editingSession?.id ?? `s-${Date.now()}`,
       folderId: folderId || null,
       name: finalName,
       protocol,
@@ -69,6 +81,7 @@ export function NewSessionModal({
       port: protocol === "ssh" || protocol === "telnet" ? Number(port) || (protocol === "telnet" ? 23 : 22) : undefined,
       username: protocol === "ssh" ? username.trim() : undefined,
       password: protocol === "ssh" && authType === "password" && password ? password : undefined,
+      hasSecret: editingSession?.hasSecret,
       jumpHostId: protocol === "ssh" && jumpHostId ? jumpHostId : null,
       authType: protocol === "ssh" ? authType : "none",
       keyPath: protocol === "ssh" && authType === "private_key" ? keyPath.trim() : undefined,
@@ -76,19 +89,28 @@ export function NewSessionModal({
       serialDevice: protocol === "serial" ? serialDevice.trim() : undefined,
       baudRate: protocol === "serial" ? Number(baudRate) || 9600 : undefined,
       profile: protocol === "local" ? "local" : profile,
-      syntaxHighlight: true,
-      loggingEnabled: true,
-    });
+      syntaxHighlight: editingSession?.syntaxHighlight ?? true,
+      loggingEnabled: editingSession?.loggingEnabled ?? true,
+    };
+  };
+
+  const handleSubmit = (e: React.FormEvent, connectNow = true) => {
+    e.preventDefault();
+    onSave(buildSession(), connectNow);
   };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <form className="modal-card wide" onClick={(e) => e.stopPropagation()} onSubmit={handleSubmit}>
+      <form className="modal-card wide" onClick={(e) => e.stopPropagation()} onSubmit={(e) => handleSubmit(e, !isEditing)}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div>
-            <h2 style={{ fontSize: 17, fontWeight: 700 }}>New Session</h2>
+            <h2 style={{ fontSize: 17, fontWeight: 700 }}>
+              {isEditing ? "Edit Session" : "New Session"}
+            </h2>
             <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-              Configure connection parameters and save into your local SQLite session store.
+              {isEditing
+                ? "Update host configuration or assign to a different group."
+                : "Configure connection parameters and save into your local SQLite session store."}
             </p>
           </div>
           <button type="button" className="tab-close" onClick={onClose}>
@@ -130,9 +152,9 @@ export function NewSessionModal({
             />
           </div>
           <div className="form-field">
-            <label className="form-label">Folder</label>
+            <label className="form-label">Group</label>
             <select className="form-select" value={folderId} onChange={(e) => setFolderId(e.target.value)}>
-              <option value="">None (Root)</option>
+              <option value="">Ungrouped</option>
               {folders.map((f) => (
                 <option key={f.id} value={f.id}>
                   {f.name}
@@ -216,14 +238,16 @@ export function NewSessionModal({
             {authType === "password" && (
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                 <div className="form-field">
-                  <label className="form-label">Password</label>
+                  <label className="form-label">
+                    Password{isEditing && editingSession?.hasSecret ? " (leave blank to keep saved)" : ""}
+                  </label>
                   <div className="search-input-wrap" style={{ padding: "6px 10px" }}>
                     <input
                       type={showPassword ? "text" : "password"}
                       className="search-input mono"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      required
+                      required={!isEditing}
                     />
                     <button
                       type="button"
@@ -325,7 +349,18 @@ export function NewSessionModal({
           <button type="button" className="btn btn-secondary" onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="btn btn-primary">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={(e) => handleSubmit(e, false)}
+          >
+            {isEditing ? "Save Changes" : "Save Only"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={(e) => handleSubmit(e, true)}
+          >
             Save &amp; Connect
           </button>
         </div>

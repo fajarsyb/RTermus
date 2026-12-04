@@ -447,6 +447,18 @@ button {
 }
 
 /* Folder & Session Items */
+.folder-group {
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  transition: border-color 0.12s, background 0.12s;
+  padding: 2px;
+}
+
+.folder-group.drop-hover {
+  border: 1px dashed var(--accent-rust);
+  background: var(--accent-rust-soft);
+}
+
 .folder-row {
   display: flex;
   align-items: center;
@@ -462,6 +474,15 @@ button {
   color: var(--text-primary);
 }
 
+.folder-delete-btn {
+  opacity: 0;
+  transition: opacity 0.12s, color 0.12s;
+}
+
+.folder-row:hover .folder-delete-btn {
+  opacity: 1;
+}
+
 .session-item {
   display: flex;
   align-items: center;
@@ -469,10 +490,11 @@ button {
   padding: 7px 9px;
   border-radius: var(--radius-md);
   border-left: 3px solid transparent;
-  gap: 8px;
-  transition: background 0.12s;
+  gap: 6px;
+  transition: background 0.12s, opacity 0.12s;
   text-align: left;
   width: 100%;
+  user-select: none;
 }
 
 .session-item:hover {
@@ -482,6 +504,60 @@ button {
 .session-item.active {
   background: var(--bg-hover);
   border-left-color: var(--accent-rust);
+}
+
+.session-item.dragging {
+  opacity: 0.45;
+}
+
+.session-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.session-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+
+.session-item:hover .session-action-btn {
+  opacity: 1;
+}
+
+.session-action-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.session-action-btn.danger:hover {
+  color: var(--status-red);
+}
+
+.drag-ghost {
+  position: fixed;
+  pointer-events: none;
+  z-index: 9999;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  border: 1px solid var(--accent-rust);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  transform: translate(12px, 12px);
 }
 
 .session-meta {

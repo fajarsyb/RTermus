@@ -195,6 +195,49 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         Ok(SessionSummaryDto::from(rec))
     }
+
+    /// Clones a saved session server-side, preserving its encrypted credential blob without
+    /// ever decrypting or exposing plaintext secrets to the WebView.
+    pub fn clone_session_inner(
+        &self,
+        id: &str,
+        new_name: Option<String>,
+    ) -> Result<SessionSummaryDto, String> {
+        self.touch();
+        let store = self.store.lock().map_err(|e| e.to_string())?;
+        let mut rec = store
+            .get_session(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Session '{id}' not found"))?;
+        let now = Utc::now();
+        rec.id = Uuid::new_v4().to_string();
+        rec.name = new_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| format!("{} (Copy)", rec.name));
+        rec.created_at = now;
+        rec.updated_at = now;
+        store.upsert_session(&rec).map_err(|e| e.to_string())?;
+        Ok(SessionSummaryDto::from(rec))
+    }
+
+    /// Moves a session into a target group (`Some(folder_id)`) or back to root (`None`)
+    /// while preserving every other field including encrypted credentials.
+    pub fn move_session_to_folder_inner(
+        &self,
+        id: &str,
+        folder_id: Option<String>,
+    ) -> Result<SessionSummaryDto, String> {
+        self.touch();
+        let store = self.store.lock().map_err(|e| e.to_string())?;
+        let mut rec = store
+            .get_session(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Session '{id}' not found"))?;
+        rec.folder_id = folder_id;
+        rec.updated_at = Utc::now();
+        store.upsert_session(&rec).map_err(|e| e.to_string())?;
+        Ok(SessionSummaryDto::from(rec))
+    }
 }
 
 /// Incremental UTF-8 decoder that carries trailing incomplete multi-byte sequences across chunk boundaries.
@@ -546,6 +589,24 @@ pub fn delete_session(state: State<'_, AppState>, id: String) -> Result<(), Stri
         .map_err(|e| e.to_string())?
         .delete_session(&id)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn clone_session(
+    state: State<'_, AppState>,
+    id: String,
+    new_name: Option<String>,
+) -> Result<SessionSummaryDto, String> {
+    state.clone_session_inner(&id, new_name)
+}
+
+#[tauri::command]
+pub fn move_session_to_folder(
+    state: State<'_, AppState>,
+    id: String,
+    folder_id: Option<String>,
+) -> Result<SessionSummaryDto, String> {
+    state.move_session_to_folder_inner(&id, folder_id)
 }
 
 #[tauri::command]
@@ -1768,5 +1829,79 @@ mod tests {
         let p1 = dec.push(&bytes[..split]);
         let p2 = dec.push(&bytes[split..]);
         assert_eq!(format!("{p1}{p2}"), full);
+    }
+
+    #[test]
+    fn clone_and_move_session_preserve_encrypted_secrets_and_group_delete_ungroups() {
+        let state = test_state();
+        let dek = state
+            .store
+            .lock()
+            .unwrap()
+            .initialize_vault("GroupVault#2026")
+            .unwrap();
+        *state.dek.lock().unwrap() = Some(dek);
+
+        let group = state
+            .store
+            .lock()
+            .unwrap()
+            .create_folder(None, "Switches", 0)
+            .unwrap();
+
+        let orig = state
+            .upsert_session_inner(UpsertSessionInput {
+                id: Some("host-a".into()),
+                folder_id: None,
+                name: "Core-01".into(),
+                protocol: Protocol::Ssh,
+                host: Some("192.0.2.1".into()),
+                port: Some(22),
+                username: Some("ops".into()),
+                jump_host_id: None,
+                auth_type: AuthType::Password,
+                ssh_key_id: None,
+                plaintext_secret: Some("TopSecret#1".into()),
+                clear_secret: None,
+                legacy_compat: Some(true),
+                options_json: None,
+            })
+            .unwrap();
+        assert_eq!(orig.folder_id, None);
+
+        // Move host into group -> preserves encrypted secret
+        let moved = state
+            .move_session_to_folder_inner("host-a", Some(group.id.clone()))
+            .unwrap();
+        assert_eq!(moved.folder_id, Some(group.id.clone()));
+        assert!(moved.has_secret);
+
+        // Clone host -> copies folder_id AND encrypted secret cleanly
+        let cloned = state.clone_session_inner("host-a", None).unwrap();
+        assert_ne!(cloned.id, "host-a");
+        assert_eq!(cloned.name, "Core-01 (Copy)");
+        assert_eq!(cloned.folder_id, Some(group.id.clone()));
+        assert!(cloned.has_secret);
+
+        let cloned_rec = state
+            .store
+            .lock()
+            .unwrap()
+            .get_session(&cloned.id)
+            .unwrap()
+            .unwrap();
+        let dek_guard = state.dek.lock().unwrap();
+        let dec = decrypt_secret(
+            dek_guard.as_ref().unwrap(),
+            cloned_rec.encrypted_secret.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&*dec, b"TopSecret#1");
+
+        // Deleting group ungroups both hosts without deleting them
+        state.store.lock().unwrap().delete_folder(&group.id).unwrap();
+        let all = state.store.lock().unwrap().list_sessions().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|s| s.folder_id.is_none()));
     }
 }

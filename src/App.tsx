@@ -165,6 +165,7 @@ export function App() {
   const [daemons, setDaemons] = useState<LocalDaemon[]>(BUILTIN_DAEMONS);
 
   const [showNewSession, setShowNewSession] = useState(false);
+  const [editingSession, setEditingSession] = useState<SessionConfig | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showToolsSuite, setShowToolsSuite] = useState(false);
   const [hostKeyQueue, setHostKeyQueue] = useState<Exclude<HostKeyModalState, null>[]>([]);
@@ -485,7 +486,10 @@ export function App() {
         syntaxHighlight={syntaxHighlight}
         loggingEnabled={loggingEnabled}
         vaultUnlocked={vaultUnlocked}
-        onNewSession={() => setShowNewSession(true)}
+        onNewSession={() => {
+          setEditingSession(null);
+          setShowNewSession(true);
+        }}
         onQuickLocal={() => {
           openSession({
             id: `local-${Date.now()}`,
@@ -567,25 +571,86 @@ export function App() {
             snippets={snippets}
             daemons={daemons}
             onOpenSession={openSession}
+            onEditSession={(sess) => {
+              setEditingSession(sess);
+              setShowNewSession(true);
+            }}
+            onCloneSession={async (sess) => {
+              if (native) {
+                try {
+                  const clonedDto = await rusttermIpc.cloneSession(sess.id);
+                  const clonedCfg = mapSummaryToConfig(clonedDto);
+                  setSessions((prev) => [...prev, clonedCfg]);
+                  showToast(`Cloned "${sess.name}" → "${clonedCfg.name}"`);
+                  return;
+                } catch (e) {
+                  showToast(`Clone error: ${String(e)}`);
+                  return;
+                }
+              }
+              const copy: SessionConfig = {
+                ...sess,
+                id: `s-${Date.now()}`,
+                name: `${sess.name} (Copy)`,
+              };
+              setSessions((prev) => [...prev, copy]);
+              showToast(`Cloned "${sess.name}"`);
+            }}
             onDeleteSession={async (id) => {
               if (native) {
                 await rusttermIpc.deleteSession(id).catch((e) => showToast(String(e)));
               }
               setSessions((prev) => prev.filter((s) => s.id !== id));
-              showToast("Session deleted");
+              showToast("Host deleted");
             }}
             onCreateFolder={async (name) => {
               if (native) {
                 try {
                   const created = await rusttermIpc.createFolder(name);
                   setFolders((prev) => [...prev, { id: created.id, name: created.name }]);
-                  showToast(`Created folder "${created.name}"`);
+                  showToast(`Created group "${created.name}"`);
                 } catch (e) {
-                  showToast(`Folder error: ${String(e)}`);
+                  showToast(`Group error: ${String(e)}`);
                 }
               }
             }}
-            onNewSession={() => setShowNewSession(true)}
+            onDeleteFolder={async (id) => {
+              const target = folders.find((f) => f.id === id);
+              if (native) {
+                try {
+                  await rusttermIpc.deleteFolder(id);
+                } catch (e) {
+                  showToast(`Delete group error: ${String(e)}`);
+                  return;
+                }
+              }
+              setFolders((prev) => prev.filter((f) => f.id !== id));
+              setSessions((prev) =>
+                prev.map((s) => (s.folderId === id ? { ...s, folderId: null } : s))
+              );
+              showToast(`Deleted group "${target?.name ?? ""}" (hosts moved to Ungrouped)`);
+            }}
+            onMoveSessionToFolder={async (sessionId, folderId) => {
+              if (native) {
+                try {
+                  await rusttermIpc.moveSessionToFolder(sessionId, folderId);
+                } catch (e) {
+                  showToast(`Move host error: ${String(e)}`);
+                  return;
+                }
+              }
+              setSessions((prev) =>
+                prev.map((s) => (s.id === sessionId ? { ...s, folderId } : s))
+              );
+              const groupName = folderId
+                ? folders.find((f) => f.id === folderId)?.name ?? "group"
+                : "Ungrouped";
+              showToast(`Moved host to ${groupName}`);
+            }}
+            onNewSession={() => {
+              setEditingSession(null);
+              setShowNewSession(true);
+            }}
             onToggleFollowFolder={() => setFollowFolder((f) => !f)}
             onEditRemoteFile={(entry, path) => setEditingFile({ entry, path })}
             onSftpAction={showToast}
@@ -742,7 +807,10 @@ export function App() {
               <button
                 className="term-tab"
                 style={{ background: "transparent" }}
-                onClick={() => setShowNewSession(true)}
+                onClick={() => {
+                  setEditingSession(null);
+                  setShowNewSession(true);
+                }}
                 title="Open new session"
               >
                 <Plus size={13} />
@@ -838,13 +906,19 @@ export function App() {
 
       {showNewSession && (
         <NewSessionModal
+          key={editingSession?.id ?? "new"}
           folders={folders}
           savedSessions={sessions}
-          onClose={() => setShowNewSession(false)}
-          onSave={async (newSess) => {
+          editingSession={editingSession}
+          onClose={() => {
+            setShowNewSession(false);
+            setEditingSession(null);
+          }}
+          onSave={async (newSess, connectNow) => {
+            let savedDto: SessionSummaryDto | null = null;
             if (native) {
               try {
-                await rusttermIpc.upsertSession({
+                savedDto = await rusttermIpc.upsertSession({
                   id: newSess.id,
                   folder_id: newSess.folderId,
                   name: newSess.name,
@@ -866,11 +940,26 @@ export function App() {
                 showToast(`Save session warning: ${String(e)}`);
               }
             }
-            // Strip transient plaintext password from React sessions list state after queuing connect
-            const storedMeta: SessionConfig = { ...newSess, password: undefined, hasSecret: vaultUnlocked && !!newSess.password };
-            setSessions((prev) => [...prev, storedMeta]);
+            const storedMeta: SessionConfig = savedDto
+              ? mapSummaryToConfig(savedDto)
+              : {
+                  ...newSess,
+                  password: undefined,
+                  hasSecret: newSess.hasSecret || (vaultUnlocked && !!newSess.password),
+                };
+            setSessions((prev) => {
+              const exists = prev.some((s) => s.id === storedMeta.id);
+              return exists
+                ? prev.map((s) => (s.id === storedMeta.id ? storedMeta : s))
+                : [...prev, storedMeta];
+            });
             setShowNewSession(false);
-            openSession(newSess);
+            setEditingSession(null);
+            if (connectNow) {
+              openSession(newSess);
+            } else {
+              showToast(`Saved "${storedMeta.name}"`);
+            }
           }}
         />
       )}

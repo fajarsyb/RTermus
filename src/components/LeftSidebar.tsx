@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   ChevronDown,
@@ -7,7 +7,9 @@ import {
   FileCode2,
   Folder as FolderIcon,
   FolderPlus,
+  GripVertical,
   KeyRound,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -37,8 +39,12 @@ interface LeftSidebarProps {
   snippets: CommandSnippet[];
   daemons: LocalDaemon[];
   onOpenSession: (session: SessionConfig) => void;
+  onEditSession: (session: SessionConfig) => void;
+  onCloneSession: (session: SessionConfig) => void;
   onDeleteSession: (id: string) => void;
   onCreateFolder: (name: string) => void;
+  onDeleteFolder: (id: string) => void;
+  onMoveSessionToFolder: (sessionId: string, folderId: string | null) => void;
   onNewSession: () => void;
   onToggleFollowFolder: () => void;
   onEditRemoteFile: (entry: SftpEntry, path: string) => void;
@@ -65,8 +71,12 @@ export function LeftSidebar({
   snippets,
   daemons,
   onOpenSession,
+  onEditSession,
+  onCloneSession,
   onDeleteSession,
   onCreateFolder,
+  onDeleteFolder,
+  onMoveSessionToFolder,
   onNewSession,
   onToggleFollowFolder,
   onEditRemoteFile,
@@ -104,6 +114,68 @@ export function LeftSidebar({
   const [snipName, setSnipName] = useState("");
   const [snipCategory, setSnipCategory] = useState("");
   const [snipCommand, setSnipCommand] = useState("");
+
+  // Pointer-based drag-and-drop state (works identically on macOS WKWebView, Windows WebView2 & Linux WebKitGTK)
+  const [draggingSession, setDraggingSession] = useState<SessionConfig | null>(null);
+  const [dragPos, setDragPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dropTargetFolderId, setDropTargetFolderId] = useState<string | null>(null);
+  const pointerDragRef = useRef<{
+    session: SessionConfig;
+    startX: number;
+    startY: number;
+    active: boolean;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
+
+  useEffect(() => {
+    const handlePointerMove = (e: PointerEvent) => {
+      const st = pointerDragRef.current;
+      if (!st) return;
+      const dx = e.clientX - st.startX;
+      const dy = e.clientY - st.startY;
+      if (!st.active && Math.hypot(dx, dy) > 6) {
+        st.active = true;
+        suppressClickRef.current = true;
+        setDraggingSession(st.session);
+      }
+      if (st.active) {
+        setDragPos({ x: e.clientX, y: e.clientY });
+        const els = document.elementsFromPoint(e.clientX, e.clientY);
+        const dropEl = els.find((el) => el.hasAttribute("data-drop-folder-id"));
+        const target = dropEl?.getAttribute("data-drop-folder-id") ?? null;
+        setDropTargetFolderId(target);
+      }
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      const st = pointerDragRef.current;
+      if (!st) return;
+      pointerDragRef.current = null;
+      if (st.active) {
+        const els = document.elementsFromPoint(e.clientX, e.clientY);
+        const dropEl = els.find((el) => el.hasAttribute("data-drop-folder-id"));
+        const target = dropEl?.getAttribute("data-drop-folder-id") ?? null;
+        if (target) {
+          const nextFolderId = target === "__ROOT__" ? null : target;
+          if ((st.session.folderId ?? null) !== nextFolderId) {
+            onMoveSessionToFolder(st.session.id, nextFolderId);
+          }
+        }
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 50);
+      }
+      setDraggingSession(null);
+      setDropTargetFolderId(null);
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+    };
+  }, [onMoveSessionToFolder]);
 
   // Sidebar KeyGen live state
   const [keyAlgo, setKeyAlgo] = useState<"ed25519" | "rsa4096">("ed25519");
@@ -160,6 +232,7 @@ export function LeftSidebar({
 
   const renderSessionRow = (sess: SessionConfig) => {
     const isActive = activeTab?.sessionId === sess.id;
+    const isDragging = draggingSession?.id === sess.id;
     const sub =
       sess.protocol === "ssh" || sess.protocol === "telnet"
         ? `${sess.username ? `${sess.username}@` : ""}${sess.host ?? ""}:${sess.port ?? (sess.protocol === "telnet" ? 23 : 22)}`
@@ -169,24 +242,55 @@ export function LeftSidebar({
     return (
       <div
         key={sess.id}
-        className={`session-item ${isActive ? "active" : ""}`}
-        style={{ cursor: "pointer" }}
-        onClick={() => onOpenSession(sess)}
+        className={`session-item ${isActive ? "active" : ""} ${isDragging ? "dragging" : ""}`}
+        style={{ cursor: draggingSession ? "grabbing" : "grab" }}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          if ((e.target as HTMLElement).closest(".session-actions")) return;
+          pointerDragRef.current = {
+            session: sess,
+            startX: e.clientX,
+            startY: e.clientY,
+            active: false,
+          };
+        }}
+        onClick={() => {
+          if (suppressClickRef.current) return;
+          onOpenSession(sess);
+        }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+          <GripVertical size={11} color="#5c6982" style={{ flexShrink: 0 }} />
           <span className={`dot ${isActive ? "green" : sess.protocol === "local" ? "cyan" : "muted"}`} />
           <div className="session-meta">
             <span className="session-name">{sess.name}</span>
             <span className="session-host">{sub}</span>
           </div>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-          <span className={`proto-badge ${sess.protocol}`}>
-            {sess.protocol === "serial" ? "SER" : sess.protocol === "local" ? "PTY" : sess.protocol.toUpperCase()}
-          </span>
+        <div className="session-actions">
           <button
-            className="tab-close"
-            title="Delete session"
+            className="session-action-btn"
+            title="Edit host"
+            onClick={(e) => {
+              e.stopPropagation();
+              onEditSession(sess);
+            }}
+          >
+            <Pencil size={11} />
+          </button>
+          <button
+            className="session-action-btn"
+            title="Clone host"
+            onClick={(e) => {
+              e.stopPropagation();
+              onCloneSession(sess);
+            }}
+          >
+            <Copy size={11} />
+          </button>
+          <button
+            className="session-action-btn danger"
+            title="Delete host"
             onClick={(e) => {
               e.stopPropagation();
               onDeleteSession(sess.id);
@@ -269,46 +373,86 @@ export function LeftSidebar({
             const items = filtered.filter((s) => s.folderId === folder.id);
             if (items.length === 0 && q) return null;
             const isClosed = !!collapsed[folder.id];
+            const isDropHover = dropTargetFolderId === folder.id;
             return (
-              <div key={folder.id}>
-                <button
-                  className="folder-row"
-                  style={{ width: "100%" }}
-                  onClick={() => setCollapsed((prev) => ({ ...prev, [folder.id]: !prev[folder.id] }))}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <div
+                key={folder.id}
+                data-drop-folder-id={folder.id}
+                className={`folder-group ${isDropHover ? "drop-hover" : ""}`}
+              >
+                <div className="folder-row">
+                  <button
+                    style={{ display: "inline-flex", alignItems: "center", gap: 5, flex: 1, minWidth: 0, textAlign: "left" }}
+                    onClick={() => setCollapsed((prev) => ({ ...prev, [folder.id]: !prev[folder.id] }))}
+                  >
                     {isClosed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                    {folder.name}
-                  </span>
-                  <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
-                    {items.length}
-                  </span>
-                </button>
-                {!isClosed && items.map(renderSessionRow)}
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {folder.name}
+                    </span>
+                  </button>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                      {items.length}
+                    </span>
+                    <button
+                      className="session-action-btn danger folder-delete-btn"
+                      title="Delete group"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteFolder(folder.id);
+                      }}
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+                </div>
+                {!isClosed &&
+                  (items.length > 0 ? (
+                    items.map(renderSessionRow)
+                  ) : (
+                    <div style={{ padding: "4px 10px 6px", fontSize: 10, color: "var(--text-muted)" }}>
+                      Drop host here
+                    </div>
+                  ))}
               </div>
             );
           })}
 
-          {unfiled.length > 0 && (
-            <div>
+          {(unfiled.length > 0 || draggingSession?.folderId) && (
+            <div
+              data-drop-folder-id="__ROOT__"
+              className={`folder-group ${dropTargetFolderId === "__ROOT__" ? "drop-hover" : ""}`}
+            >
               {folders.length > 0 && (
                 <div className="folder-row" style={{ cursor: "default" }}>
-                  <span>Unfiled</span>
+                  <span>Ungrouped</span>
                   <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
                     {unfiled.length}
                   </span>
                 </div>
               )}
               {unfiled.map(renderSessionRow)}
+              {unfiled.length === 0 && draggingSession?.folderId && (
+                <div style={{ padding: "4px 10px 6px", fontSize: 10, color: "var(--text-muted)" }}>
+                  Drop here to ungroup
+                </div>
+              )}
             </div>
           )}
 
-          {sessions.length === 0 && (
+          {sessions.length === 0 && folders.length === 0 && (
             <div style={{ padding: "14px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
-              No saved sessions yet. Click <strong>+ New</strong> above to connect to SSH, Serial, Telnet, or Local Shell.
+              Click <strong>+ Folder</strong> to create a group or <strong>+ New</strong> to save a host. Drag any host with your mouse into a group.
             </div>
           )}
         </div>
+
+        {draggingSession && (
+          <div className="drag-ghost" style={{ left: dragPos.x, top: dragPos.y }}>
+            <GripVertical size={11} color="#f97316" />
+            <span>{draggingSession.name}</span>
+          </div>
+        )}
 
         <div className="sidebar-footer-card">
           <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, fontWeight: 600 }}>

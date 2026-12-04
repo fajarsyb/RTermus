@@ -192,6 +192,10 @@ export const rusttermIpc = {
     options_json?: string;
   }) => invoke<SessionSummaryDto>("upsert_session", { input }),
   deleteSession: (id: string) => invoke<void>("delete_session", { id }),
+  cloneSession: (id: string, newName?: string) =>
+    invoke<SessionSummaryDto>("clone_session", { id, newName: newName ?? null }),
+  moveSessionToFolder: (id: string, folderId: string | null) =>
+    invoke<SessionSummaryDto>("move_session_to_folder", { id, folderId }),
   listKnownHosts: () => invoke<KnownHostDto[]>("list_known_hosts"),
   removeKnownHost: (jumpChainHash: string, hostPort: string) =>
     invoke<boolean>("remove_known_host", { jumpChainHash, hostPort }),

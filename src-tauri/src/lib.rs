@@ -43,6 +43,8 @@ pub fn run() {
             commands::search_sessions,
             commands::upsert_session,
             commands::delete_session,
+            commands::clone_session,
+            commands::move_session_to_folder,
             commands::list_known_hosts,
             commands::remove_known_host,
             commands::open_local_tab,
