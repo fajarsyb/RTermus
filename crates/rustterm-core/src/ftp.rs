@@ -251,10 +251,148 @@ impl FtpInner {
                 .split_whitespace()
                 .next()
                 .and_then(|s| s.parse::<u64>().ok())),
-            500 | 502 | 504 | 550 => Ok(None),
+            202 | 500 | 501 | 502 | 504 | 550 => Ok(None),
             _ => Err(FtpError::ServerError { code, message: msg }),
         }
     }
+}
+
+fn normalize_absolute_posix(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn parent_absolute_posix(abs_path: &str) -> &str {
+    let trimmed = abs_path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "/",
+        Some(idx) => &trimmed[..idx],
+    }
+}
+
+fn is_same_or_descendant(candidate: &str, ancestor: &str) -> bool {
+    let cand = normalize_absolute_posix(candidate);
+    let anc = normalize_absolute_posix(ancestor);
+    if anc == "/" {
+        return true;
+    }
+    cand == anc || cand.starts_with(&format!("{anc}/"))
+}
+
+fn normalize_relative_segments(path: &str) -> Result<Vec<String>, FtpError> {
+    let mut parts: Vec<String> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(FtpError::InvalidParam(
+                        "cannot traverse above starting directory when PWD is unavailable".into(),
+                    ));
+                }
+            }
+            s => parts.push(s.to_string()),
+        }
+    }
+    if parts.is_empty() {
+        return Err(FtpError::Protocol(
+            "cannot recursively delete '.' when PWD is unavailable".into(),
+        ));
+    }
+    Ok(parts)
+}
+
+async fn delete_dir_recursive_abs(
+    inner: &mut FtpInner,
+    root_path: &str,
+    original_cwd: Option<&str>,
+) -> Result<(), FtpError> {
+    let normalized_orig = original_cwd.map(normalize_absolute_posix);
+    let mut stack = vec![(root_path.to_string(), false)];
+    while let Some((dir_path, expanded)) = stack.pop() {
+        if expanded {
+            let safe_cwd = normalized_orig
+                .as_deref()
+                .filter(|orig| !is_same_or_descendant(orig, &dir_path))
+                .unwrap_or_else(|| parent_absolute_posix(&dir_path));
+            let _ = inner.cwd_only(safe_cwd).await;
+            inner.delete_dir(&dir_path).await?;
+            continue;
+        }
+        stack.push((dir_path.clone(), true));
+        let entries = inner.list_dir(&dir_path).await?;
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            let child_path = join_remote_path(&dir_path, &entry.name);
+            if entry.is_dir {
+                stack.push((child_path, false));
+            } else {
+                inner.delete_file(&child_path).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn delete_dir_recursive_relative(
+    inner: &mut FtpInner,
+    path: &str,
+) -> Result<(), FtpError> {
+    let mut segments = normalize_relative_segments(path)?;
+    let target_name = segments.pop().expect("non-empty segments verified above");
+
+    let mut depth = 0usize;
+    let res = async {
+        for seg in &segments {
+            inner.cwd_only(seg).await?;
+            depth += 1;
+        }
+        let mut stack = vec![(target_name, false)];
+        while let Some((dir_name, expanded)) = stack.pop() {
+            if expanded {
+                inner.cwd_only("..").await?;
+                depth = depth.saturating_sub(1);
+                inner.delete_dir(&dir_name).await?;
+                continue;
+            }
+            inner.cwd_only(&dir_name).await?;
+            depth += 1;
+            stack.push((dir_name, true));
+            let entries = inner.list_dir(".").await?;
+            for entry in entries {
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                if entry.is_dir {
+                    stack.push((entry.name, false));
+                } else {
+                    inner.delete_file(&entry.name).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    for _ in 0..depth {
+        let _ = inner.cwd_only("..").await;
+    }
+    res
 }
 
 pub struct FtpClient {
@@ -389,42 +527,33 @@ impl FtpClient {
     pub async fn delete_dir_recursive(&self, path: &str) -> Result<(), FtpError> {
         sanitize_ftp_arg("path", path)?;
         let mut inner = self.inner.lock().await;
-        let original_cwd = inner.pwd().await.ok();
-        let root_path = if path.starts_with('/') {
-            path.to_string()
-        } else if let Some(ref base) = original_cwd {
-            join_remote_path(base, path)
-        } else {
-            path.to_string()
-        };
+        let original_cwd = inner.pwd().await.ok().map(|p| normalize_absolute_posix(&p));
 
-        let mut stack = vec![(root_path, false)];
-        while let Some((dir_path, expanded)) = stack.pop() {
-            if expanded {
-                let prefix = format!("{}/", dir_path.trim_end_matches('/'));
-                let safe_cwd = original_cwd
-                    .as_deref()
-                    .filter(|orig| *orig != dir_path && !orig.starts_with(&prefix))
-                    .unwrap_or("/");
-                let _ = inner.cwd_only(safe_cwd).await;
-                inner.delete_dir(&dir_path).await?;
-                continue;
-            }
-            stack.push((dir_path.clone(), true));
-            let entries = inner.list_dir(&dir_path).await?;
-            for entry in entries {
-                if entry.name == "." || entry.name == ".." {
-                    continue;
-                }
-                let child_path = join_remote_path(&dir_path, &entry.name);
-                if entry.is_dir {
-                    stack.push((child_path, false));
-                } else {
-                    inner.delete_file(&child_path).await?;
-                }
-            }
+        if !path.starts_with('/') && original_cwd.is_none() {
+            return delete_dir_recursive_relative(&mut inner, path).await;
         }
-        Ok(())
+
+        let root_path = if path.starts_with('/') {
+            normalize_absolute_posix(path)
+        } else {
+            let base = original_cwd.as_deref().unwrap_or("/");
+            normalize_absolute_posix(&format!("{}/{}", base.trim_end_matches('/'), path))
+        };
+        if root_path == "/" {
+            return Err(FtpError::InvalidParam(
+                "refusing to recursively delete root directory '/'".into(),
+            ));
+        }
+
+        let res = delete_dir_recursive_abs(&mut inner, &root_path, original_cwd.as_deref()).await;
+        let restore_target = match original_cwd.as_deref() {
+            Some(orig) if res.is_err() || !is_same_or_descendant(orig, &root_path) => orig,
+            _ => parent_absolute_posix(&root_path),
+        };
+        if inner.cwd_only(restore_target).await.is_err() {
+            let _ = inner.cwd_only(parent_absolute_posix(&root_path)).await;
+        }
+        res
     }
 
     pub async fn delete_file(&self, path: &str) -> Result<(), FtpError> {
@@ -598,7 +727,12 @@ impl FtpClient {
             return Err(FtpError::Cancelled);
         }
         let _ = inner.send_command("TYPE I").await;
-        let queried_total = inner.query_size(remote_path).await?.unwrap_or(0);
+        let queried_total = inner
+            .query_size(remote_path)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
         let mut data_conn = inner.open_transfer("RETR", Some(remote_path)).await?;
 
         let mut dst = match tokio::fs::File::create(local_path).await {
@@ -1027,10 +1161,21 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn ftp_streams_binary_multichunk_and_zero_byte_files_cancels_and_deletes_recursively() {
+    #[derive(Default)]
+    struct MockFtpBehavior {
+        disable_pwd: bool,
+        size_status_override: Option<u16>,
+        locked_files: std::collections::BTreeSet<String>,
+    }
+
+    async fn spawn_mock_ftp(
+        behavior: MockFtpBehavior,
+    ) -> (
+        FtpClient,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use std::collections::BTreeSet;
-        use std::sync::atomic::{AtomicBool, Ordering};
 
         let (client_ctrl, server_ctrl) = tokio::io::duplex(8192);
         let data_table: Arc<std::sync::Mutex<HashMap<u16, tokio::io::DuplexStream>>> =
@@ -1049,20 +1194,40 @@ mod tests {
             let mut next_port: u16 = 42000;
             let mut pending_server_data: Option<tokio::io::DuplexStream> = None;
 
-            let resolve = |cwd: &str, arg: &str| -> String {
-                if arg.is_empty() || arg == "." {
-                    cwd.to_string()
-                } else if arg.starts_with('/') {
-                    let parts: Vec<&str> = arg.split('/').filter(|s| !s.is_empty()).collect();
-                    if parts.is_empty() {
-                        "/".to_string()
-                    } else {
-                        format!("/{}", parts.join("/"))
-                    }
-                } else if cwd == "/" {
-                    format!("/{}", arg.trim_start_matches('/'))
+            let resolve_cwd = |cwd: &str, arg: &str| -> String {
+                let raw = if arg.starts_with('/') {
+                    arg.to_string()
                 } else {
                     format!("{}/{}", cwd.trim_end_matches('/'), arg)
+                };
+                let mut parts: Vec<&str> = Vec::new();
+                for seg in raw.split('/') {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
+                            parts.pop();
+                        }
+                        s => parts.push(s),
+                    }
+                }
+                if parts.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", parts.join("/"))
+                }
+            };
+
+            let resolve_entry = |cwd: &str, arg: &str| -> String {
+                let raw = if arg.starts_with('/') {
+                    arg.to_string()
+                } else {
+                    format!("{}/{}", cwd.trim_end_matches('/'), arg)
+                };
+                let parts: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+                if parts.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", parts.join("/"))
                 }
             };
 
@@ -1085,11 +1250,17 @@ mod tests {
                     "PASS" => wh.write_all(b"230 Login OK\r\n").await.unwrap(),
                     "TYPE" => wh.write_all(b"200 Type set\r\n").await.unwrap(),
                     "PWD" => {
-                        let r = format!("257 \"{cwd}\" is current directory\r\n");
-                        wh.write_all(r.as_bytes()).await.unwrap();
+                        if behavior.disable_pwd {
+                            wh.write_all(b"502 Command not implemented\r\n")
+                                .await
+                                .unwrap();
+                        } else {
+                            let r = format!("257 \"{cwd}\" is current directory\r\n");
+                            wh.write_all(r.as_bytes()).await.unwrap();
+                        }
                     }
                     "CWD" => {
-                        let target = resolve(&cwd, arg.trim());
+                        let target = resolve_cwd(&cwd, arg.trim());
                         if dirs.contains(&target) {
                             cwd = target;
                             wh.write_all(b"250 CWD successful\r\n").await.unwrap();
@@ -1143,12 +1314,12 @@ mod tests {
                         wh.write_all(b"226 Transfer complete\r\n").await.unwrap();
                     }
                     "MKD" => {
-                        let target = resolve(&cwd, arg.trim());
+                        let target = resolve_entry(&cwd, arg.trim());
                         dirs.insert(target);
                         wh.write_all(b"257 Directory created\r\n").await.unwrap();
                     }
                     "RMD" => {
-                        let target = resolve(&cwd, arg.trim());
+                        let target = resolve_entry(&cwd, arg.trim());
                         let prefix = format!("{}/", target.trim_end_matches('/'));
                         let has_children = dirs.iter().any(|d| d.starts_with(&prefix))
                             || files.keys().any(|f| f.starts_with(&prefix));
@@ -1163,20 +1334,27 @@ mod tests {
                         }
                     }
                     "DELE" => {
-                        let target = resolve(&cwd, arg.trim());
-                        if files.remove(&target).is_some() {
+                        let target = resolve_entry(&cwd, arg.trim());
+                        if behavior.locked_files.contains(&target) {
+                            wh.write_all(b"550 Permission denied\r\n").await.unwrap();
+                        } else if files.remove(&target).is_some() {
                             wh.write_all(b"250 Deleted\r\n").await.unwrap();
                         } else {
                             wh.write_all(b"550 File not found\r\n").await.unwrap();
                         }
                     }
                     "SIZE" => {
-                        let target = resolve(&cwd, arg.trim());
-                        if let Some(val) = files.get(&target) {
-                            let r = format!("213 {}\r\n", val.len());
+                        if let Some(code) = behavior.size_status_override {
+                            let r = format!("{code} SIZE unsupported\r\n");
                             wh.write_all(r.as_bytes()).await.unwrap();
                         } else {
-                            wh.write_all(b"550 Not found\r\n").await.unwrap();
+                            let target = resolve_entry(&cwd, arg.trim());
+                            if let Some(val) = files.get(&target) {
+                                let r = format!("213 {}\r\n", val.len());
+                                wh.write_all(r.as_bytes()).await.unwrap();
+                            } else {
+                                wh.write_all(b"550 Not found\r\n").await.unwrap();
+                            }
                         }
                     }
                     "SITE" => {
@@ -1196,7 +1374,7 @@ mod tests {
                     }
                     "STOR" => {
                         let mut ds = pending_server_data.take().unwrap();
-                        let target = resolve(&cwd, arg.trim());
+                        let target = resolve_entry(&cwd, arg.trim());
                         wh.write_all(b"150 Ready to receive\r\n").await.unwrap();
                         let mut buf = Vec::new();
                         ds.read_to_end(&mut buf).await.unwrap();
@@ -1205,7 +1383,7 @@ mod tests {
                     }
                     "RETR" => {
                         let mut ds = pending_server_data.take().unwrap();
-                        let target = resolve(&cwd, arg.trim());
+                        let target = resolve_entry(&cwd, arg.trim());
                         if let Some(val) = files.get(&target) {
                             wh.write_all(b"150 Sending file\r\n").await.unwrap();
                             let write_res = ds.write_all(val).await;
@@ -1252,6 +1430,13 @@ mod tests {
         )
         .await
         .unwrap();
+
+        (client, chmod_log, server)
+    }
+
+    #[tokio::test]
+    async fn ftp_streams_binary_multichunk_and_zero_byte_files_cancels_and_deletes_recursively() {
+        let (client, chmod_log, server) = spawn_mock_ftp(MockFtpBehavior::default()).await;
 
         let tmp = tempfile::tempdir().unwrap();
 
@@ -1449,5 +1634,136 @@ mod tests {
 
         client.quit().await;
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ftp_delete_dir_recursive_handles_trailing_slash_dot_error_restore_and_no_pwd() {
+        // 1. Trailing slash when CWD == "/tree" and "." when CWD == "/work/target"
+        let (client, _, server) = spawn_mock_ftp(MockFtpBehavior::default()).await;
+        client.mkdir("/tree").await.unwrap();
+        client.mkdir("/tree/sub").await.unwrap();
+        client.upload_bytes("/tree/sub/a.bin", b"1").await.unwrap();
+        client.cwd("/tree").await.unwrap();
+        client.delete_dir_recursive("/tree/").await.unwrap();
+        assert_eq!(client.pwd().await.unwrap(), "/");
+        assert!(!client
+            .list_dir("/")
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "tree"));
+
+        client.mkdir("/work").await.unwrap();
+        client.mkdir("/work/target").await.unwrap();
+        client
+            .upload_bytes("/work/target/b.bin", b"2")
+            .await
+            .unwrap();
+        client.cwd("/work/target").await.unwrap();
+        client.delete_dir_recursive(".").await.unwrap();
+        assert_eq!(client.pwd().await.unwrap(), "/work");
+        assert!(!client
+            .list_dir("/work")
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "target"));
+        client.quit().await;
+        server.await.unwrap();
+
+        // 2. Mid-recursion error restores original_cwd instead of leaving CWD inside victim tree
+        let mut locked = std::collections::BTreeSet::new();
+        locked.insert("/victim/sub/locked.bin".to_string());
+        let (client, _, server) = spawn_mock_ftp(MockFtpBehavior {
+            locked_files: locked,
+            ..Default::default()
+        })
+        .await;
+        client.mkdir("/safe").await.unwrap();
+        client.mkdir("/victim").await.unwrap();
+        client.mkdir("/victim/sub").await.unwrap();
+        client
+            .upload_bytes("/victim/sub/locked.bin", b"lock")
+            .await
+            .unwrap();
+        client.cwd("/safe").await.unwrap();
+        let err = client.delete_dir_recursive("/victim").await.unwrap_err();
+        assert!(matches!(err, FtpError::ServerError { code: 550, .. }));
+        assert_eq!(client.pwd().await.unwrap(), "/safe");
+        client.quit().await;
+        server.await.unwrap();
+
+        // 3. Relative path traversal when PWD fails (502), including no rel/rel/sub and CWD unwind
+        let mut locked_rel = std::collections::BTreeSet::new();
+        locked_rel.insert("/sandbox/locked_tree/sub/locked.bin".to_string());
+        let (client, _, server) = spawn_mock_ftp(MockFtpBehavior {
+            disable_pwd: true,
+            locked_files: locked_rel,
+            ..Default::default()
+        })
+        .await;
+        client.mkdir("/sandbox").await.unwrap();
+        client.cwd("/sandbox").await.unwrap();
+        client.mkdir("rel_dir").await.unwrap();
+        client.mkdir("rel_dir/sub").await.unwrap();
+        client
+            .upload_bytes("rel_dir/sub/file.bin", b"ok")
+            .await
+            .unwrap();
+        client.delete_dir_recursive("rel_dir").await.unwrap();
+        let entries = client.list_dir(".").await.unwrap();
+        assert!(!entries.iter().any(|e| e.name == "rel_dir"));
+
+        // Mid-recursion error with PWD disabled also unwinds CWD back to /sandbox
+        client.mkdir("locked_tree").await.unwrap();
+        client.mkdir("locked_tree/sub").await.unwrap();
+        client
+            .upload_bytes("locked_tree/sub/locked.bin", b"x")
+            .await
+            .unwrap();
+        let rel_err = client.delete_dir_recursive("locked_tree").await.unwrap_err();
+        assert!(matches!(rel_err, FtpError::ServerError { code: 550, .. }));
+
+        // Verify CWD returned to /sandbox by creating and listing a marker relative to CWD
+        client.upload_bytes("marker.txt", b"here").await.unwrap();
+        let sandbox_entries = client.list_dir("/sandbox").await.unwrap();
+        assert!(sandbox_entries.iter().any(|e| e.name == "marker.txt"));
+        client.quit().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ftp_download_file_falls_back_when_size_returns_501_or_202() {
+        for status_code in [501u16, 202u16] {
+            let (client, _, server) = spawn_mock_ftp(MockFtpBehavior {
+                size_status_override: Some(status_code),
+                ..Default::default()
+            })
+            .await;
+            let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+            client.upload_bytes("/legacy.bin", &payload).await.unwrap();
+            assert_eq!(client.size("/legacy.bin").await.unwrap(), None);
+
+            let tmp = tempfile::tempdir().unwrap();
+            let dst = tmp.path().join("legacy.bin");
+            let mut events = Vec::new();
+            let downloaded = client
+                .download_file(
+                    "dl-legacy",
+                    "/legacy.bin",
+                    &dst,
+                    Arc::new(AtomicBool::new(false)),
+                    |p| events.push(p),
+                )
+                .await
+                .unwrap();
+            assert_eq!(downloaded, payload.len() as u64);
+            assert_eq!(std::fs::read(&dst).unwrap(), payload);
+            let last = events.last().unwrap();
+            assert!(last.done);
+            assert_eq!(last.total_bytes, payload.len() as u64);
+            client.quit().await;
+            server.await.unwrap();
+        }
     }
 }
