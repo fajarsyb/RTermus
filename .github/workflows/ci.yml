@@ -17,7 +17,18 @@ jobs:
           node-version: "22"
           cache: npm
       - run: npm ci
+      - name: Run npm security audit
+        run: npm audit --audit-level=high
       - run: npm run build
+
+  security-audit:
+    name: Rust Dependency Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Run cargo audit against Cargo.lock
+        run: cargo audit
 
   rust-matrix:
     name: Rust Core & Tauri (${{ matrix.os }})

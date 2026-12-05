@@ -1,0 +1,21 @@
+# RustSec cargo-audit policy for RTermus.
+# Only tracked Phase P2 major dependency upgrades are temporarily ignored here so CI
+# immediately blocks any new CVE/RustSec vulnerability in Cargo.lock.
+
+[advisories]
+ignore = [
+    # rsa 0.9.10: Marvin Attack PKCS#1 v1.5 timing side-channel.
+    # RTermus only uses `rsa` for offline SSH keygen (not online decryption); awaiting rsa 0.10 stable.
+    "RUSTSEC-2023-0071",
+
+    # libsqlite3-sys 0.30.1 (via rusqlite 0.32.1): uninitialized page-cache read on crafted WAL file.
+    # Mitigated locally via 0700/0600 Vault directory/file perms; scheduled for P2 rusqlite >= 0.41 upgrade.
+    "RUSTSEC-2026-0459",
+
+    # russh 0.50.4: DoS / channel-state advisories scheduled for P2 russh >= 0.64.0 major upgrade.
+    "RUSTSEC-2026-0492",
+    "RUSTSEC-2026-0493",
+    "RUSTSEC-2026-0494",
+    "RUSTSEC-2026-0495",
+    "RUSTSEC-2026-0496",
+]

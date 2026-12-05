@@ -1,6 +1,7 @@
 //! SQLite persistent store for Vault metadata, Encrypted SSH Keys, Folders,
 //! Sessions, Jump-Host-scoped KnownHosts, Tunnels, and Snippets (FR-103, FR-104, FR-106).
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -14,6 +15,7 @@ use crate::crypto::{
     DataEncryptionKey, VaultError,
 };
 use crate::macros::{MacroDefinition, MacroStep};
+use crate::platform::{set_private_dir_perms, set_private_file_perms};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -227,8 +229,10 @@ impl Store {
             std::fs::create_dir_all(parent).map_err(|e| {
                 StoreError::InvalidFolderHierarchy(format!("failed creating db dir: {e}"))
             })?;
+            let _ = set_private_dir_perms(parent);
         }
         let conn = Connection::open(path)?;
+        let _ = set_private_file_perms(path);
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
@@ -263,6 +267,16 @@ impl Store {
         self.conn.execute_batch(
             "
             PRAGMA foreign_keys = ON;
+            PRAGMA secure_delete = ON;
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA temp_store = MEMORY;
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS vault_meta (
                 id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -341,9 +355,53 @@ impl Store {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_sessions_folder_id ON sessions(folder_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_jump_host_id ON sessions(jump_host_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_ssh_key_id ON sessions(ssh_key_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_name ON sessions(name);
+            CREATE INDEX IF NOT EXISTS idx_folders_parent_id ON folders(parent_id);
+            CREATE INDEX IF NOT EXISTS idx_tunnels_session_id ON tunnels(session_id);
+            CREATE INDEX IF NOT EXISTS idx_macros_category_name ON macros(category, name);
             ",
         )?;
         Ok(())
+    }
+
+    // --- Persistent App Settings ---
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_settings(&self) -> Result<HashMap<String, String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM app_settings")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+        Ok(map)
     }
 
     // --- Vault Lifecycle (KEK + DEK) ---
@@ -1081,5 +1139,71 @@ mod tests {
 
         store.delete_macro("m-1").unwrap();
         assert_eq!(store.list_macros().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn store_enables_secure_delete_wal_indexes_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("vault-data");
+        let db_path = db_dir.join("rustterm.db");
+        let store = Store::open(&db_path).unwrap();
+
+        let secure_delete: i64 = store
+            .conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secure_delete, 1);
+
+        let journal_mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+
+        let busy_timeout: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+
+        let expected_indexes = [
+            "idx_sessions_folder_id",
+            "idx_sessions_jump_host_id",
+            "idx_sessions_ssh_key_id",
+            "idx_sessions_name",
+            "idx_folders_parent_id",
+            "idx_tunnels_session_id",
+            "idx_macros_category_name",
+        ];
+        for idx in expected_indexes {
+            let count: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing index {idx}");
+        }
+
+        assert_eq!(store.get_setting("strict_tofu").unwrap(), None);
+        store.set_setting("strict_tofu", "true").unwrap();
+        assert_eq!(
+            store.get_setting("strict_tofu").unwrap().as_deref(),
+            Some("true")
+        );
+        store.set_setting("strict_tofu", "false").unwrap();
+        let all = store.list_settings().unwrap();
+        assert_eq!(all.get("strict_tofu").map(String::as_str), Some("false"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&db_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
     }
 }

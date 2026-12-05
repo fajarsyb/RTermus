@@ -35,7 +35,9 @@ use rustterm_core::logger::{sanitize_log_filename, SessionLogger};
 use rustterm_core::macros::{run_macro_with_progress, MacroDefinition, MacroError};
 use rustterm_core::manager::{ActiveSession, SessionManager};
 use rustterm_core::packages::{build_install_command, curated_network_packages, CliPackageEntry};
-use rustterm_core::platform::{app_data_dir, default_logs_dir, vault_db_path};
+use rustterm_core::platform::{
+    app_data_dir, default_logs_dir, set_private_dir_perms, vault_db_path,
+};
 use rustterm_core::pty::{spawn_local_pty, PtyConfig};
 use rustterm_core::remote_desktop::{
     build_external_xdmcp_command, build_rdp_command_with_options, build_vnc_command_with_options,
@@ -108,7 +110,9 @@ impl AppState {
         let data_dir = app_data_dir();
         let logs_dir = default_logs_dir();
         std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        let _ = set_private_dir_perms(&data_dir);
         std::fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
+        let _ = set_private_dir_perms(&logs_dir);
         let store = Store::open(&vault_db_path()).map_err(|e| e.to_string())?;
         Ok(Self::from_parts(data_dir, logs_dir, store))
     }

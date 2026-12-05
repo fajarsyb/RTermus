@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 
 use crate::highlighter::strip_ansi;
+use crate::platform::{set_private_dir_perms, set_private_file_perms};
 
 /// Replaces path separators, colons, spaces, and unsafe characters with `_`
 /// so session names like `Core/SW-01:mgmt` produce safe cross-platform filenames.
@@ -37,10 +38,19 @@ pub struct SessionLogger {
 impl SessionLogger {
     pub fn open(dir: &Path, session_name: &str) -> io::Result<Self> {
         create_dir_all(dir)?;
+        set_private_dir_perms(dir)?;
         let safe = sanitize_log_filename(session_name);
         let stamp = Utc::now().format("%Y%m%d_%H%M%S");
         let path = dir.join(format!("{safe}_{stamp}.log"));
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
+        set_private_file_perms(&path)?;
         Ok(Self { path, file })
     }
 
@@ -80,5 +90,22 @@ mod tests {
             .unwrap();
         let contents = std::fs::read_to_string(logger.path()).unwrap();
         assert_eq!(contents, "10.0.0.1 up\n");
+    }
+
+    #[test]
+    fn logger_sets_private_file_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_dir = tmp.path().join("private-logs");
+        let logger = SessionLogger::open(&log_dir, "Core-SW").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(logger.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        let _ = logger;
     }
 }
