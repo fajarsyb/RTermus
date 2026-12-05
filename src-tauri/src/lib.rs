@@ -36,6 +36,8 @@ pub fn run() {
             commands::vault_lock,
             commands::vault_rotate_password,
             commands::set_vault_timeout_minutes,
+            commands::get_app_settings,
+            commands::save_app_settings,
             commands::list_folders,
             commands::create_folder,
             commands::delete_folder,

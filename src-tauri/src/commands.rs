@@ -10,17 +10,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
-use rustterm_core::crypto::{decrypt_secret, encrypt_secret, DataEncryptionKey};
+use rustterm_core::crypto::{
+    decrypt_secret, derive_master_key, encrypt_secret, generate_dek, generate_salt, unwrap_dek,
+    wrap_dek, DataEncryptionKey,
+};
 use rustterm_core::customizer::{
-    export_encrypted_profile, export_plain_json_profile, import_encrypted_profile_summary,
-    import_plain_json_profile, ImportSummary, WorkspaceSettings,
+    apply_profile_bundle_import, build_profile_bundle_snapshot, import_plain_json_profile,
+    seal_profile_bundle, unseal_profile_bundle, ImportSummary, WorkspaceSettings,
+    MIN_EXPORT_PASSPHRASE_LEN,
 };
 use rustterm_core::daemons::{
     generate_ephemeral_ftp_password, start_ftp_server_with_root, start_http_server,
@@ -36,7 +40,7 @@ use rustterm_core::macros::{run_macro_with_progress, MacroDefinition, MacroError
 use rustterm_core::manager::{ActiveSession, SessionManager};
 use rustterm_core::packages::{build_install_command, curated_network_packages, CliPackageEntry};
 use rustterm_core::platform::{
-    app_data_dir, default_logs_dir, set_private_dir_perms, vault_db_path,
+    app_data_dir, default_logs_dir, set_private_dir_perms, set_private_file_perms, vault_db_path,
 };
 use rustterm_core::pty::{spawn_local_pty, PtyConfig};
 use rustterm_core::remote_desktop::{
@@ -74,9 +78,9 @@ use rustterm_core::tunnels::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub struct TrackedTunnel {
     pub ssh_tab_id: String,
@@ -98,7 +102,9 @@ pub struct AppState {
     pub logs_dir: PathBuf,
     pub store: Arc<Mutex<Store>>,
     pub dek: Arc<Mutex<Option<DataEncryptionKey>>>,
-    pub last_activity: Arc<Mutex<Instant>>,
+    pub vault_kdf_sem: Arc<Semaphore>,
+    pub boot_instant: Instant,
+    pub last_activity_secs: Arc<AtomicU64>,
     pub autolock_minutes: Arc<Mutex<u64>>,
     pub sessions: Arc<SessionManager>,
     pub sftp_clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<SftpClient>>>>,
@@ -126,13 +132,22 @@ impl AppState {
     }
 
     pub fn from_parts(data_dir: PathBuf, logs_dir: PathBuf, store: Store) -> Self {
+        let initial_autolock = store
+            .get_setting("vault_autolock_minutes")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|m| m.min(1440))
+            .unwrap_or(15);
         Self {
             data_dir,
             logs_dir,
             store: Arc::new(Mutex::new(store)),
             dek: Arc::new(Mutex::new(None)),
-            last_activity: Arc::new(Mutex::new(Instant::now())),
-            autolock_minutes: Arc::new(Mutex::new(15)),
+            vault_kdf_sem: Arc::new(Semaphore::new(1)),
+            boot_instant: Instant::now(),
+            last_activity_secs: Arc::new(AtomicU64::new(0)),
+            autolock_minutes: Arc::new(Mutex::new(initial_autolock)),
             sessions: Arc::new(SessionManager::new()),
             sftp_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ftp_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -228,7 +243,7 @@ impl AppState {
                         || sync_map
                             .as_ref()
                             .and_then(|m| m.get(tid.as_str()).copied())
-                            .unwrap_or(true)
+                            .unwrap_or(false)
                 })
                 .map(|(tid, tx)| (tid.clone(), tx.clone()))
                 .collect()
@@ -247,9 +262,8 @@ impl AppState {
     }
 
     pub fn touch(&self) {
-        if let Ok(mut guard) = self.last_activity.lock() {
-            *guard = Instant::now();
-        }
+        let secs = self.boot_instant.elapsed().as_secs();
+        self.last_activity_secs.store(secs, Ordering::Relaxed);
     }
 
     /// Locks the vault (drops & zeroizes DEK via `ZeroizeOnDrop`) without interrupting active sessions.
@@ -267,15 +281,87 @@ impl AppState {
         if timeout_mins == 0 {
             return false;
         }
-        let elapsed = self
-            .last_activity
-            .lock()
-            .expect("activity mutex")
-            .elapsed();
-        if elapsed >= Duration::from_secs(timeout_mins * 60) {
+        let now_secs = self.boot_instant.elapsed().as_secs();
+        let last_secs = self.last_activity_secs.load(Ordering::Relaxed);
+        let idle_secs = now_secs.saturating_sub(last_secs);
+        let threshold_secs = timeout_mins.min(1440).saturating_mul(60);
+        if idle_secs >= threshold_secs {
             return self.lock_vault_now();
         }
         false
+    }
+
+    pub fn get_app_settings_inner(&self) -> Result<AppSettingsDto, String> {
+        let map = self
+            .store
+            .lock()
+            .map_err(|e| e.to_string())?
+            .list_settings()
+            .map_err(|e| e.to_string())?;
+        let parse_bool = |k: &str, default: bool| {
+            map.get(k)
+                .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                .unwrap_or(default)
+        };
+        let vault_autolock_minutes = map
+            .get("vault_autolock_minutes")
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|m| m.min(1440))
+            .unwrap_or_else(|| *self.autolock_minutes.lock().expect("autolock mutex"));
+        let font_size = map
+            .get("font_size")
+            .and_then(|v| v.parse::<u16>().ok())
+            .map(|n| n.clamp(9, 28))
+            .unwrap_or(13);
+        let scrollback_lines = map
+            .get("scrollback_lines")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|n| n.clamp(500, 100_000))
+            .unwrap_or(10_000);
+        Ok(AppSettingsDto {
+            strict_tofu: parse_bool("strict_tofu", false),
+            vault_autolock_minutes,
+            font_size,
+            scrollback_lines,
+            copy_on_select: parse_bool("copy_on_select", true),
+        })
+    }
+
+    pub fn save_app_settings_inner(&self, input: AppSettingsDto) -> Result<AppSettingsDto, String> {
+        let clamped = AppSettingsDto {
+            strict_tofu: input.strict_tofu,
+            vault_autolock_minutes: input.vault_autolock_minutes.min(1440),
+            font_size: input.font_size.clamp(9, 28),
+            scrollback_lines: input.scrollback_lines.clamp(500, 100_000),
+            copy_on_select: input.copy_on_select,
+        };
+        {
+            let store = self.store.lock().map_err(|e| e.to_string())?;
+            store
+                .set_setting("strict_tofu", if clamped.strict_tofu { "true" } else { "false" })
+                .map_err(|e| e.to_string())?;
+            store
+                .set_setting(
+                    "vault_autolock_minutes",
+                    &clamped.vault_autolock_minutes.to_string(),
+                )
+                .map_err(|e| e.to_string())?;
+            store
+                .set_setting("font_size", &clamped.font_size.to_string())
+                .map_err(|e| e.to_string())?;
+            store
+                .set_setting("scrollback_lines", &clamped.scrollback_lines.to_string())
+                .map_err(|e| e.to_string())?;
+            store
+                .set_setting(
+                    "copy_on_select",
+                    if clamped.copy_on_select { "true" } else { "false" },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        *self.autolock_minutes.lock().map_err(|e| e.to_string())? = clamped.vault_autolock_minutes;
+        self.touch();
+        Ok(clamped)
     }
 
     /// Stops all tunnels associated with `tab_id`.
@@ -529,28 +615,67 @@ pub fn vault_status(state: State<'_, AppState>) -> Result<VaultStatusResponse, S
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettingsDto {
+    pub strict_tofu: bool,
+    pub vault_autolock_minutes: u64,
+    pub font_size: u16,
+    pub scrollback_lines: u32,
+    pub copy_on_select: bool,
+}
+
+#[tauri::command]
+pub fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettingsDto, String> {
+    state.get_app_settings_inner()
+}
+
+#[tauri::command]
+pub fn save_app_settings(
+    state: State<'_, AppState>,
+    settings: AppSettingsDto,
+) -> Result<AppSettingsDto, String> {
+    state.save_app_settings_inner(settings)
+}
+
 #[tauri::command]
 pub async fn vault_init(
     state: State<'_, AppState>,
-    mut master_password: String,
+    master_password: String,
 ) -> Result<bool, String> {
+    let master_password = Zeroizing::new(master_password);
     if master_password.len() < 8 {
-        master_password.zeroize();
         return Err("Master password must be at least 8 characters".into());
     }
-    let store = Arc::clone(&state.store);
-    let dek = tokio::task::spawn_blocking(move || {
-        let res = store
-            .lock()
-            .map_err(|e| e.to_string())?
-            .initialize_vault(&master_password)
-            .map_err(|e| e.to_string());
-        master_password.zeroize();
-        res
+    let _permit = state
+        .vault_kdf_sem
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        if store.is_vault_initialized().map_err(|e| e.to_string())? {
+            return Err("vault already initialized".into());
+        }
+    }
+
+    // Run Argon2id KDF and AES-GCM wrapping OUTSIDE Mutex<Store>
+    let (salt, wrapped_dek, verifier, dek) = tokio::task::spawn_blocking(move || {
+        let salt = generate_salt();
+        let kek = derive_master_key(&master_password, &salt).map_err(|e| e.to_string())?;
+        let dek = generate_dek();
+        let wrapped_dek = wrap_dek(&kek, &dek).map_err(|e| e.to_string())?;
+        let verifier = encrypt_secret(&dek, b"RUSTTERM_VAULT_V1").map_err(|e| e.to_string())?;
+        Ok::<_, String>((salt, wrapped_dek, verifier, dek))
     })
     .await
     .map_err(|e| e.to_string())??;
 
+    state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .write_vault_meta_init(&salt, &wrapped_dek, &verifier)
+        .map_err(|e| e.to_string())?;
     *state.dek.lock().map_err(|e| e.to_string())? = Some(dek);
     state.touch();
     Ok(true)
@@ -559,17 +684,31 @@ pub async fn vault_init(
 #[tauri::command]
 pub async fn vault_unlock(
     state: State<'_, AppState>,
-    mut master_password: String,
+    master_password: String,
 ) -> Result<bool, String> {
-    let store = Arc::clone(&state.store);
+    let master_password = Zeroizing::new(master_password);
+    let _permit = state
+        .vault_kdf_sem
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    let meta = state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .read_vault_meta()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "vault is not initialized".to_string())?;
+
+    // Run Argon2id KDF and AES-GCM verification OUTSIDE Mutex<Store>
     let dek = tokio::task::spawn_blocking(move || {
-        let res = store
-            .lock()
-            .map_err(|e| e.to_string())?
-            .unlock_vault(&master_password)
-            .map_err(|e| e.to_string());
-        master_password.zeroize();
-        res
+        let kek = derive_master_key(&master_password, &meta.salt).map_err(|e| e.to_string())?;
+        let dek = unwrap_dek(&kek, &meta.wrapped_dek).map_err(|e| e.to_string())?;
+        let check = decrypt_secret(&dek, &meta.verifier).map_err(|e| e.to_string())?;
+        if &*check != b"RUSTTERM_VAULT_V1" {
+            return Err("invalid master password or corrupted vault ciphertext".into());
+        }
+        Ok::<_, String>(dek)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -589,39 +728,56 @@ pub fn vault_lock(app: AppHandle, state: State<'_, AppState>) -> Result<bool, St
 #[tauri::command]
 pub async fn vault_rotate_password(
     state: State<'_, AppState>,
-    mut new_password: String,
+    new_password: String,
 ) -> Result<bool, String> {
+    let new_password = Zeroizing::new(new_password);
     if new_password.len() < 8 {
-        new_password.zeroize();
         return Err("New master password must be at least 8 characters".into());
     }
-    let store = Arc::clone(&state.store);
-    let dek_arc = Arc::clone(&state.dek);
-    tokio::task::spawn_blocking(move || {
-        let dek_guard = dek_arc.lock().map_err(|e| e.to_string())?;
-        let dek = dek_guard
+    let _permit = state
+        .vault_kdf_sem
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    let current_dek = {
+        let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+        dek_guard
             .as_ref()
-            .ok_or_else(|| "Vault is locked; unlock before rotating master password".to_string())?;
-        let res = store
-            .lock()
-            .map_err(|e| e.to_string())?
-            .rotate_master_password(dek, &new_password)
-            .map_err(|e| e.to_string());
-        new_password.zeroize();
-        res
+            .cloned()
+            .ok_or_else(|| "Vault is locked; unlock before rotating master password".to_string())?
+    };
+
+    // Run Argon2id KDF OUTSIDE Mutex<Store> and Mutex<dek>
+    let (new_salt, new_wrapped) = tokio::task::spawn_blocking(move || {
+        let new_salt = generate_salt();
+        let new_kek = derive_master_key(&new_password, &new_salt).map_err(|e| e.to_string())?;
+        let new_wrapped = wrap_dek(&new_kek, &current_dek).map_err(|e| e.to_string())?;
+        Ok::<_, String>((new_salt, new_wrapped))
     })
     .await
     .map_err(|e| e.to_string())??;
 
+    state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .write_vault_meta_rotated(&new_salt, &new_wrapped)
+        .map_err(|e| e.to_string())?;
     state.touch();
     Ok(true)
 }
 
 #[tauri::command]
 pub fn set_vault_timeout_minutes(state: State<'_, AppState>, minutes: u64) -> Result<u64, String> {
-    *state.autolock_minutes.lock().map_err(|e| e.to_string())? = minutes;
+    let clamped = minutes.min(1440);
+    *state.autolock_minutes.lock().map_err(|e| e.to_string())? = clamped;
+    let _ = state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .set_setting("vault_autolock_minutes", &clamped.to_string());
     state.touch();
-    Ok(minutes)
+    Ok(clamped)
 }
 
 // =========================================================================
@@ -926,6 +1082,17 @@ pub struct OpenSshTabInput {
     pub legacy_compat: Option<bool>,
     pub syntax_highlight: Option<bool>,
     pub logging_enabled: Option<bool>,
+}
+
+impl Drop for OpenSshTabInput {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.password {
+            pw.zeroize();
+        }
+        if let Some(ref mut pp) = self.private_key_passphrase {
+            pp.zeroize();
+        }
+    }
 }
 
 impl std::fmt::Debug for OpenSshTabInput {
@@ -2436,15 +2603,27 @@ pub async fn ftp_delete_dir(
         .map_err(|e| e.to_string())
 }
 
+fn validate_ftp_raw_command(cmd: &str) -> Result<&str, String> {
+    if cmd.contains('\r') || cmd.contains('\n') || cmd.contains('\0') {
+        return Err("FTP command must not contain CR, LF, or NUL control characters".into());
+    }
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Err("FTP command cannot be empty".into());
+    }
+    Ok(trimmed)
+}
+
 #[tauri::command]
 pub async fn ftp_raw_command(
     state: State<'_, AppState>,
     tab_id: String,
     command: String,
 ) -> Result<FtpRawReplyDto, String> {
+    let clean_cmd = validate_ftp_raw_command(&command)?;
     let client = get_ftp_client(&state, &tab_id).await?;
     let (code, message) = client
-        .raw_command(&command)
+        .raw_command(clean_cmd)
         .await
         .map_err(|e| e.to_string())?;
     Ok(FtpRawReplyDto { code, message })
@@ -3229,7 +3408,7 @@ pub fn launch_remote_desktop(
     let dry_run = input.dry_run.unwrap_or(false);
     let mut rdp_opts_for_file: Option<RdpLaunchOptions> = None;
 
-    let spec = match proto_lower.as_str() {
+    let mut spec = match proto_lower.as_str() {
         "rdp" => {
             let h = input
                 .host
@@ -3286,8 +3465,9 @@ pub fn launch_remote_desktop(
             ));
         }
         if let Some(ref opts) = rdp_opts_for_file {
-            if spec.args.iter().any(|a| a.ends_with(".rdp")) {
-                write_temp_rdp_file(opts).map_err(|e| e.to_string())?;
+            if let Some(arg) = spec.args.iter_mut().find(|a| a.ends_with(".rdp")) {
+                let rdp_path = write_temp_rdp_file(opts).map_err(|e| e.to_string())?;
+                *arg = rdp_path.to_string_lossy().into_owned();
             }
         }
     }
@@ -3386,6 +3566,14 @@ pub struct OpenRdpViewerInput {
     pub trust_cert_sha256: Option<String>,
 }
 
+impl Drop for OpenRdpViewerInput {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.password {
+            pw.zeroize();
+        }
+    }
+}
+
 impl std::fmt::Debug for OpenRdpViewerInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenRdpViewerInput")
@@ -3409,6 +3597,14 @@ pub struct OpenVncViewerInput {
     pub saved_session_id: Option<String>,
     pub source_label: Option<String>,
     pub auto_sync_clipboard: Option<bool>,
+}
+
+impl Drop for OpenVncViewerInput {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.password {
+            pw.zeroize();
+        }
+    }
 }
 
 impl std::fmt::Debug for OpenVncViewerInput {
@@ -3570,7 +3766,7 @@ fn spawn_viewer_event_pump(
                         .lock()
                         .ok()
                         .and_then(|m| m.get(&tab_id).copied())
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     if let Ok(mut clip) = shared_clipboard.lock() {
                         *clip = text.clone();
                     }
@@ -3586,7 +3782,7 @@ fn spawn_viewer_event_pump(
                                         sync_map
                                             .as_ref()
                                             .and_then(|m| m.get(tid.as_str()).copied())
-                                            .unwrap_or(true)
+                                            .unwrap_or(false)
                                     })
                                     .map(|(tid, tx)| (tid.clone(), tx.clone()))
                                     .collect()
@@ -3696,9 +3892,10 @@ pub async fn open_rdp_viewer(
         }
     };
 
-    let auto_sync = input.auto_sync_clipboard.unwrap_or(true);
+    let auto_sync = input.auto_sync_clipboard.unwrap_or(false);
     let source_label = input
         .source_label
+        .take()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("RDP {host_port}"));
 
@@ -3711,7 +3908,7 @@ pub async fn open_rdp_viewer(
         port: input.port,
         username,
         password,
-        domain: input.domain,
+        domain: input.domain.take(),
         width: input.width.unwrap_or(1280),
         height: input.height.unwrap_or(800),
         trusted_cert_sha256,
@@ -3759,9 +3956,10 @@ pub async fn open_vnc_viewer(
         .clone()
         .unwrap_or_else(|| format!("vnc-{}", Uuid::new_v4()));
     let host_port = format!("{host}:{}", input.port);
-    let auto_sync = input.auto_sync_clipboard.unwrap_or(true);
+    let auto_sync = input.auto_sync_clipboard.unwrap_or(false);
     let source_label = input
         .source_label
+        .take()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("VNC {host_port}"));
 
@@ -3997,7 +4195,7 @@ async fn export_profile_to_file_inner(
     state: &AppState,
     profile_name: String,
     format: String,
-    mut passphrase: Option<String>,
+    passphrase: Option<String>,
     strip_secrets: bool,
     destination_dir: Option<String>,
 ) -> Result<ExportFileResultDto, String> {
@@ -4037,47 +4235,62 @@ async fn export_profile_to_file_inner(
     let filename = format!("{slug}-{stamp}.{ext}");
     let target_path = safe_download_target(&dest_dir, &filename).map_err(|e| e.to_string())?;
 
-    let store = Arc::clone(&state.store);
-    let dek_arc = Arc::clone(&state.dek);
-    tokio::task::spawn_blocking(move || {
-        let store_guard = store.lock().map_err(|e| e.to_string())?;
-        let dek_guard = dek_arc.lock().map_err(|e| e.to_string())?;
+    let passphrase = passphrase.map(Zeroizing::new);
+    if fmt == "enc" {
+        let pw_len = passphrase.as_deref().map(|p| p.chars().count()).unwrap_or(0);
+        if pw_len < MIN_EXPORT_PASSPHRASE_LEN {
+            return Err(format!(
+                "Export passphrase must be at least {MIN_EXPORT_PASSPHRASE_LEN} characters"
+            ));
+        }
+    }
 
-        let folders_count = store_guard.list_folders().map_err(|e| e.to_string())?.len();
-        let sessions_count = store_guard.list_sessions().map_err(|e| e.to_string())?.len();
-        let tunnels_count = store_guard.list_tunnels().map_err(|e| e.to_string())?.len();
-        let snippets_count = store_guard.list_snippets().map_err(|e| e.to_string())?.len();
-        let macros_count = store_guard.list_macros().map_err(|e| e.to_string())?.len();
+    let _permit = if fmt == "enc" {
+        Some(
+            state
+                .vault_kdf_sem
+                .acquire()
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    // Build single snapshot while briefly holding Store + DEK locks, then drop locks BEFORE Argon2id
+    let snapshot = {
+        let store_guard = state.store.lock().map_err(|e| e.to_string())?;
+        let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+        build_profile_bundle_snapshot(
+            &store_guard,
+            &effective_name,
+            WorkspaceSettings::default(),
+            vec![],
+            fmt == "json" || strip_secrets,
+            dek_guard.as_ref(),
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let folders_count = snapshot.folders.len();
+        let sessions_count = snapshot.sessions.len();
+        let tunnels_count = snapshot.tunnels.len();
+        let snippets_count = snapshot.snippets.len();
+        let macros_count = snapshot.macros.len();
 
         let (payload, included_secrets) = if fmt == "json" {
-            let json = export_plain_json_profile(
-                &store_guard,
-                &effective_name,
-                WorkspaceSettings::default(),
-                vec![],
-            )
-            .map_err(|e| e.to_string())?;
+            let json = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
             (json.into_bytes(), false)
         } else {
-            let pw = passphrase.as_deref().unwrap_or("");
-            let bytes = export_encrypted_profile(
-                &store_guard,
-                &effective_name,
-                WorkspaceSettings::default(),
-                vec![],
-                pw,
-                strip_secrets,
-                dek_guard.as_ref(),
-            )
-            .map_err(|e| e.to_string())?;
+            let pw = passphrase.as_deref().map(String::as_str).unwrap_or("");
+            let bytes = seal_profile_bundle(&snapshot, pw).map_err(|e| e.to_string())?;
             (bytes, !strip_secrets)
         };
-        if let Some(ref mut pw) = passphrase {
-            pw.zeroize();
-        }
 
         std::fs::write(&target_path, &payload)
             .map_err(|e| format!("Failed to write export file: {e}"))?;
+        let _ = set_private_file_perms(&target_path);
 
         Ok(ExportFileResultDto {
             file_path: target_path.to_string_lossy().into_owned(),
@@ -4099,12 +4312,10 @@ async fn import_profile_from_content_inner(
     state: &AppState,
     format: String,
     content: String,
-    mut passphrase: Option<String>,
+    passphrase: Option<String>,
 ) -> Result<ImportSummary, String> {
+    let passphrase = passphrase.map(Zeroizing::new);
     if content.len() > MAX_PROFILE_IMPORT_BYTES {
-        if let Some(ref mut pw) = passphrase {
-            pw.zeroize();
-        }
         return Err("Profile import content exceeds the 16 MiB safety limit".into());
     }
 
@@ -4124,37 +4335,53 @@ async fn import_profile_from_content_inner(
         }
     };
 
-    let store = Arc::clone(&state.store);
-    let dek_arc = Arc::clone(&state.dek);
+    if treat_as_json {
+        let store = Arc::clone(&state.store);
+        let owned_trimmed = trimmed.to_string();
+        return tokio::task::spawn_blocking(move || {
+            let store_guard = store.lock().map_err(|e| e.to_string())?;
+            import_plain_json_profile(&store_guard, &owned_trimmed).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    let _permit = state
+        .vault_kdf_sem
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
     let owned_trimmed = trimmed.to_string();
 
+    // Decode & decrypt OUTSIDE Mutex<Store> so Argon2id never blocks other UI commands
+    let mut bundle = tokio::task::spawn_blocking(move || {
+        let compact_b64: String = owned_trimmed
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let bytes = B64
+            .decode(&compact_b64)
+            .map_err(|_| "Invalid bundle format: expected .rustterm.enc (Base64) or .json".to_string())?;
+        if bytes.len() < 4 || &bytes[..4] != b"RTB1" {
+            return Err("Invalid bundle format: expected .rustterm.enc (RTB1 header) or .json".into());
+        }
+        let pw = passphrase
+            .as_deref()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Decryption passphrase is required for .rustterm.enc bundles".to_string())?;
+        unseal_profile_bundle(&bytes, pw).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let store = Arc::clone(&state.store);
+    let dek_arc = Arc::clone(&state.dek);
     tokio::task::spawn_blocking(move || {
         let store_guard = store.lock().map_err(|e| e.to_string())?;
         let dek_guard = dek_arc.lock().map_err(|e| e.to_string())?;
-        let res = if treat_as_json {
-            import_plain_json_profile(&store_guard, &owned_trimmed).map_err(|e| e.to_string())
-        } else {
-            let compact_b64: String = owned_trimmed
-                .chars()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect();
-            let bytes = B64
-                .decode(&compact_b64)
-                .map_err(|_| "Invalid bundle format: expected .rustterm.enc (Base64) or .json".to_string())?;
-            if bytes.len() < 4 || &bytes[..4] != b"RTB1" {
-                return Err("Invalid bundle format: expected .rustterm.enc (RTB1 header) or .json".into());
-            }
-            let pw = passphrase
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Decryption passphrase is required for .rustterm.enc bundles".to_string())?;
-            import_encrypted_profile_summary(&store_guard, &bytes, pw, dek_guard.as_ref())
-                .map_err(|e| e.to_string())
-        };
-        if let Some(ref mut pw) = passphrase {
-            pw.zeroize();
-        }
-        res
+        apply_profile_bundle_import(&store_guard, &mut bundle, dek_guard.as_ref(), false)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4164,26 +4391,36 @@ async fn import_profile_from_content_inner(
 pub async fn export_profile_bundle(
     state: State<'_, AppState>,
     profile_name: String,
-    mut passphrase: String,
+    passphrase: String,
     strip_secrets: bool,
 ) -> Result<String, String> {
-    let store = Arc::clone(&state.store);
-    let dek_arc = Arc::clone(&state.dek);
-    tokio::task::spawn_blocking(move || {
-        let store_guard = store.lock().map_err(|e| e.to_string())?;
-        let dek_guard = dek_arc.lock().map_err(|e| e.to_string())?;
-        let bytes = export_encrypted_profile(
+    let passphrase = Zeroizing::new(passphrase);
+    if passphrase.chars().count() < MIN_EXPORT_PASSPHRASE_LEN {
+        return Err(format!(
+            "Export passphrase must be at least {MIN_EXPORT_PASSPHRASE_LEN} characters"
+        ));
+    }
+    let _permit = state
+        .vault_kdf_sem
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    let snapshot = {
+        let store_guard = state.store.lock().map_err(|e| e.to_string())?;
+        let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+        build_profile_bundle_snapshot(
             &store_guard,
             &profile_name,
             WorkspaceSettings::default(),
             vec![],
-            &passphrase,
             strip_secrets,
             dek_guard.as_ref(),
         )
-        .map_err(|e| e.to_string());
-        passphrase.zeroize();
-        bytes.map(|b| B64.encode(b))
+        .map_err(|e| e.to_string())?
+    };
+    tokio::task::spawn_blocking(move || {
+        let bytes = seal_profile_bundle(&snapshot, &passphrase).map_err(|e| e.to_string())?;
+        Ok(B64.encode(bytes))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4268,7 +4505,7 @@ mod tests {
 
     #[test]
     fn idle_autolock_triggers_when_elapsed_exceeds_timeout() {
-        let state = test_state();
+        let mut state = test_state();
         let dek = state
             .store
             .lock()
@@ -4277,7 +4514,8 @@ mod tests {
             .unwrap();
         *state.dek.lock().unwrap() = Some(dek);
         *state.autolock_minutes.lock().unwrap() = 1;
-        *state.last_activity.lock().unwrap() = Instant::now() - Duration::from_secs(120);
+        state.boot_instant = Instant::now() - Duration::from_secs(120);
+        state.last_activity_secs.store(0, Ordering::Relaxed);
 
         assert!(state.check_idle_autolock());
         assert!(state.dek.lock().unwrap().is_none());
@@ -4926,5 +5164,46 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].status, "error");
         assert!(res[0].error.as_deref().unwrap_or("").contains("channel closed"));
+    }
+
+    #[test]
+    fn check_idle_autolock_handles_u64_max_without_overflow_and_zero_timeout() {
+        let state = test_state();
+        let dek = state.store.lock().unwrap().initialize_vault("MasterPass!1").unwrap();
+        *state.dek.lock().unwrap() = Some(dek);
+
+        *state.autolock_minutes.lock().unwrap() = u64::MAX;
+        assert!(!state.check_idle_autolock());
+
+        *state.autolock_minutes.lock().unwrap() = 0;
+        assert!(!state.check_idle_autolock());
+    }
+
+    #[test]
+    fn ftp_raw_command_rejects_crlf_injection() {
+        assert!(validate_ftp_raw_command("PWD").is_ok());
+        assert!(validate_ftp_raw_command("NOOP\r\nDELE /etc/hosts").is_err());
+        assert!(validate_ftp_raw_command("STAT\nQUIT").is_err());
+        assert!(validate_ftp_raw_command("   ").is_err());
+    }
+
+    #[test]
+    fn app_settings_roundtrip_persists_strict_tofu() {
+        let state = test_state();
+        let defaults = state.get_app_settings_inner().unwrap();
+        assert!(!defaults.strict_tofu);
+        assert_eq!(defaults.vault_autolock_minutes, 15);
+
+        let updated = AppSettingsDto {
+            strict_tofu: true,
+            vault_autolock_minutes: 30,
+            font_size: 15,
+            scrollback_lines: 25000,
+            copy_on_select: false,
+        };
+        let saved = state.save_app_settings_inner(updated.clone()).unwrap();
+        assert_eq!(saved, updated);
+        assert_eq!(state.get_app_settings_inner().unwrap(), updated);
+        assert_eq!(*state.autolock_minutes.lock().unwrap(), 30);
     }
 }

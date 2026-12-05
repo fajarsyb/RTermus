@@ -21,6 +21,8 @@ use crate::store::{
     EncryptedSshKey, Folder, SessionRecord, Store, StoreError, StoredSnippet, StoredTunnel,
 };
 
+pub const MIN_EXPORT_PASSPHRASE_LEN: usize = 12;
+
 #[derive(Debug, Error)]
 pub enum CustomizerError {
     #[error("store error: {0}")]
@@ -31,6 +33,8 @@ pub enum CustomizerError {
     Json(#[from] serde_json::Error),
     #[error("vault must be unlocked to export or import secrets")]
     VaultLocked,
+    #[error("export passphrase must be at least {0} characters")]
+    WeakPassphrase(usize),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +109,14 @@ pub struct WorkspaceProfileBundle {
     pub snippets: Vec<StoredSnippet>,
     #[serde(default)]
     pub macros: Vec<MacroDefinition>,
+}
+
+impl Drop for WorkspaceProfileBundle {
+    fn drop(&mut self) {
+        for secret in self.portable_session_secrets.values_mut() {
+            secret.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +198,61 @@ fn build_profile_bundle(
     })
 }
 
+/// Builds an in-memory snapshot of the workspace from `Store` so callers can drop the `Store`
+/// lock before running Argon2id/AES-GCM encryption.
+pub fn build_profile_bundle_snapshot(
+    store: &Store,
+    profile_name: &str,
+    settings: WorkspaceSettings,
+    custom_syntax_rules: Vec<SyntaxRule>,
+    strip_secrets: bool,
+    source_dek: Option<&DataEncryptionKey>,
+) -> Result<WorkspaceProfileBundle, CustomizerError> {
+    build_profile_bundle(
+        store,
+        profile_name,
+        settings,
+        custom_syntax_rules,
+        strip_secrets,
+        source_dek,
+    )
+}
+
+/// Seals a pre-built `WorkspaceProfileBundle` snapshot using Argon2id + AES-256-GCM without holding `Store`.
+pub fn seal_profile_bundle(
+    bundle: &WorkspaceProfileBundle,
+    export_passphrase: &str,
+) -> Result<Vec<u8>, CustomizerError> {
+    if export_passphrase.chars().count() < MIN_EXPORT_PASSPHRASE_LEN {
+        return Err(CustomizerError::WeakPassphrase(MIN_EXPORT_PASSPHRASE_LEN));
+    }
+    let mut json = serde_json::to_vec(bundle)?;
+    let encrypted = encrypt_export_bundle(export_passphrase, &json);
+    json.zeroize();
+    Ok(encrypted?)
+}
+
+/// Decrypts an encrypted `.rustterm.enc` byte bundle into a `WorkspaceProfileBundle` without holding `Store`.
+pub fn unseal_profile_bundle(
+    encrypted_bytes: &[u8],
+    export_passphrase: &str,
+) -> Result<WorkspaceProfileBundle, CustomizerError> {
+    let mut plain = decrypt_export_bundle(export_passphrase, encrypted_bytes)?;
+    let parsed = serde_json::from_slice(&plain);
+    plain.zeroize();
+    Ok(parsed?)
+}
+
+/// Applies a decrypted `WorkspaceProfileBundle` into `Store` atomically under a savepoint.
+pub fn apply_profile_bundle_import(
+    store: &Store,
+    bundle: &mut WorkspaceProfileBundle,
+    dest_dek: Option<&DataEncryptionKey>,
+    force_strip_secrets: bool,
+) -> Result<ImportSummary, CustomizerError> {
+    apply_bundle_import(store, bundle, dest_dek, force_strip_secrets)
+}
+
 /// Exports the workspace to an encrypted `.rustterm.enc` byte bundle.
 /// Setting `strip_secrets = true` wipes all credentials and SSH keys for safe team distribution.
 /// Setting `strip_secrets = false` requires `source_dek` so secrets are re-sealed portably.
@@ -198,7 +265,10 @@ pub fn export_encrypted_profile(
     strip_secrets: bool,
     source_dek: Option<&DataEncryptionKey>,
 ) -> Result<Vec<u8>, CustomizerError> {
-    let mut bundle = build_profile_bundle(
+    if export_passphrase.chars().count() < MIN_EXPORT_PASSPHRASE_LEN {
+        return Err(CustomizerError::WeakPassphrase(MIN_EXPORT_PASSPHRASE_LEN));
+    }
+    let bundle = build_profile_bundle(
         store,
         profile_name,
         settings,
@@ -206,14 +276,7 @@ pub fn export_encrypted_profile(
         strip_secrets,
         source_dek,
     )?;
-
-    let mut json = serde_json::to_vec(&bundle)?;
-    for secret in bundle.portable_session_secrets.values_mut() {
-        secret.zeroize();
-    }
-    let encrypted = encrypt_export_bundle(export_passphrase, &json)?;
-    json.zeroize();
-    Ok(encrypted)
+    seal_profile_bundle(&bundle, export_passphrase)
 }
 
 /// Exports the workspace to a secret-free pretty-printed `.rustterm.json` string.
@@ -331,8 +394,20 @@ fn apply_bundle_import(
             }
             let existing = store.get_session(&s.id)?;
             if is_stripped {
-                s.encrypted_secret = existing.as_ref().and_then(|e| e.encrypted_secret.clone());
-                s.ssh_key_id = existing.as_ref().and_then(|e| e.ssh_key_id.clone());
+                // Only preserve local Vault credentials if endpoint identity is unchanged (blocks CWE-287 credential redirection)
+                let same_endpoint = existing.as_ref().is_some_and(|e| {
+                    e.protocol == s.protocol
+                        && e.host == s.host
+                        && e.port == s.port
+                        && e.username == s.username
+                });
+                if same_endpoint {
+                    s.encrypted_secret = existing.as_ref().and_then(|e| e.encrypted_secret.clone());
+                    s.ssh_key_id = existing.as_ref().and_then(|e| e.ssh_key_id.clone());
+                } else {
+                    s.encrypted_secret = None;
+                    s.ssh_key_id = None;
+                }
             } else {
                 if let (Some(dek), Some(raw_secret)) =
                     (dest_dek, bundle.portable_session_secrets.get(&s.id))
@@ -578,10 +653,10 @@ mod tests {
         other.id = "sess-other".into();
         dst.upsert_session(&other).unwrap();
 
-        // Build source with updated host + a macro
+        // Build source with updated metadata (same host/port/user/protocol) + a macro
         let src = Store::open_in_memory().unwrap();
         let mut updated_s1 = local_s1.clone();
-        updated_s1.host = Some("10.0.0.99".into());
+        updated_s1.name = "Edge-01 Updated".into();
         updated_s1.encrypted_secret = None;
         updated_s1.ssh_key_id = None;
         src.upsert_session(&updated_s1).unwrap();
@@ -611,7 +686,7 @@ mod tests {
         assert_eq!(summary_enc.macros_imported, 1);
         assert!(!summary_enc.included_secrets);
         let after_enc = dst.get_session("sess-1").unwrap().unwrap();
-        assert_eq!(after_enc.host.as_deref(), Some("10.0.0.99"));
+        assert_eq!(after_enc.name, "Edge-01 Updated");
         assert_eq!(after_enc.ssh_key_id.as_deref(), Some("key-local"));
         assert_eq!(
             &*decrypt_secret(&dst_dek, after_enc.encrypted_secret.as_ref().unwrap()).unwrap(),
@@ -762,5 +837,96 @@ mod tests {
         assert_eq!(tv.session_id.as_deref(), Some("sess-orphan"));
         let td = tunnels.iter().find(|t| t.id == "tun-dangling").unwrap();
         assert_eq!(td.session_id, None);
+    }
+
+    #[test]
+    fn rejects_short_export_passphrase_under_12_chars() {
+        let store = Store::open_in_memory().unwrap();
+        let err = export_encrypted_profile(
+            &store,
+            "ShortPass",
+            WorkspaceSettings::default(),
+            vec![],
+            "short123",
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CustomizerError::WeakPassphrase(MIN_EXPORT_PASSPHRASE_LEN)));
+
+        let ok = export_encrypted_profile(
+            &store,
+            "StrongPass",
+            WorkspaceSettings::default(),
+            vec![],
+            "StrongPass!12",
+            true,
+            None,
+        );
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn stripped_json_import_clears_credentials_when_host_or_port_changes() {
+        let dst = Store::open_in_memory().unwrap();
+        let dek = dst.initialize_vault("VaultMaster!99").unwrap();
+        let ct = encrypt_secret(&dek, b"local-secret-pw").unwrap();
+
+        let mut existing = SessionRecord::new_local("Edge-01", None);
+        existing.id = "sess-same-uuid".into();
+        existing.protocol = Protocol::Ssh;
+        existing.host = Some("192.0.2.10".into());
+        existing.port = Some(22);
+        existing.username = Some("admin".into());
+        existing.auth_type = AuthType::Password;
+        existing.encrypted_secret = Some(ct.clone());
+        dst.upsert_session(&existing).unwrap();
+
+        // 1. Same (protocol, host, port, username) -> preserves local encrypted secret
+        let mut benign = existing.clone();
+        benign.name = "Edge-01 Renamed".into();
+        benign.encrypted_secret = None;
+        let benign_bundle = WorkspaceProfileBundle {
+            schema_version: 3,
+            profile_name: "Benign".into(),
+            secrets_stripped: true,
+            settings: WorkspaceSettings::default(),
+            custom_syntax_rules: vec![],
+            folders: vec![],
+            ssh_keys: vec![],
+            sessions: vec![benign],
+            portable_session_secrets: HashMap::new(),
+            tunnels: vec![],
+            snippets: vec![],
+            macros: vec![],
+        };
+        import_plain_json_profile(&dst, &serde_json::to_string(&benign_bundle).unwrap()).unwrap();
+        let after_benign = dst.get_session("sess-same-uuid").unwrap().unwrap();
+        assert_eq!(after_benign.encrypted_secret, Some(ct));
+        assert_eq!(after_benign.name, "Edge-01 Renamed");
+
+        // 2. Modified host on same UUID -> MUST clear local encrypted_secret & ssh_key_id
+        let mut redirected = existing.clone();
+        redirected.host = Some("198.51.100.99".into());
+        redirected.encrypted_secret = None;
+        let redirected_bundle = WorkspaceProfileBundle {
+            schema_version: 3,
+            profile_name: "Redirected".into(),
+            secrets_stripped: true,
+            settings: WorkspaceSettings::default(),
+            custom_syntax_rules: vec![],
+            folders: vec![],
+            ssh_keys: vec![],
+            sessions: vec![redirected],
+            portable_session_secrets: HashMap::new(),
+            tunnels: vec![],
+            snippets: vec![],
+            macros: vec![],
+        };
+        import_plain_json_profile(&dst, &serde_json::to_string(&redirected_bundle).unwrap()).unwrap();
+        let after_redirect = dst.get_session("sess-same-uuid").unwrap().unwrap();
+        assert_eq!(after_redirect.host.as_deref(), Some("198.51.100.99"));
+        assert_eq!(after_redirect.encrypted_secret, None);
+        assert_eq!(after_redirect.ssh_key_id, None);
     }
 }

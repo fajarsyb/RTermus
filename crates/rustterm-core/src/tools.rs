@@ -17,6 +17,7 @@ use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
+use zeroize::Zeroize;
 
 use crate::known_hosts::format_sha256_fingerprint;
 
@@ -48,6 +49,12 @@ pub struct GeneratedKeyPair {
     pub public_key_openssh: String,
     pub private_key_pem: String,
     pub fingerprint_sha256: String,
+}
+
+impl Drop for GeneratedKeyPair {
+    fn drop(&mut self) {
+        self.private_key_pem.zeroize();
+    }
 }
 
 impl std::fmt::Debug for GeneratedKeyPair {

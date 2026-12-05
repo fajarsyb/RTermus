@@ -212,6 +212,13 @@ pub struct StoredSnippet {
     pub command: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct VaultMetaRecord {
+    pub salt: [u8; 16],
+    pub wrapped_dek: Vec<u8>,
+    pub verifier: Vec<u8>,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -413,6 +420,63 @@ impl Store {
                 r.get(0)
             })?;
         Ok(count > 0)
+    }
+
+    pub fn read_vault_meta(&self) -> Result<Option<VaultMetaRecord>, StoreError> {
+        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT salt, wrapped_dek, verifier FROM vault_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((salt_vec, wrapped_dek, verifier)) = row else {
+            return Ok(None);
+        };
+        if salt_vec.len() != 16 {
+            return Err(StoreError::Vault(VaultError::InvalidMasterPassword));
+        }
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&salt_vec);
+        Ok(Some(VaultMetaRecord {
+            salt,
+            wrapped_dek,
+            verifier,
+        }))
+    }
+
+    pub fn write_vault_meta_init(
+        &self,
+        salt: &[u8; 16],
+        wrapped_dek: &[u8],
+        verifier: &[u8],
+    ) -> Result<(), StoreError> {
+        if self.is_vault_initialized()? {
+            return Err(StoreError::VaultAlreadyInitialized);
+        }
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO vault_meta (id, salt, wrapped_dek, verifier, updated_at) VALUES (1, ?1, ?2, ?3, ?4)",
+            params![salt.as_slice(), wrapped_dek, verifier, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn write_vault_meta_rotated(
+        &self,
+        salt: &[u8; 16],
+        wrapped_dek: &[u8],
+    ) -> Result<(), StoreError> {
+        if !self.is_vault_initialized()? {
+            return Err(StoreError::VaultUninitialized);
+        }
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE vault_meta SET salt = ?1, wrapped_dek = ?2, updated_at = ?3 WHERE id = 1",
+            params![salt.as_slice(), wrapped_dek, now],
+        )?;
+        Ok(())
     }
 
     pub fn initialize_vault(&self, master_password: &str) -> Result<DataEncryptionKey, StoreError> {

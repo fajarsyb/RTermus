@@ -210,13 +210,20 @@ impl FtpInner {
     }
 
     async fn list_dir(&mut self, path: &str) -> Result<Vec<RemoteEntry>, FtpError> {
+        const MAX_FTP_LIST_BYTES: u64 = 16 * 1024 * 1024;
         self.cwd_only(path).await?;
-        let mut data = self.open_transfer("LIST", None).await?;
+        let data = self.open_transfer("LIST", None).await?;
         let mut raw = Vec::new();
-        tokio::time::timeout(self.timeout, data.read_to_end(&mut raw))
+        let mut limited = data.take(MAX_FTP_LIST_BYTES + 1);
+        tokio::time::timeout(self.timeout, limited.read_to_end(&mut raw))
             .await
             .map_err(|_| FtpError::Timeout)??;
-        drop(data);
+        drop(limited);
+        if (raw.len() as u64) > MAX_FTP_LIST_BYTES {
+            return Err(FtpError::Protocol(
+                "FTP directory listing exceeds 16 MiB safety limit".into(),
+            ));
+        }
         self.finish_transfer().await?;
 
         let listing = String::from_utf8_lossy(&raw);
@@ -603,15 +610,22 @@ impl FtpClient {
     }
 
     pub async fn read_text(&self, remote_path: &str) -> Result<String, FtpError> {
+        const MAX_TEXT_READ_BYTES: u64 = 8 * 1024 * 1024;
         sanitize_ftp_arg("remote_path", remote_path)?;
         let mut inner = self.inner.lock().await;
         let _ = inner.send_command("TYPE I").await;
-        let mut data = inner.open_transfer("RETR", Some(remote_path)).await?;
+        let data = inner.open_transfer("RETR", Some(remote_path)).await?;
         let mut raw = Vec::new();
-        tokio::time::timeout(inner.timeout, data.read_to_end(&mut raw))
+        let mut limited = data.take(MAX_TEXT_READ_BYTES + 1);
+        tokio::time::timeout(inner.timeout, limited.read_to_end(&mut raw))
             .await
             .map_err(|_| FtpError::Timeout)??;
-        drop(data);
+        drop(limited);
+        if (raw.len() as u64) > MAX_TEXT_READ_BYTES {
+            return Err(FtpError::Protocol(
+                "remote file exceeds 8 MiB quick-edit safety limit".into(),
+            ));
+        }
         inner.finish_transfer().await?;
         Ok(String::from_utf8_lossy(&raw).into_owned())
     }

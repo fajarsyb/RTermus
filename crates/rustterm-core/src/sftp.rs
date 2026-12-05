@@ -175,13 +175,43 @@ impl SftpClient {
             .map_err(|e| SftpError::Protocol(e.to_string()))
     }
 
-    /// Reads a remote UTF-8 text file for Quick Remote Edit (FR-205).
+    /// Reads a remote UTF-8 text file for Quick Remote Edit (FR-205), bounded to 8 MiB.
     pub async fn read_text(&self, remote_path: &str) -> Result<String, SftpError> {
-        let bytes = self
-            .session
-            .read(remote_path)
-            .await
-            .map_err(|e| SftpError::Protocol(e.to_string()))?;
+        const MAX_TEXT_READ_BYTES: u64 = 8 * 1024 * 1024;
+        if let Ok(meta) = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.session.metadata(remote_path),
+        )
+        .await
+        .map_err(|_| SftpError::Protocol("timed out inspecting remote file metadata".into()))?
+        {
+            if meta.size.unwrap_or(0) > MAX_TEXT_READ_BYTES {
+                return Err(SftpError::Protocol(
+                    "remote file exceeds 8 MiB quick-edit safety limit".into(),
+                ));
+            }
+        }
+        let mut src = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.session.open(remote_path),
+        )
+        .await
+        .map_err(|_| SftpError::Protocol("timed out opening remote file".into()))?
+        .map_err(|e| SftpError::Protocol(e.to_string()))?;
+        let mut bytes = Vec::new();
+        let mut limited = (&mut src).take(MAX_TEXT_READ_BYTES + 1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            limited.read_to_end(&mut bytes),
+        )
+        .await
+        .map_err(|_| SftpError::Protocol("timed out reading remote text file".into()))?
+        .map_err(|e| SftpError::Protocol(e.to_string()))?;
+        if (bytes.len() as u64) > MAX_TEXT_READ_BYTES {
+            return Err(SftpError::Protocol(
+                "remote file exceeds 8 MiB quick-edit safety limit".into(),
+            ));
+        }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
