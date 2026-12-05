@@ -1,6 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { LocalEntry } from "../types/rustterm";
+import type {
+  ExportFileResult,
+  ImportSummary,
+  LocalEntry,
+  MacroDefinition,
+  MacroProgressEvent,
+  MacroTabResult,
+} from "../types/rustterm";
 
 /**
  * Detects whether the frontend is running inside the native Tauri v2 desktop shell.
@@ -530,6 +537,23 @@ export const rusttermIpc = {
   listSnippets: () => invoke<StoredSnippetDto[]>("list_snippets"),
   upsertSnippet: (snippet: StoredSnippetDto) => invoke<void>("upsert_snippet", { snippet }),
   deleteSnippet: (id: string) => invoke<void>("delete_snippet", { id }),
+  listMacros: () => invoke<MacroDefinition[]>("list_macros"),
+  upsertMacro: (macroDef: MacroDefinition) =>
+    invoke<void>("upsert_macro", { macroDef }),
+  deleteMacro: (id: string) => invoke<void>("delete_macro", { id }),
+  runMacroOnTabs: (opts: {
+    runId?: string;
+    macroId: string;
+    tabIds: string[];
+    vars?: Record<string, string>;
+  }) =>
+    invoke<MacroTabResult[]>("run_macro_on_tabs", {
+      runId: opts.runId ?? null,
+      macroId: opts.macroId,
+      tabIds: opts.tabIds,
+      vars: opts.vars ?? {},
+    }),
+  cancelMacroRun: (runId: string) => invoke<boolean>("cancel_macro_run", { runId }),
 
   // Daemons, Tools, Packages & Customizer
   startDaemon: (kind: string, bind: string, rootDir?: string) =>
@@ -643,8 +667,32 @@ export const rusttermIpc = {
   listPackages: () => invoke<PackageCatalogItemDto[]>("list_packages"),
   exportProfileBundle: (profileName: string, passphrase: string, stripSecrets: boolean) =>
     invoke<string>("export_profile_bundle", { profileName, passphrase, stripSecrets }),
+  exportProfileToFile: (opts: {
+    profileName: string;
+    format: "enc" | "json";
+    passphrase?: string;
+    stripSecrets: boolean;
+    destinationDir?: string;
+  }) =>
+    invoke<ExportFileResult>("export_profile_to_file", {
+      profileName: opts.profileName,
+      format: opts.format,
+      passphrase: opts.passphrase ?? null,
+      stripSecrets: opts.stripSecrets,
+      destinationDir: opts.destinationDir ?? null,
+    }),
+  importProfileFromContent: (opts: {
+    format: "auto" | "enc" | "json";
+    content: string;
+    passphrase?: string;
+  }) =>
+    invoke<ImportSummary>("import_profile_from_content", {
+      format: opts.format,
+      content: opts.content,
+      passphrase: opts.passphrase ?? null,
+    }),
   importProfileBundle: (bundleB64: string, passphrase: string) =>
-    invoke<unknown>("import_profile_bundle", { bundleB64, passphrase }),
+    invoke<ImportSummary>("import_profile_bundle", { bundleB64, passphrase }),
 
   // Event Subscriptions
   onTerminalOutput: (cb: (payload: TerminalOutputEvent) => void): Promise<UnlistenFn> =>
@@ -673,6 +721,8 @@ export const rusttermIpc = {
     listen<RemoteFrameEvent>("remote:frame", (e) => cb(e.payload)),
   onRemoteFrameCopy: (cb: (payload: RemoteFrameCopyEvent) => void): Promise<UnlistenFn> =>
     listen<RemoteFrameCopyEvent>("remote:frame_copy", (e) => cb(e.payload)),
+  onMacroProgress: (cb: (payload: MacroProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<MacroProgressEvent>("macro:progress", (e) => cb(e.payload)),
   onRemoteClipboard: (cb: (payload: RemoteClipboardEvent) => void): Promise<UnlistenFn> =>
     listen<RemoteClipboardEvent>("remote:clipboard", (e) => cb(e.payload)),
   onRemoteError: (cb: (payload: RemoteStatusEvent) => void): Promise<UnlistenFn> =>

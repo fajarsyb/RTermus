@@ -98,6 +98,11 @@ pub fn run() {
             commands::list_snippets,
             commands::upsert_snippet,
             commands::delete_snippet,
+            commands::list_macros,
+            commands::upsert_macro,
+            commands::delete_macro,
+            commands::run_macro_on_tabs,
+            commands::cancel_macro_run,
             // Phase 4: Daemons, KeyGen, Subnet/Scanner, Diff, X11, Packages, Customizer
             commands::start_daemon,
             commands::stop_daemon,
@@ -121,6 +126,8 @@ pub fn run() {
             commands::remote_viewer_disconnect,
             commands::list_packages,
             commands::export_profile_bundle,
+            commands::export_profile_to_file,
+            commands::import_profile_from_content,
             commands::import_profile_bundle,
         ])
         .run(tauri::generate_context!())

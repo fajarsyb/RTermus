@@ -19,7 +19,8 @@ use base64::Engine;
 use chrono::Utc;
 use rustterm_core::crypto::{decrypt_secret, encrypt_secret, DataEncryptionKey};
 use rustterm_core::customizer::{
-    export_encrypted_profile, import_encrypted_profile, WorkspaceProfileBundle, WorkspaceSettings,
+    export_encrypted_profile, export_plain_json_profile, import_encrypted_profile_summary,
+    import_plain_json_profile, ImportSummary, WorkspaceSettings,
 };
 use rustterm_core::daemons::{
     start_ftp_server_with_root, start_http_server, start_syslog_receiver, start_tftp_server,
@@ -30,7 +31,8 @@ use rustterm_core::highlighter::highlight_line;
 use rustterm_core::local_fs::{
     default_local_dirs, list_local_dir, safe_download_target, DefaultLocalDirs, LocalEntry,
 };
-use rustterm_core::logger::SessionLogger;
+use rustterm_core::logger::{sanitize_log_filename, SessionLogger};
+use rustterm_core::macros::{run_macro_with_progress, MacroDefinition, MacroError};
 use rustterm_core::manager::{ActiveSession, SessionManager};
 use rustterm_core::packages::{build_install_command, curated_network_packages, CliPackageEntry};
 use rustterm_core::platform::{app_data_dir, default_logs_dir, vault_db_path};
@@ -92,6 +94,7 @@ pub struct AppState {
     pub sftp_clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<SftpClient>>>>,
     pub ftp_clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<FtpClient>>>>,
     pub active_transfers: TransferRegistry,
+    pub active_macros: TransferRegistry,
     pub pending_trust: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<bool>>>>,
     pub running_tunnels: Arc<Mutex<HashMap<String, TrackedTunnel>>>,
     pub running_daemons: Arc<Mutex<HashMap<String, RunningDaemon>>>,
@@ -122,6 +125,7 @@ impl AppState {
             sftp_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ftp_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             active_transfers: Arc::new(Mutex::new(HashMap::new())),
+            active_macros: Arc::new(Mutex::new(HashMap::new())),
             pending_trust: Arc::new(Mutex::new(HashMap::new())),
             running_tunnels: Arc::new(Mutex::new(HashMap::new())),
             running_daemons: Arc::new(Mutex::new(HashMap::new())),
@@ -771,6 +775,7 @@ pub fn remove_known_host(
 
 fn spawn_output_pump(
     app: AppHandle,
+    sessions: Arc<SessionManager>,
     tab_id: String,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
     syntax_highlight: bool,
@@ -786,7 +791,10 @@ fn spawn_output_pump(
             tokio::select! {
                 maybe_chunk = rx.recv() => {
                     match maybe_chunk {
-                        Some(chunk) => batch.extend_from_slice(&chunk),
+                        Some(chunk) => {
+                            sessions.publish_output(&tab_id, &chunk);
+                            batch.extend_from_slice(&chunk);
+                        }
                         None => {
                             if !batch.is_empty() {
                                 if let Some(ref mut log) = logger {
@@ -873,7 +881,14 @@ pub async fn open_local_tab(
     state
         .sessions
         .insert(tid.clone(), ActiveSession::Pty(handle));
-    spawn_output_pump(app, tid.clone(), rx, opts.syntax_highlight.unwrap_or(true), logger);
+    spawn_output_pump(
+        app,
+        Arc::clone(&state.sessions),
+        tid.clone(),
+        rx,
+        opts.syntax_highlight.unwrap_or(true),
+        logger,
+    );
     Ok(tid)
 }
 
@@ -1172,6 +1187,7 @@ pub async fn open_ssh_tab(
                     };
                     match ev {
                         SshEvent::Output(bytes) => {
+                            sessions_bg.publish_output(&tab_events, &bytes);
                             batch.extend_from_slice(&bytes);
                         }
                         SshEvent::HostKeyPrompt {
@@ -1280,7 +1296,14 @@ pub async fn open_serial_tab(
     state
         .sessions
         .insert(tid.clone(), ActiveSession::Serial(handle));
-    spawn_output_pump(app, tid.clone(), rx, syntax_highlight.unwrap_or(true), None);
+    spawn_output_pump(
+        app,
+        Arc::clone(&state.sessions),
+        tid.clone(),
+        rx,
+        syntax_highlight.unwrap_or(true),
+        None,
+    );
     Ok(tid)
 }
 
@@ -1515,6 +1538,7 @@ pub async fn open_rsh_tab(
     );
     spawn_output_pump(
         app,
+        Arc::clone(&state.sessions),
         tid.clone(),
         rx,
         input.syntax_highlight.unwrap_or(true),
@@ -1551,7 +1575,14 @@ pub async fn open_telnet_tab(
             resize_tx: None,
         },
     );
-    spawn_output_pump(app, tid.clone(), rx, syntax_highlight.unwrap_or(true), logger);
+    spawn_output_pump(
+        app,
+        Arc::clone(&state.sessions),
+        tid.clone(),
+        rx,
+        syntax_highlight.unwrap_or(true),
+        logger,
+    );
     Ok(tid)
 }
 
@@ -2607,6 +2638,305 @@ pub fn delete_snippet(state: State<'_, AppState>, id: String) -> Result<(), Stri
         .map_err(|e| e.to_string())
 }
 
+// --- Macros CRUD & Concurrent Multi-Tab Runner (FR-305) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacroProgressEventPayload {
+    pub run_id: String,
+    pub macro_id: String,
+    pub tab_id: String,
+    pub step_index: usize,
+    pub total_steps: usize,
+    pub step_kind: String,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacroTabResultDto {
+    pub tab_id: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub steps_completed: usize,
+}
+
+struct MacroRunGuard {
+    registry: TransferRegistry,
+    run_id: String,
+    token: Arc<AtomicBool>,
+}
+
+impl MacroRunGuard {
+    fn register(registry: &TransferRegistry, run_id: String) -> Result<(Self, Arc<AtomicBool>), String> {
+        let token = Arc::new(AtomicBool::new(false));
+        let mut map = registry.lock().map_err(|e| e.to_string())?;
+        if let Some(prev) = map.insert(run_id.clone(), Arc::clone(&token)) {
+            prev.store(true, Ordering::SeqCst);
+        }
+        Ok((
+            Self {
+                registry: Arc::clone(registry),
+                run_id,
+                token: Arc::clone(&token),
+            },
+            token,
+        ))
+    }
+}
+
+impl Drop for MacroRunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registry.lock() {
+            if map
+                .get(&self.run_id)
+                .map(|existing| Arc::ptr_eq(existing, &self.token))
+                .unwrap_or(false)
+            {
+                map.remove(&self.run_id);
+            }
+        }
+    }
+}
+
+fn cancel_macro_run_registry(registry: &TransferRegistry, run_id: &str) -> Result<bool, String> {
+    let map = registry.lock().map_err(|e| e.to_string())?;
+    if let Some(token) = map.get(run_id) {
+        token.store(true, Ordering::SeqCst);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn list_macros(state: State<'_, AppState>) -> Result<Vec<MacroDefinition>, String> {
+    state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .list_macros()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn upsert_macro(
+    state: State<'_, AppState>,
+    macro_def: MacroDefinition,
+) -> Result<(), String> {
+    if macro_def.name.trim().is_empty() {
+        return Err("Macro name cannot be empty".into());
+    }
+    if macro_def.steps.is_empty() {
+        return Err("Macro must contain at least one step".into());
+    }
+    state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .upsert_macro(&macro_def)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_macro(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .delete_macro(&id)
+        .map_err(|e| e.to_string())
+}
+
+async fn run_macro_on_tabs_inner(
+    state: &AppState,
+    app: Option<AppHandle>,
+    run_id: Option<String>,
+    macro_id: String,
+    tab_ids: Vec<String>,
+    vars: HashMap<String, String>,
+) -> Result<Vec<MacroTabResultDto>, String> {
+    if tab_ids.is_empty() {
+        return Err("Select at least one terminal tab to run this macro".into());
+    }
+    let def = state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_macro(&macro_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Macro '{macro_id}' not found"))?;
+    if def.steps.is_empty() {
+        return Err("Macro has no steps".into());
+    }
+
+    let rid = run_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("mrun-{}", Uuid::new_v4()));
+    let (_guard, cancel_token) = MacroRunGuard::register(&state.active_macros, rid.clone())?;
+
+    let mut handles: Vec<(String, Option<tokio::task::JoinHandle<MacroTabResultDto>>, Option<MacroTabResultDto>)> =
+        Vec::with_capacity(tab_ids.len());
+
+    for tid in tab_ids {
+        // Subscribe BEFORE spawning so fast terminal responses are never missed
+        match state.sessions.subscribe_output(&tid) {
+            Err(e) => {
+                let err_msg = e.to_string();
+                if let Some(ref app_h) = app {
+                    let _ = app_h.emit(
+                        "macro:progress",
+                        MacroProgressEventPayload {
+                            run_id: rid.clone(),
+                            macro_id: macro_id.clone(),
+                            tab_id: tid.clone(),
+                            step_index: 0,
+                            total_steps: def.steps.len(),
+                            step_kind: "error".into(),
+                            status: "error".into(),
+                            detail: err_msg.clone(),
+                        },
+                    );
+                }
+                handles.push((
+                    tid.clone(),
+                    None,
+                    Some(MacroTabResultDto {
+                        tab_id: tid,
+                        status: "error".into(),
+                        error: Some(err_msg),
+                        steps_completed: 0,
+                    }),
+                ));
+            }
+            Ok(mut out_rx) => {
+                let sessions = Arc::clone(&state.sessions);
+                let def_clone = def.clone();
+                let vars_clone = vars.clone();
+                let cancel_clone = Arc::clone(&cancel_token);
+                let app_clone = app.clone();
+                let rid_clone = rid.clone();
+                let mid_clone = macro_id.clone();
+                let tid_clone = tid.clone();
+
+                let jh = tokio::spawn(async move {
+                    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                    let sessions_writer = Arc::clone(&sessions);
+                    let tid_writer = tid_clone.clone();
+                    let writer_task = tokio::spawn(async move {
+                        while let Some(bytes) = in_rx.recv().await {
+                            if sessions_writer.write(&tid_writer, &bytes).is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    let total_steps = def_clone.steps.len();
+                    let mut last_done_steps = 0usize;
+                    let run_res = run_macro_with_progress(
+                        &def_clone,
+                        &vars_clone,
+                        &in_tx,
+                        &mut out_rx,
+                        cancel_clone,
+                        |ev| {
+                            if ev.status == "done" {
+                                last_done_steps = ev.step_index + 1;
+                            }
+                            if let Some(ref app_h) = app_clone {
+                                let _ = app_h.emit(
+                                    "macro:progress",
+                                    MacroProgressEventPayload {
+                                        run_id: rid_clone.clone(),
+                                        macro_id: mid_clone.clone(),
+                                        tab_id: tid_clone.clone(),
+                                        step_index: ev.step_index,
+                                        total_steps: ev.total_steps,
+                                        step_kind: ev.step_kind,
+                                        status: ev.status,
+                                        detail: ev.detail,
+                                    },
+                                );
+                            }
+                        },
+                    )
+                    .await;
+
+                    drop(in_tx);
+                    let _ = writer_task.await;
+
+                    let (status, error, steps_completed) = match run_res {
+                        Ok(n) => ("done".to_string(), None, n),
+                        Err(MacroError::Cancelled) => {
+                            ("cancelled".to_string(), Some("Cancelled by user".into()), last_done_steps)
+                        }
+                        Err(e) => ("error".to_string(), Some(e.to_string()), last_done_steps),
+                    };
+
+                    if let Some(ref app_h) = app_clone {
+                        let _ = app_h.emit(
+                            "macro:progress",
+                            MacroProgressEventPayload {
+                                run_id: rid_clone,
+                                macro_id: mid_clone,
+                                tab_id: tid_clone.clone(),
+                                step_index: steps_completed.saturating_sub(1),
+                                total_steps,
+                                step_kind: "complete".into(),
+                                status: status.clone(),
+                                detail: error.clone().unwrap_or_else(|| "Completed".into()),
+                            },
+                        );
+                    }
+
+                    MacroTabResultDto {
+                        tab_id: tid_clone,
+                        status,
+                        error,
+                        steps_completed,
+                    }
+                });
+                handles.push((tid, Some(jh), None));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(handles.len());
+    for (tid, jh_opt, immediate) in handles {
+        if let Some(res) = immediate {
+            out.push(res);
+        } else if let Some(jh) = jh_opt {
+            match jh.await {
+                Ok(res) => out.push(res),
+                Err(e) => out.push(MacroTabResultDto {
+                    tab_id: tid,
+                    status: "error".into(),
+                    error: Some(format!("Macro task failed: {e}")),
+                    steps_completed: 0,
+                }),
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn run_macro_on_tabs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: Option<String>,
+    macro_id: String,
+    tab_ids: Vec<String>,
+    vars: Option<HashMap<String, String>>,
+) -> Result<Vec<MacroTabResultDto>, String> {
+    state.touch();
+    run_macro_on_tabs_inner(&state, Some(app), run_id, macro_id, tab_ids, vars.unwrap_or_default()).await
+}
+
+#[tauri::command]
+pub fn cancel_macro_run(state: State<'_, AppState>, run_id: String) -> Result<bool, String> {
+    cancel_macro_run_registry(&state.active_macros, &run_id)
+}
+
 // =========================================================================
 // 6. Phase 4: Daemons, KeyGen, Subnet/Scanner, Diff, X11, Packages & Customizer
 // =========================================================================
@@ -3537,6 +3867,188 @@ pub fn list_packages() -> Vec<PackageCatalogItem> {
         .collect()
 }
 
+const MAX_PROFILE_IMPORT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportFileResultDto {
+    pub file_path: String,
+    pub bytes_written: u64,
+    pub format: String,
+    pub folders_count: usize,
+    pub sessions_count: usize,
+    pub tunnels_count: usize,
+    pub snippets_count: usize,
+    pub macros_count: usize,
+    pub included_secrets: bool,
+}
+
+async fn export_profile_to_file_inner(
+    state: &AppState,
+    profile_name: String,
+    format: String,
+    mut passphrase: Option<String>,
+    strip_secrets: bool,
+    destination_dir: Option<String>,
+) -> Result<ExportFileResultDto, String> {
+    let fmt = format.trim().to_ascii_lowercase();
+    if fmt != "enc" && fmt != "json" {
+        return Err(format!("Unsupported export format '{format}'; expected 'enc' or 'json'"));
+    }
+    if fmt == "enc" && passphrase.as_deref().unwrap_or("").is_empty() {
+        return Err("Encryption passphrase is required for .rustterm.enc export".into());
+    }
+
+    let dest_dir = match destination_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => {
+            let p = PathBuf::from(custom);
+            if !p.is_dir() {
+                return Err(format!("Destination directory does not exist: {custom}"));
+            }
+            p
+        }
+        None => {
+            let p = PathBuf::from(default_local_dirs().downloads_dir);
+            std::fs::create_dir_all(&p).map_err(|e| format!("Failed to prepare Downloads folder: {e}"))?;
+            p
+        }
+    };
+
+    let clean_name = profile_name.trim();
+    let effective_name = if clean_name.is_empty() {
+        "RustTerm Profile"
+    } else {
+        clean_name
+    }
+    .to_string();
+    let slug = sanitize_log_filename(&effective_name);
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let ext = if fmt == "enc" { "rustterm.enc" } else { "rustterm.json" };
+    let filename = format!("{slug}-{stamp}.{ext}");
+    let target_path = safe_download_target(&dest_dir, &filename).map_err(|e| e.to_string())?;
+
+    let store = Arc::clone(&state.store);
+    let dek_arc = Arc::clone(&state.dek);
+    tokio::task::spawn_blocking(move || {
+        let store_guard = store.lock().map_err(|e| e.to_string())?;
+        let dek_guard = dek_arc.lock().map_err(|e| e.to_string())?;
+
+        let folders_count = store_guard.list_folders().map_err(|e| e.to_string())?.len();
+        let sessions_count = store_guard.list_sessions().map_err(|e| e.to_string())?.len();
+        let tunnels_count = store_guard.list_tunnels().map_err(|e| e.to_string())?.len();
+        let snippets_count = store_guard.list_snippets().map_err(|e| e.to_string())?.len();
+        let macros_count = store_guard.list_macros().map_err(|e| e.to_string())?.len();
+
+        let (payload, included_secrets) = if fmt == "json" {
+            let json = export_plain_json_profile(
+                &store_guard,
+                &effective_name,
+                WorkspaceSettings::default(),
+                vec![],
+            )
+            .map_err(|e| e.to_string())?;
+            (json.into_bytes(), false)
+        } else {
+            let pw = passphrase.as_deref().unwrap_or("");
+            let bytes = export_encrypted_profile(
+                &store_guard,
+                &effective_name,
+                WorkspaceSettings::default(),
+                vec![],
+                pw,
+                strip_secrets,
+                dek_guard.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
+            (bytes, !strip_secrets)
+        };
+        if let Some(ref mut pw) = passphrase {
+            pw.zeroize();
+        }
+
+        std::fs::write(&target_path, &payload)
+            .map_err(|e| format!("Failed to write export file: {e}"))?;
+
+        Ok(ExportFileResultDto {
+            file_path: target_path.to_string_lossy().into_owned(),
+            bytes_written: payload.len() as u64,
+            format: fmt,
+            folders_count,
+            sessions_count,
+            tunnels_count,
+            snippets_count,
+            macros_count,
+            included_secrets,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn import_profile_from_content_inner(
+    state: &AppState,
+    format: String,
+    content: String,
+    mut passphrase: Option<String>,
+) -> Result<ImportSummary, String> {
+    if content.len() > MAX_PROFILE_IMPORT_BYTES {
+        if let Some(ref mut pw) = passphrase {
+            pw.zeroize();
+        }
+        return Err("Profile import content exceeds the 16 MiB safety limit".into());
+    }
+
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("Import content is empty".into());
+    }
+    let fmt = format.trim().to_ascii_lowercase();
+    let treat_as_json = match fmt.as_str() {
+        "json" => true,
+        "enc" => false,
+        "auto" | "" => trimmed.starts_with('{'),
+        other => {
+            return Err(format!(
+                "Unsupported import format '{other}'; expected 'auto', 'enc', or 'json'"
+            ))
+        }
+    };
+
+    let store = Arc::clone(&state.store);
+    let dek_arc = Arc::clone(&state.dek);
+    let owned_trimmed = trimmed.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let store_guard = store.lock().map_err(|e| e.to_string())?;
+        let dek_guard = dek_arc.lock().map_err(|e| e.to_string())?;
+        let res = if treat_as_json {
+            import_plain_json_profile(&store_guard, &owned_trimmed).map_err(|e| e.to_string())
+        } else {
+            let compact_b64: String = owned_trimmed
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            let bytes = B64
+                .decode(&compact_b64)
+                .map_err(|_| "Invalid bundle format: expected .rustterm.enc (Base64) or .json".to_string())?;
+            if bytes.len() < 4 || &bytes[..4] != b"RTB1" {
+                return Err("Invalid bundle format: expected .rustterm.enc (RTB1 header) or .json".into());
+            }
+            let pw = passphrase
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Decryption passphrase is required for .rustterm.enc bundles".to_string())?;
+            import_encrypted_profile_summary(&store_guard, &bytes, pw, dek_guard.as_ref())
+                .map_err(|e| e.to_string())
+        };
+        if let Some(ref mut pw) = passphrase {
+            pw.zeroize();
+        }
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn export_profile_bundle(
     state: State<'_, AppState>,
@@ -3567,24 +4079,45 @@ pub async fn export_profile_bundle(
 }
 
 #[tauri::command]
+pub async fn export_profile_to_file(
+    state: State<'_, AppState>,
+    profile_name: String,
+    format: String,
+    passphrase: Option<String>,
+    strip_secrets: bool,
+    destination_dir: Option<String>,
+) -> Result<ExportFileResultDto, String> {
+    state.touch();
+    export_profile_to_file_inner(
+        &state,
+        profile_name,
+        format,
+        passphrase,
+        strip_secrets,
+        destination_dir,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn import_profile_from_content(
+    state: State<'_, AppState>,
+    format: String,
+    content: String,
+    passphrase: Option<String>,
+) -> Result<ImportSummary, String> {
+    state.touch();
+    import_profile_from_content_inner(&state, format, content, passphrase).await
+}
+
+#[tauri::command]
 pub async fn import_profile_bundle(
     state: State<'_, AppState>,
     bundle_b64: String,
-    mut passphrase: String,
-) -> Result<WorkspaceProfileBundle, String> {
-    let bytes = B64.decode(bundle_b64).map_err(|e| e.to_string())?;
-    let store = Arc::clone(&state.store);
-    let dek_arc = Arc::clone(&state.dek);
-    tokio::task::spawn_blocking(move || {
-        let store_guard = store.lock().map_err(|e| e.to_string())?;
-        let dek_guard = dek_arc.lock().map_err(|e| e.to_string())?;
-        let res = import_encrypted_profile(&store_guard, &bytes, &passphrase, dek_guard.as_ref())
-            .map_err(|e| e.to_string());
-        passphrase.zeroize();
-        res
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    passphrase: String,
+) -> Result<ImportSummary, String> {
+    state.touch();
+    import_profile_from_content_inner(&state, "enc".into(), bundle_b64, Some(passphrase)).await
 }
 
 #[cfg(test)]
@@ -4033,5 +4566,199 @@ mod tests {
         assert!(!throttle.should_emit(t0 + Duration::from_millis(59)));
         assert!(throttle.should_emit(t0 + Duration::from_millis(60)));
         assert!(!throttle.should_emit(t0 + Duration::from_millis(80)));
+    }
+
+    #[tokio::test]
+    async fn export_import_file_guards_and_auto_detect() {
+        let state = test_state();
+        {
+            let store = state.store.lock().unwrap();
+            let mut s = SessionRecord::new_local("Lab-Router", None);
+            s.protocol = Protocol::Ssh;
+            s.host = Some("198.51.100.10".into());
+            store.upsert_session(&s).unwrap();
+        }
+
+        let tmp_root = std::env::temp_dir().join(format!("rustterm-export-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let exported = export_profile_to_file_inner(
+            &state,
+            "../../etc/evil".into(),
+            "json".into(),
+            None,
+            true,
+            Some(tmp_root.to_string_lossy().into_owned()),
+        )
+        .await
+        .unwrap();
+        assert!(exported.file_path.starts_with(tmp_root.to_string_lossy().as_ref()));
+        assert!(exported.file_path.ends_with(".rustterm.json"));
+        assert!(!exported.file_path.contains(".."));
+        assert_eq!(exported.sessions_count, 1);
+        assert!(!exported.included_secrets);
+
+        let missing_dir = tmp_root.join("missing-subdir").to_string_lossy().into_owned();
+        assert!(export_profile_to_file_inner(
+            &state,
+            "ok".into(),
+            "json".into(),
+            None,
+            true,
+            Some(missing_dir),
+        )
+        .await
+        .is_err());
+
+        // Auto-detect JSON
+        let json_content = std::fs::read_to_string(&exported.file_path).unwrap();
+        let dst_state = test_state();
+        let summary_json =
+            import_profile_from_content_inner(&dst_state, "auto".into(), json_content, None)
+                .await
+                .unwrap();
+        assert_eq!(summary_json.sessions_imported, 1);
+
+        // Auto-detect encrypted .rustterm.enc (base64)
+        let enc_export = export_profile_to_file_inner(
+            &state,
+            "Encrypted-Lab".into(),
+            "enc".into(),
+            Some("EncPass!2026".into()),
+            true,
+            Some(tmp_root.to_string_lossy().into_owned()),
+        )
+        .await
+        .unwrap();
+        assert!(enc_export.file_path.ends_with(".rustterm.enc"));
+        let enc_b64 = B64.encode(std::fs::read(&enc_export.file_path).unwrap());
+        let summary_enc = import_profile_from_content_inner(
+            &dst_state,
+            "auto".into(),
+            enc_b64,
+            Some("EncPass!2026".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary_enc.sessions_imported, 1);
+
+        // Enforce 16 MiB cap & reject garbage Base64 / non-RTB1 data
+        let oversized = "A".repeat(MAX_PROFILE_IMPORT_BYTES + 16);
+        let err_big = import_profile_from_content_inner(&dst_state, "auto".into(), oversized, None)
+            .await
+            .unwrap_err();
+        assert!(err_big.contains("16 MiB"));
+
+        assert!(import_profile_from_content_inner(
+            &dst_state,
+            "auto".into(),
+            "not-valid-base64!!!".into(),
+            Some("pw".into()),
+        )
+        .await
+        .is_err());
+
+        assert!(import_profile_from_content_inner(
+            &dst_state,
+            "auto".into(),
+            B64.encode(b"NOT_RTB1_HEADER"),
+            Some("pw".into()),
+        )
+        .await
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn macro_runner_isolates_failing_tabs_and_cancels_cleanly() {
+        use rustterm_core::macros::{MacroDefinition, MacroStep};
+
+        let state = test_state();
+        let mac_ok = MacroDefinition {
+            id: "mac-ok".into(),
+            name: "Check OK".into(),
+            category: "Network".into(),
+            hotkey: None,
+            inter_step_delay_ms: 0,
+            steps: vec![
+                MacroStep::Send { payload: "ping<ENTER>".into() },
+                MacroStep::WaitFor { pattern: "OK".into(), timeout_ms: 1500 },
+            ],
+        };
+        let mac_wait = MacroDefinition {
+            id: "mac-wait".into(),
+            name: "Wait Forever".into(),
+            category: "Network".into(),
+            hotkey: None,
+            inter_step_delay_ms: 0,
+            steps: vec![MacroStep::WaitFor { pattern: "NEVER".into(), timeout_ms: 5000 }],
+        };
+        {
+            let store = state.store.lock().unwrap();
+            store.upsert_macro(&mac_ok).unwrap();
+            store.upsert_macro(&mac_wait).unwrap();
+        }
+
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        state.sessions.insert("tab-a".into(), ActiveSession::Channel { write_tx: tx_a, resize_tx: None });
+        state.sessions.insert("tab-b".into(), ActiveSession::Channel { write_tx: tx_b, resize_tx: None });
+
+        let sessions_a = Arc::clone(&state.sessions);
+        let resp_a = tokio::spawn(async move {
+            if let Some(cmd) = rx_a.recv().await {
+                assert_eq!(cmd, b"ping\r");
+                sessions_a.publish_output("tab-a", b"OK\n");
+            }
+        });
+        let sessions_b = Arc::clone(&state.sessions);
+        let resp_b = tokio::spawn(async move {
+            if let Some(cmd) = rx_b.recv().await {
+                assert_eq!(cmd, b"ping\r");
+                sessions_b.publish_output("tab-b", b"OK\n");
+            }
+        });
+
+        let results = run_macro_on_tabs_inner(
+            &state,
+            None,
+            Some("run-1".into()),
+            "mac-ok".into(),
+            vec!["tab-a".into(), "tab-b".into(), "tab-missing".into()],
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+        resp_a.await.unwrap();
+        resp_b.await.unwrap();
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].tab_id, "tab-a");
+        assert_eq!(results[0].status, "done");
+        assert_eq!(results[1].tab_id, "tab-b");
+        assert_eq!(results[1].status, "done");
+        assert_eq!(results[2].tab_id, "tab-missing");
+        assert_eq!(results[2].status, "error");
+        assert!(state.active_macros.lock().unwrap().is_empty());
+
+        // Cancellation test
+        let active_macros = Arc::clone(&state.active_macros);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = cancel_macro_run_registry(&active_macros, "run-cancel");
+        });
+        let cancel_res = run_macro_on_tabs_inner(
+            &state,
+            None,
+            Some("run-cancel".into()),
+            "mac-wait".into(),
+            vec!["tab-a".into()],
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel_res[0].status, "cancelled");
+        assert!(state.active_macros.lock().unwrap().is_empty());
     }
 }

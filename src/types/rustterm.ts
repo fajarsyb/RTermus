@@ -112,6 +112,62 @@ export interface CommandSnippet {
   command: string;
 }
 
+export type MacroStep =
+  | { type: "send"; payload: string }
+  | { type: "wait_for"; pattern: string; timeout_ms: number }
+  | { type: "delay"; ms: number };
+
+export interface MacroDefinition {
+  id: string;
+  name: string;
+  category: string;
+  hotkey: string | null;
+  inter_step_delay_ms: number;
+  steps: MacroStep[];
+}
+
+export interface MacroProgressEvent {
+  run_id: string;
+  macro_id: string;
+  tab_id: string;
+  step_index: number;
+  total_steps: number;
+  step_kind: string;
+  status: "running" | "done" | "error" | "cancelled";
+  detail: string;
+}
+
+export interface MacroTabResult {
+  tab_id: string;
+  status: "done" | "error" | "cancelled";
+  error: string | null;
+  steps_completed: number;
+}
+
+export interface ExportFileResult {
+  file_path: string;
+  bytes_written: number;
+  format: "enc" | "json";
+  folders_count: number;
+  sessions_count: number;
+  tunnels_count: number;
+  snippets_count: number;
+  macros_count: number;
+  included_secrets: boolean;
+}
+
+export interface ImportSummary {
+  profile_name: string;
+  schema_version: number;
+  folders_imported: number;
+  sessions_imported: number;
+  ssh_keys_imported: number;
+  tunnels_imported: number;
+  snippets_imported: number;
+  macros_imported: number;
+  included_secrets: boolean;
+}
+
 export interface LocalDaemon {
   id: string;
   kind: "tftp" | "http" | "syslog" | "ftp";
