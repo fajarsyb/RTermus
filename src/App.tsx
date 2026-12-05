@@ -14,6 +14,12 @@ import { ActionRibbon } from "./components/ActionRibbon";
 import { FileBrowserView } from "./components/FileBrowserView";
 import { LeftSidebar } from "./components/LeftSidebar";
 import {
+  extractMacroVariables,
+  MacroEditorModal,
+  MacroVarPromptModal,
+  normalizeKeyboardCombo,
+} from "./components/MacroEditorModal";
+import {
   HostKeyModal,
   NewSessionModal,
   RemoteEditorModal,
@@ -31,6 +37,8 @@ import type {
   HostKeyModalState,
   LocalDaemon,
   MacroDefinition,
+  MacroProgressEvent,
+  MacroStep,
   Protocol,
   SessionConfig,
   SftpEntry,
@@ -82,6 +90,18 @@ const BUILTIN_DAEMONS: LocalDaemon[] = [
     logs: [],
   },
 ];
+
+const TERMINAL_PROTOCOLS: ReadonlySet<Protocol> = new Set([
+  "local",
+  "ssh",
+  "telnet",
+  "serial",
+  "rsh",
+]);
+
+export function isTerminalProtocol(protocol: Protocol | undefined): boolean {
+  return !!protocol && TERMINAL_PROTOCOLS.has(protocol);
+}
 
 const DEFAULT_PROTO_PORTS: Partial<Record<Protocol, number>> = {
   ssh: 22,
@@ -204,7 +224,34 @@ export function App() {
 
   const [tunnels, setTunnels] = useState<TunnelRule[]>([]);
   const [snippets, setSnippets] = useState<CommandSnippet[]>([]);
-  const [, setMacros] = useState<MacroDefinition[]>([]);
+  const [macros, setMacros] = useState<MacroDefinition[]>([]);
+  const [editingMacro, setEditingMacro] = useState<{ draft: MacroDefinition | null } | null>(null);
+  const [macroVarPrompt, setMacroVarPrompt] = useState<{
+    macro: MacroDefinition;
+    targetTabIds: string[];
+    defaults: Record<string, string>;
+  } | null>(null);
+  const [lastMacroVars, setLastMacroVars] = useState<Record<string, string>>({});
+  const [activeMacroRun, setActiveMacroRun] = useState<{
+    runId: string;
+    macroId: string;
+    progressByTab: Record<string, MacroProgressEvent>;
+  } | null>(null);
+  const [recordingTabId, setRecordingTabId] = useState<string | null>(null);
+  const [captureRecordDelays, setCaptureRecordDelays] = useState(false);
+  const [recordedSteps, setRecordedSteps] = useState<MacroStep[]>([]);
+  const recordBufferRef = useRef<string>("");
+  const lastRecordTsRef = useRef<number>(0);
+  const recordingStateRef = useRef<{ tabId: string | null; captureDelays: boolean; stepCount: number }>({
+    tabId: null,
+    captureDelays: false,
+    stepCount: 0,
+  });
+  recordingStateRef.current = {
+    tabId: recordingTabId,
+    captureDelays: captureRecordDelays,
+    stepCount: recordedSteps.length,
+  };
   const [daemons, setDaemons] = useState<LocalDaemon[]>(BUILTIN_DAEMONS);
 
   const [showNewSession, setShowNewSession] = useState(false);
@@ -449,6 +496,23 @@ export function App() {
       .then((u) => (cancelled ? u() : cleanups.push(u)))
       .catch(() => {});
 
+    rusttermIpc
+      .onMacroProgress((ev) => {
+        if (cancelled) return;
+        setActiveMacroRun((prev) => {
+          if (!prev || prev.runId !== ev.run_id) return prev;
+          return {
+            ...prev,
+            progressByTab: {
+              ...prev.progressByTab,
+              [ev.tab_id]: ev,
+            },
+          };
+        });
+      })
+      .then((u) => (cancelled ? u() : cleanups.push(u)))
+      .catch(() => {});
+
     return () => {
       cancelled = true;
       for (const fn of cleanups) fn();
@@ -463,6 +527,211 @@ export function App() {
   const markTabStatus = (tabId: string, status: TerminalTab["status"]) => {
     setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, status } : t)));
   };
+
+  const executeMacroRun = async (
+    macro: MacroDefinition,
+    targetTabIds: string[],
+    vars: Record<string, string>
+  ) => {
+    if (!native) {
+      showToast("Native Tauri runtime required to run macros");
+      return;
+    }
+    if (targetTabIds.length === 0) {
+      showToast("Select or open a connected terminal tab first");
+      return;
+    }
+    const runId = `mrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setActiveMacroRun({ runId, macroId: macro.id, progressByTab: {} });
+    try {
+      const results = await rusttermIpc.runMacroOnTabs({
+        runId,
+        macroId: macro.id,
+        tabIds: targetTabIds,
+        vars,
+      });
+      const okCount = results.filter((r) => r.status === "done").length;
+      const cancelledCount = results.filter((r) => r.status === "cancelled").length;
+      const failed = results.filter((r) => r.status === "error");
+      if (cancelledCount > 0 && failed.length === 0) {
+        showToast(`Macro "${macro.name}" cancelled (${okCount}/${results.length} completed)`);
+      } else if (failed.length > 0) {
+        showToast(
+          `Macro "${macro.name}": ${okCount}/${results.length} OK, ${failed.length} failed (${failed[0].error ?? "error"})`
+        );
+      } else {
+        showToast(`Macro "${macro.name}" completed on ${okCount}/${results.length} tab${results.length === 1 ? "" : "s"}`);
+      }
+    } catch (err) {
+      showToast(`Macro error: ${String(err)}`);
+    } finally {
+      setActiveMacroRun((prev) => (prev?.runId === runId ? null : prev));
+    }
+  };
+
+  const triggerMacroRun = (macro: MacroDefinition, targetTabIds: string[]) => {
+    const eligible = targetTabIds.filter((id) => {
+      const t = tabs.find((x) => x.id === id);
+      return t && isTerminalProtocol(t.protocol) && t.status === "connected";
+    });
+    if (eligible.length === 0) {
+      showToast("Select or open a connected terminal tab first");
+      return;
+    }
+    const varNames = extractMacroVariables(macro);
+    if (varNames.length > 0) {
+      const primary = tabs.find((t) => t.id === eligible[0]) ?? activeTab;
+      const defaults: Record<string, string> = { ...lastMacroVars };
+      if (!defaults.HOST && primary?.sessionConfig?.host) {
+        defaults.HOST = primary.sessionConfig.host;
+      }
+      if (!defaults.HOSTNAME && primary?.sessionConfig?.name) {
+        defaults.HOSTNAME = primary.sessionConfig.name;
+      }
+      if (!defaults.USER && primary?.sessionConfig?.username) {
+        defaults.USER = primary.sessionConfig.username;
+      }
+      setMacroVarPrompt({ macro, targetTabIds: eligible, defaults });
+      return;
+    }
+    executeMacroRun(macro, eligible, {});
+  };
+
+  const cancelActiveMacroRun = async () => {
+    if (!activeMacroRun || !native) return;
+    await rusttermIpc.cancelMacroRun(activeMacroRun.runId).catch(() => {});
+  };
+
+  const handleRecordTerminalInput = (tabId: string, data: string) => {
+    const rec = recordingStateRef.current;
+    if (!rec.tabId || rec.tabId !== tabId || !data) return;
+
+    const now = Date.now();
+    const newSteps: MacroStep[] = [];
+    const maybeAddDelay = () => {
+      if (
+        rec.captureDelays &&
+        lastRecordTsRef.current > 0 &&
+        recordBufferRef.current.length === 0 &&
+        (rec.stepCount > 0 || newSteps.length > 0)
+      ) {
+        const gap = now - lastRecordTsRef.current;
+        if (gap > 500) {
+          newSteps.push({ type: "delay", ms: Math.min(30000, Math.round(gap)) });
+        }
+      }
+    };
+
+    // Ignore multi-byte ANSI CSI/SS3 sequences (e.g. arrow keys); keep standalone ESC
+    if (data.startsWith("\x1b") && data.length > 1) {
+      return;
+    }
+
+    for (let i = 0; i < data.length; i += 1) {
+      const ch = data[i];
+      if (ch === "\r" || ch === "\n") {
+        maybeAddDelay();
+        newSteps.push({ type: "send", payload: `${recordBufferRef.current}<ENTER>` });
+        recordBufferRef.current = "";
+        lastRecordTsRef.current = now;
+      } else if (ch === "\x03") {
+        maybeAddDelay();
+        newSteps.push({ type: "send", payload: `${recordBufferRef.current}<CTRL+C>` });
+        recordBufferRef.current = "";
+        lastRecordTsRef.current = now;
+      } else if (ch === "\x04") {
+        maybeAddDelay();
+        newSteps.push({ type: "send", payload: `${recordBufferRef.current}<CTRL+D>` });
+        recordBufferRef.current = "";
+        lastRecordTsRef.current = now;
+      } else if (ch === "\x1b") {
+        maybeAddDelay();
+        newSteps.push({ type: "send", payload: `${recordBufferRef.current}<ESC>` });
+        recordBufferRef.current = "";
+        lastRecordTsRef.current = now;
+      } else if (ch === "\t") {
+        maybeAddDelay();
+        recordBufferRef.current += "<TAB>";
+        lastRecordTsRef.current = now;
+      } else if (ch === "\x7f" || ch === "\b") {
+        if (recordBufferRef.current.endsWith("<TAB>")) {
+          recordBufferRef.current = recordBufferRef.current.slice(0, -5);
+        } else if (recordBufferRef.current.length > 0) {
+          recordBufferRef.current = recordBufferRef.current.slice(0, -1);
+        }
+      } else if (ch >= " ") {
+        maybeAddDelay();
+        recordBufferRef.current += ch;
+        lastRecordTsRef.current = now;
+      }
+    }
+
+    if (newSteps.length > 0) {
+      setRecordedSteps((prev) => [...prev, ...newSteps]);
+    }
+  };
+
+  // Global macro hotkey listener (skips regular inputs; allows Cmd/Ctrl+Shift combos inside xterm)
+  const triggerMacroRunRef = useRef(triggerMacroRun);
+  triggerMacroRunRef.current = triggerMacroRun;
+  const hotkeyCtxRef = useRef({
+    macros,
+    activeTab,
+    multiExec,
+    tabs,
+    modalOpen: false,
+    activeMacroRun,
+  });
+  hotkeyCtxRef.current = {
+    macros,
+    activeTab,
+    multiExec,
+    tabs,
+    modalOpen:
+      editingMacro !== null ||
+      macroVarPrompt !== null ||
+      showSettings ||
+      showNewSession ||
+      showToolsSuite,
+    activeMacroRun,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const ctx = hotkeyCtxRef.current;
+      if (ctx.modalOpen || ctx.activeMacroRun || ctx.macros.length === 0) return;
+
+      const combo = normalizeKeyboardCombo(e);
+      if (!combo) return;
+
+      const target = e.target as HTMLElement | null;
+      const isXtermHelper = !!target?.classList?.contains("xterm-helper-textarea");
+      const isEditable =
+        !!target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (isEditable && !(isXtermHelper && e.shiftKey && (e.metaKey || e.ctrlKey))) {
+        return;
+      }
+
+      const matched = ctx.macros.find(
+        (m) => m.hotkey && m.hotkey.toLowerCase() === combo.toLowerCase()
+      );
+      if (!matched) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const targets = ctx.multiExec
+        ? ctx.tabs.filter((t) => isTerminalProtocol(t.protocol) && t.status === "connected").map((t) => t.id)
+        : ctx.activeTab
+          ? [ctx.activeTab.id]
+          : [];
+      triggerMacroRunRef.current(matched, targets);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
 
   const spawnBackendForTab = (tabId: string, sess: SessionConfig, cols: number, rows: number) => {
     if (!native) return;
@@ -725,6 +994,18 @@ export function App() {
             followFolder={followFolder}
             tunnels={tunnels}
             snippets={snippets}
+            macros={macros}
+            activeMacroRun={activeMacroRun}
+            recordingMacro={
+              recordingTabId
+                ? {
+                    tabId: recordingTabId,
+                    tabTitle: tabs.find((t) => t.id === recordingTabId)?.title ?? "Terminal",
+                    stepCount: recordedSteps.length + (recordBufferRef.current ? 1 : 0),
+                    captureDelays: captureRecordDelays,
+                  }
+                : null
+            }
             daemons={daemons}
             onOpenSession={openSession}
             onEditSession={(sess) => {
@@ -892,6 +1173,18 @@ export function App() {
               setSnippets((prev) => [...prev, { id, ...sn }]);
               showToast(`Saved snippet "${sn.name}"`);
             }}
+            onUpdateSnippet={async (sn) => {
+              if (native) {
+                try {
+                  await rusttermIpc.upsertSnippet(sn);
+                } catch (e) {
+                  showToast(`Snippet error: ${String(e)}`);
+                  return;
+                }
+              }
+              setSnippets((prev) => prev.map((item) => (item.id === sn.id ? sn : item)));
+              showToast(`Updated snippet "${sn.name}"`);
+            }}
             onDeleteSnippet={async (id) => {
               if (native) {
                 await rusttermIpc.deleteSnippet(id).catch((e) => showToast(String(e)));
@@ -900,11 +1193,80 @@ export function App() {
             }}
             onRunSnippet={(cmd) => {
               if (multiExec) {
-                injectCommand(allTabIds, cmd);
-                showToast(`Broadcast snippet to ${tabs.length} tabs`);
-              } else if (activeTab) {
+                const eligible = tabs
+                  .filter((t) => isTerminalProtocol(t.protocol) && t.status === "connected")
+                  .map((t) => t.id);
+                if (eligible.length === 0) {
+                  showToast("Select or open a connected terminal tab first");
+                  return;
+                }
+                injectCommand(eligible, cmd);
+                showToast(`Broadcast snippet to ${eligible.length} terminal tab${eligible.length === 1 ? "" : "s"}`);
+              } else if (activeTab && isTerminalProtocol(activeTab.protocol) && activeTab.status === "connected") {
                 injectCommand([activeTab.id], cmd);
+              } else {
+                showToast("Select or open a connected terminal tab first");
               }
+            }}
+            onNewMacro={() => setEditingMacro({ draft: null })}
+            onEditMacro={(mac) => setEditingMacro({ draft: mac })}
+            onDeleteMacro={async (id) => {
+              if (native) {
+                await rusttermIpc.deleteMacro(id).catch((e) => showToast(String(e)));
+              }
+              setMacros((prev) => prev.filter((m) => m.id !== id));
+              showToast("Macro deleted");
+            }}
+            onRunMacro={(mac) => {
+              const targetIds = multiExec
+                ? tabs
+                    .filter((t) => isTerminalProtocol(t.protocol) && t.status === "connected")
+                    .map((t) => t.id)
+                : activeTab
+                  ? [activeTab.id]
+                  : [];
+              triggerMacroRun(mac, targetIds);
+            }}
+            onCancelMacro={cancelActiveMacroRun}
+            onStartRecordMacro={() => {
+              if (!activeTab || !isTerminalProtocol(activeTab.protocol) || activeTab.status !== "connected") {
+                showToast("Select a connected terminal tab to record a macro");
+                return;
+              }
+              recordBufferRef.current = "";
+              lastRecordTsRef.current = 0;
+              setRecordedSteps([]);
+              setRecordingTabId(activeTab.id);
+              showToast(`Recording keystrokes on ${activeTab.title}...`);
+            }}
+            onToggleRecordDelays={() => setCaptureRecordDelays((v) => !v)}
+            onStopRecordMacro={(save) => {
+              const tail = recordBufferRef.current;
+              const finalSteps: MacroStep[] = tail
+                ? [...recordedSteps, { type: "send", payload: tail }]
+                : [...recordedSteps];
+              recordBufferRef.current = "";
+              lastRecordTsRef.current = 0;
+              setRecordingTabId(null);
+              setRecordedSteps([]);
+              if (!save) {
+                showToast("Macro recording cancelled");
+                return;
+              }
+              if (finalSteps.length === 0) {
+                showToast("No keystrokes recorded");
+                return;
+              }
+              setEditingMacro({
+                draft: {
+                  id: "",
+                  name: "Recorded Macro",
+                  category: "Recorded",
+                  hotkey: null,
+                  inter_step_delay_ms: 100,
+                  steps: finalSteps,
+                },
+              });
             }}
             onToggleDaemon={async (id) => {
               const target = daemons.find((d) => d.id === id);
@@ -1086,6 +1448,7 @@ export function App() {
                         if (!followFolder) return;
                         setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
                       }}
+                      onRecordInput={handleRecordTerminalInput}
                     />
                   )}
                 </div>
@@ -1260,6 +1623,39 @@ export function App() {
           showToast(`Saved & uploaded ${filename} via ${protocol.toUpperCase()}`);
         }}
       />
+
+      {editingMacro && (
+        <MacroEditorModal
+          initial={editingMacro.draft}
+          onClose={() => setEditingMacro(null)}
+          onSave={async (def) => {
+            if (native) {
+              await rusttermIpc.upsertMacro(def);
+            }
+            setMacros((prev) => {
+              const exists = prev.some((m) => m.id === def.id);
+              return exists ? prev.map((m) => (m.id === def.id ? def : m)) : [...prev, def];
+            });
+            setEditingMacro(null);
+            showToast(`Saved macro "${def.name}"`);
+          }}
+        />
+      )}
+
+      {macroVarPrompt && (
+        <MacroVarPromptModal
+          macro={macroVarPrompt.macro}
+          defaults={macroVarPrompt.defaults}
+          targetCount={macroVarPrompt.targetTabIds.length}
+          onClose={() => setMacroVarPrompt(null)}
+          onConfirm={(vars) => {
+            const { macro, targetTabIds } = macroVarPrompt;
+            setLastMacroVars((prev) => ({ ...prev, ...vars }));
+            setMacroVarPrompt(null);
+            executeMacroRun(macro, targetTabIds, vars);
+          }}
+        />
+      )}
 
       {showSettings && (
         <SettingsModal

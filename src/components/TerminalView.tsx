@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { TerminalTab } from "../types/rustterm";
 import { isTauriRuntime, rusttermIpc } from "../lib/ipc";
+import { expandSnippetTokens } from "./MacroEditorModal";
 
 interface TerminalViewProps {
   tab: TerminalTab;
@@ -12,6 +13,7 @@ interface TerminalViewProps {
   externalCommand?: { seq: number; command: string } | null;
   onReady?: (tabId: string, cols: number, rows: number) => void;
   onCwdChange?: (tabId: string, newCwd: string) => void;
+  onRecordInput?: (tabId: string, data: string) => void;
 }
 
 export function TerminalView({
@@ -21,16 +23,19 @@ export function TerminalView({
   externalCommand,
   onReady,
   onCwdChange,
+  onRecordInput,
 }: TerminalViewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const tabRef = useRef(tab);
   const multiExecRef = useRef(multiExec);
   const multiTargetsRef = useRef(multiExecTargetIds);
+  const onRecordInputRef = useRef(onRecordInput);
 
   tabRef.current = tab;
   multiExecRef.current = multiExec;
   multiTargetsRef.current = multiExecTargetIds;
+  onRecordInputRef.current = onRecordInput;
 
   useEffect(() => {
     const el = hostRef.current;
@@ -111,6 +116,7 @@ export function TerminalView({
 
     const disposeData = term.onData((data) => {
       if (!native) return;
+      onRecordInputRef.current?.(tabRef.current.id, data);
       if (multiExecRef.current && multiTargetsRef.current.length > 0) {
         rusttermIpc.tabBroadcast(multiTargetsRef.current, data).catch(() => {});
       } else {
@@ -147,7 +153,14 @@ export function TerminalView({
   // Execute injected snippet/macro command
   useEffect(() => {
     if (!externalCommand || !isTauriRuntime()) return;
-    rusttermIpc.tabWrite(tabRef.current.id, `${externalCommand.command}\r`).catch(() => {});
+    const expanded = expandSnippetTokens(externalCommand.command);
+    const endsWithControl =
+      expanded.endsWith("\r") ||
+      expanded.endsWith("\x03") ||
+      expanded.endsWith("\x04") ||
+      expanded.endsWith("\x1b");
+    const payload = endsWithControl ? expanded : `${expanded}\r`;
+    rusttermIpc.tabWrite(tabRef.current.id, payload).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalCommand?.seq]);
 

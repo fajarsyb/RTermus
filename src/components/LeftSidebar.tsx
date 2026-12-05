@@ -4,6 +4,7 @@ import {
   ArrowUpDown,
   ChevronDown,
   ChevronRight,
+  Circle,
   Copy,
   Download,
   FileCode2,
@@ -17,6 +18,7 @@ import {
   RefreshCw,
   Search,
   Shield,
+  Square,
   Trash2,
   Upload,
   X,
@@ -25,6 +27,8 @@ import type {
   CommandSnippet,
   Folder,
   LocalDaemon,
+  MacroDefinition,
+  MacroProgressEvent,
   SessionConfig,
   SftpEntry,
   SidebarMode,
@@ -32,6 +36,7 @@ import type {
   TransferItem,
   TunnelRule,
 } from "../types/rustterm";
+import { extractMacroVariables } from "./MacroEditorModal";
 import {
   isTauriRuntime,
   rusttermIpc,
@@ -197,6 +202,18 @@ interface LeftSidebarProps {
   followFolder: boolean;
   tunnels: TunnelRule[];
   snippets: CommandSnippet[];
+  macros: MacroDefinition[];
+  activeMacroRun: {
+    runId: string;
+    macroId: string;
+    progressByTab: Record<string, MacroProgressEvent>;
+  } | null;
+  recordingMacro: {
+    tabId: string;
+    tabTitle: string;
+    stepCount: number;
+    captureDelays: boolean;
+  } | null;
   daemons: LocalDaemon[];
   onOpenSession: (session: SessionConfig) => void;
   onEditSession: (session: SessionConfig) => void;
@@ -215,8 +232,17 @@ interface LeftSidebarProps {
   onDeleteTunnel: (id: string) => void;
   onToggleTunnel: (id: string) => void;
   onCreateSnippet: (snippet: Omit<CommandSnippet, "id">) => void;
+  onUpdateSnippet: (snippet: CommandSnippet) => void;
   onDeleteSnippet: (id: string) => void;
   onRunSnippet: (cmd: string) => void;
+  onNewMacro: () => void;
+  onEditMacro: (macro: MacroDefinition) => void;
+  onDeleteMacro: (id: string) => void;
+  onRunMacro: (macro: MacroDefinition) => void;
+  onCancelMacro: () => void;
+  onStartRecordMacro: () => void;
+  onToggleRecordDelays: () => void;
+  onStopRecordMacro: (save: boolean) => void;
   onToggleDaemon: (id: string) => void;
   onCopyText: (label: string, value: string) => void;
 }
@@ -230,6 +256,9 @@ export function LeftSidebar({
   followFolder,
   tunnels,
   snippets,
+  macros,
+  activeMacroRun,
+  recordingMacro,
   daemons,
   onOpenSession,
   onEditSession,
@@ -248,8 +277,17 @@ export function LeftSidebar({
   onDeleteTunnel,
   onToggleTunnel,
   onCreateSnippet,
+  onUpdateSnippet,
   onDeleteSnippet,
   onRunSnippet,
+  onNewMacro,
+  onEditMacro,
+  onDeleteMacro,
+  onRunMacro,
+  onCancelMacro,
+  onStartRecordMacro,
+  onToggleRecordDelays,
+  onStopRecordMacro,
   onToggleDaemon,
   onCopyText,
 }: LeftSidebarProps) {
@@ -284,10 +322,12 @@ export function LeftSidebar({
   const [tunnelLocal, setTunnelLocal] = useState("");
   const [tunnelRemote, setTunnelRemote] = useState("");
 
-  // New Snippet inline form
+  // Macros & Snippets UI state
+  const [macroSubTab, setMacroSubTab] = useState<"macros" | "snippets">("macros");
   const [showSnippetForm, setShowSnippetForm] = useState(false);
+  const [editingSnippetId, setEditingSnippetId] = useState<string | null>(null);
   const [snipName, setSnipName] = useState("");
-  const [snipCategory, setSnipCategory] = useState("");
+  const [snipCategory, setSnipCategory] = useState("General");
   const [snipCommand, setSnipCommand] = useState("");
 
   // Pointer-based drag-and-drop state (works identically on macOS WKWebView, Windows WebView2 & Linux WebKitGTK)
@@ -1769,92 +1809,347 @@ export function LeftSidebar({
       <div className="sidebar-section">
         <div className="sidebar-header">
           <span className="sidebar-title">Macros &amp; Snippets</span>
+          <div style={{ display: "flex", gap: 4 }}>
+            {macroSubTab === "macros" ? (
+              <>
+                <button
+                  className="sftp-tool-btn"
+                  style={{ flex: "none", padding: "4px 7px" }}
+                  title={recordingMacro ? "Stop & Save Recording" : "Record keystrokes from active terminal"}
+                  onClick={() => (recordingMacro ? onStopRecordMacro(true) : onStartRecordMacro())}
+                >
+                  {recordingMacro ? (
+                    <Square size={11} color="#ef4444" />
+                  ) : (
+                    <Circle size={11} color="#ef4444" fill="#ef4444" />
+                  )}
+                  {recordingMacro ? "Stop" : "Rec"}
+                </button>
+                <button
+                  className="sftp-tool-btn"
+                  style={{ flex: "none", padding: "4px 8px" }}
+                  onClick={onNewMacro}
+                >
+                  <Plus size={12} /> New
+                </button>
+              </>
+            ) : (
+              <button
+                className="sftp-tool-btn"
+                style={{ flex: "none", padding: "4px 8px" }}
+                onClick={() => {
+                  if (showSnippetForm && !editingSnippetId) {
+                    setShowSnippetForm(false);
+                  } else {
+                    setEditingSnippetId(null);
+                    setSnipName("");
+                    setSnipCategory("General");
+                    setSnipCommand("");
+                    setShowSnippetForm(true);
+                  }
+                }}
+              >
+                <Plus size={12} /> New
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="macro-subtabs">
           <button
-            className="sftp-tool-btn"
-            style={{ flex: "none", padding: "4px 8px" }}
-            onClick={() => setShowSnippetForm((v) => !v)}
+            type="button"
+            className={`macro-subtab ${macroSubTab === "macros" ? "active" : ""}`}
+            onClick={() => setMacroSubTab("macros")}
           >
-            <Plus size={12} /> New
+            Macros ({macros.length})
+          </button>
+          <button
+            type="button"
+            className={`macro-subtab ${macroSubTab === "snippets" ? "active" : ""}`}
+            onClick={() => setMacroSubTab("snippets")}
+          >
+            Snippets ({snippets.length})
           </button>
         </div>
 
-        {showSnippetForm && (
-          <form
-            className="sidebar-footer-card"
-            style={{ gap: 6 }}
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!snipName.trim() || !snipCommand.trim()) return;
-              onCreateSnippet({
-                name: snipName.trim(),
-                category: snipCategory.trim() || "General",
-                command: snipCommand.trim(),
-              });
-              setSnipName("");
-              setSnipCommand("");
-              setShowSnippetForm(false);
-            }}
-          >
-            <input
-              className="form-input"
-              style={{ padding: "5px 8px", fontSize: 11 }}
-              aria-label="Snippet title"
-              value={snipName}
-              onChange={(e) => setSnipName(e.target.value)}
-              required
-            />
-            <input
-              className="form-input"
-              style={{ padding: "5px 8px", fontSize: 11 }}
-              aria-label="Category"
-              value={snipCategory}
-              onChange={(e) => setSnipCategory(e.target.value)}
-            />
-            <input
-              className="form-input mono"
-              style={{ padding: "5px 8px", fontSize: 11 }}
-              aria-label="Command"
-              value={snipCommand}
-              onChange={(e) => setSnipCommand(e.target.value)}
-              required
-            />
-            <button type="submit" className="btn btn-primary" style={{ padding: "5px 8px", fontSize: 11 }}>
-              Save Snippet
-            </button>
-          </form>
+        {recordingMacro && (
+          <div className="macro-record-bar">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span style={{ fontSize: 11, fontWeight: 600, color: "#fca5a5" }}>
+                Recording · {recordingMacro.tabTitle}
+              </span>
+              <span className="mono" style={{ fontSize: 10, color: "var(--text-secondary)" }}>
+                {recordingMacro.stepCount} step{recordingMacro.stepCount === 1 ? "" : "s"}
+              </span>
+            </div>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "var(--text-secondary)" }}>
+              <input
+                type="checkbox"
+                checked={recordingMacro.captureDelays}
+                onChange={onToggleRecordDelays}
+                style={{ accentColor: "#f97316" }}
+              />
+              Capture Delays (&gt;500 ms)
+            </label>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ flex: 1, padding: "4px 8px", fontSize: 10 }}
+                onClick={() => onStopRecordMacro(true)}
+              >
+                Stop &amp; Edit Draft
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "4px 8px", fontSize: 10 }}
+                onClick={() => onStopRecordMacro(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
         )}
 
-        <div className="sidebar-scroll">
-          {snippets.length === 0 ? (
-            <div style={{ padding: "14px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
-              No saved snippets yet. Click <strong>+ New</strong> to save reusable commands.
-            </div>
-          ) : (
-            snippets.map((sn) => (
-              <div key={sn.id} className="sidebar-footer-card" style={{ gap: 5 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span style={{ fontSize: 12, fontWeight: 600 }}>{sn.name}</span>
-                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                    <span className="proto-badge local">{sn.category}</span>
-                    <button className="tab-close" onClick={() => onDeleteSnippet(sn.id)} title="Delete snippet">
-                      <Trash2 size={11} />
+        {macroSubTab === "macros" ? (
+          <div className="sidebar-scroll">
+            {macros.length === 0 ? (
+              <div style={{ padding: "14px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                No saved macros yet. Click <strong>+ New</strong> to build a multi-step Send/WaitFor/Delay macro, or click <strong>Rec</strong> to record from an active terminal.
+              </div>
+            ) : (
+              macros.map((mac) => {
+                const vars = extractMacroVariables(mac);
+                const hasWaitFor = mac.steps.some((s) => s.type === "wait_for");
+                const isRunningThis = activeMacroRun?.macroId === mac.id;
+                const progressList = isRunningThis
+                  ? Object.values(activeMacroRun.progressByTab)
+                  : [];
+                const activeStepMsg = progressList[0]
+                  ? `Step ${progressList[0].step_index + 1}/${progressList[0].total_steps}: ${progressList[0].step_kind}`
+                  : null;
+
+                return (
+                  <div key={mac.id} className="sidebar-footer-card" style={{ gap: 6 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                      <span style={{ fontSize: 12, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {mac.name}
+                      </span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                        <span className="proto-badge local">{mac.category || "General"}</span>
+                        <button
+                          type="button"
+                          className="tab-close"
+                          onClick={() => onEditMacro(mac)}
+                          title="Edit macro"
+                          aria-label={`Edit macro ${mac.name}`}
+                        >
+                          <Pencil size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="tab-close"
+                          onClick={() => onDeleteMacro(mac.id)}
+                          title="Delete macro"
+                          aria-label={`Delete macro ${mac.name}`}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center", fontSize: 10, color: "var(--text-muted)" }}>
+                      <span>
+                        {mac.steps.length} step{mac.steps.length === 1 ? "" : "s"}
+                        {hasWaitFor ? " · WaitFor" : ""}
+                      </span>
+                      {mac.hotkey && <span className="token-chip">{mac.hotkey}</span>}
+                      {vars.map((v) => (
+                        <span key={v} className="token-chip">
+                          ${"{"}
+                          {v}
+                          {"}"}
+                        </span>
+                      ))}
+                    </div>
+
+                    {isRunningThis && (
+                      <div className="mono" style={{ fontSize: 10, color: "var(--status-cyan)" }}>
+                        {activeStepMsg || "Running macro..."}
+                      </div>
+                    )}
+
+                    <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+                      {isRunningThis ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          style={{ flex: 1, padding: "4px 8px", fontSize: 10 }}
+                          onClick={onCancelMacro}
+                        >
+                          <Square size={10} /> Stop Macro
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ flex: 1, padding: "4px 8px", fontSize: 10 }}
+                          disabled={!!activeMacroRun}
+                          onClick={() => onRunMacro(mac)}
+                        >
+                          <Play size={10} /> Run Macro
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        ) : (
+          <>
+            {showSnippetForm && (
+              <form
+                className="sidebar-footer-card"
+                style={{ gap: 6 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!snipName.trim() || !snipCommand.trim()) return;
+                  if (editingSnippetId) {
+                    onUpdateSnippet({
+                      id: editingSnippetId,
+                      name: snipName.trim(),
+                      category: snipCategory.trim() || "General",
+                      command: snipCommand.trim(),
+                    });
+                  } else {
+                    onCreateSnippet({
+                      name: snipName.trim(),
+                      category: snipCategory.trim() || "General",
+                      command: snipCommand.trim(),
+                    });
+                  }
+                  setEditingSnippetId(null);
+                  setSnipName("");
+                  setSnipCategory("General");
+                  setSnipCommand("");
+                  setShowSnippetForm(false);
+                }}
+              >
+                <div className="form-field">
+                  <label className="form-label" htmlFor="snip-title-input" style={{ fontSize: 10 }}>
+                    Snippet Title
+                  </label>
+                  <input
+                    id="snip-title-input"
+                    className="form-input"
+                    style={{ padding: "5px 8px", fontSize: 11 }}
+                    value={snipName}
+                    onChange={(e) => setSnipName(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="form-label" htmlFor="snip-cat-input" style={{ fontSize: 10 }}>
+                    Category
+                  </label>
+                  <input
+                    id="snip-cat-input"
+                    className="form-input"
+                    style={{ padding: "5px 8px", fontSize: 11 }}
+                    value={snipCategory}
+                    onChange={(e) => setSnipCategory(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="form-label" htmlFor="snip-cmd-input" style={{ fontSize: 10 }}>
+                    Command (supports &lt;ENTER&gt;, &lt;TAB&gt;, &lt;CTRL+C&gt;)
+                  </label>
+                  <textarea
+                    id="snip-cmd-input"
+                    className="form-input mono"
+                    rows={2}
+                    style={{ padding: "5px 8px", fontSize: 11, resize: "vertical" }}
+                    value={snipCommand}
+                    onChange={(e) => setSnipCommand(e.target.value)}
+                    required
+                  />
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button type="submit" className="btn btn-primary" style={{ flex: 1, padding: "5px 8px", fontSize: 11 }}>
+                    {editingSnippetId ? "Update Snippet" : "Save Snippet"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: "5px 8px", fontSize: 11 }}
+                    onClick={() => {
+                      setShowSnippetForm(false);
+                      setEditingSnippetId(null);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div className="sidebar-scroll">
+              {snippets.length === 0 ? (
+                <div style={{ padding: "14px 8px", fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                  No saved snippets yet. Click <strong>+ New</strong> to save reusable commands.
+                </div>
+              ) : (
+                snippets.map((sn) => (
+                  <div key={sn.id} className="sidebar-footer-card" style={{ gap: 5 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>{sn.name}</span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        <span className="proto-badge local">{sn.category}</span>
+                        <button
+                          type="button"
+                          className="tab-close"
+                          onClick={() => {
+                            setEditingSnippetId(sn.id);
+                            setSnipName(sn.name);
+                            setSnipCategory(sn.category);
+                            setSnipCommand(sn.command);
+                            setShowSnippetForm(true);
+                          }}
+                          title="Edit snippet"
+                          aria-label={`Edit snippet ${sn.name}`}
+                        >
+                          <Pencil size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="tab-close"
+                          onClick={() => onDeleteSnippet(sn.id)}
+                          title="Delete snippet"
+                          aria-label={`Delete snippet ${sn.name}`}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    </div>
+                    <code className="mono" style={{ fontSize: 10, color: "var(--status-cyan)", wordBreak: "break-all", whiteSpace: "pre-wrap" }}>
+                      {sn.command}
+                    </code>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: "4px 8px", fontSize: 10, marginTop: 2 }}
+                      onClick={() => onRunSnippet(sn.command)}
+                    >
+                      <Play size={10} /> Run in Terminal
                     </button>
                   </div>
-                </div>
-                <code className="mono" style={{ fontSize: 10, color: "var(--status-cyan)", wordBreak: "break-all" }}>
-                  {sn.command}
-                </code>
-                <button
-                  className="btn btn-secondary"
-                  style={{ padding: "4px 8px", fontSize: 10, marginTop: 2 }}
-                  onClick={() => onRunSnippet(sn.command)}
-                >
-                  <Play size={10} /> Run in Terminal
-                </button>
-              </div>
-            ))
-          )}
-        </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
       </div>
     );
   }
