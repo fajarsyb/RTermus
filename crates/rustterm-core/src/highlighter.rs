@@ -158,6 +158,77 @@ pub fn strip_ansi(input: &str) -> String {
     ansi_escape_regex().replace_all(input, "").into_owned()
 }
 
+/// Finds the byte offset in `raw` immediately after `clean_bytes` bytes of non-ANSI text
+/// (using the exact same ANSI regex as `strip_ansi`).
+pub fn advance_raw_past_clean_bytes(raw: &str, clean_bytes: usize) -> usize {
+    if clean_bytes == 0 {
+        return 0;
+    }
+    let mut seen_clean = 0usize;
+    let mut cursor = 0usize;
+    let mut cut = raw.len();
+    let mut found = false;
+    for m in ansi_escape_regex().find_iter(raw) {
+        let plain_len = m.start() - cursor;
+        if seen_clean + plain_len >= clean_bytes {
+            cut = cursor + (clean_bytes - seen_clean);
+            found = true;
+            break;
+        }
+        seen_clean += plain_len;
+        cursor = m.end();
+    }
+    if !found {
+        let rem_plain = raw.len() - cursor;
+        if seen_clean + rem_plain >= clean_bytes {
+            cut = cursor + (clean_bytes - seen_clean);
+        }
+    }
+    while cut < raw.len() && !raw.is_char_boundary(cut) {
+        cut += 1;
+    }
+    cut
+}
+
+/// Incremental UTF-8 decoder that carries trailing incomplete multi-byte sequences across chunk boundaries.
+#[derive(Default)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn push(&mut self, incoming: &[u8]) -> String {
+        self.pending.extend_from_slice(incoming);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or_default(),
+                        );
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..valid_up_to + invalid_len);
+                    } else {
+                        // Incomplete multi-byte sequence at tail: retain for next chunk
+                        self.pending.drain(..valid_up_to);
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

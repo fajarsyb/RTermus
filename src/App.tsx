@@ -608,38 +608,33 @@ export function App() {
     const runId = `mrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setActiveMacroRun({ runId, macroId: macro.id, progressByTab: {} });
     try {
-      let results;
+      let perTabVars: Record<string, Record<string, string>> | undefined;
       if (perTabBuiltins && targetTabIds.length > 1) {
-        const perTabRuns = await Promise.all(
-          targetTabIds.map((tid) => {
-            const targetTab = tabs.find((t) => t.id === tid);
-            const tabVars: Record<string, string> = { ...vars };
-            if (!tabVars.HOST && targetTab?.sessionConfig?.host) {
-              tabVars.HOST = targetTab.sessionConfig.host;
-            }
-            if (!tabVars.HOSTNAME && targetTab?.sessionConfig?.name) {
-              tabVars.HOSTNAME = targetTab.sessionConfig.name;
-            }
-            if (!tabVars.USER && targetTab?.sessionConfig?.username) {
-              tabVars.USER = targetTab.sessionConfig.username;
-            }
-            return rusttermIpc.runMacroOnTabs({
-              runId,
-              macroId: macro.id,
-              tabIds: [tid],
-              vars: tabVars,
-            });
-          })
-        );
-        results = perTabRuns.flat();
-      } else {
-        results = await rusttermIpc.runMacroOnTabs({
-          runId,
-          macroId: macro.id,
-          tabIds: targetTabIds,
-          vars,
-        });
+        perTabVars = {};
+        for (const tid of targetTabIds) {
+          const targetTab = tabs.find((t) => t.id === tid);
+          const tabBuiltins: Record<string, string> = {};
+          if (!vars.HOST && targetTab?.sessionConfig?.host) {
+            tabBuiltins.HOST = targetTab.sessionConfig.host;
+          }
+          if (!vars.HOSTNAME && targetTab?.sessionConfig?.name) {
+            tabBuiltins.HOSTNAME = targetTab.sessionConfig.name;
+          }
+          if (!vars.USER && targetTab?.sessionConfig?.username) {
+            tabBuiltins.USER = targetTab.sessionConfig.username;
+          }
+          if (Object.keys(tabBuiltins).length > 0) {
+            perTabVars[tid] = tabBuiltins;
+          }
+        }
       }
+      const results = await rusttermIpc.runMacroOnTabs({
+        runId,
+        macroId: macro.id,
+        tabIds: targetTabIds,
+        vars,
+        perTabVars,
+      });
       setMultiExecStatus((prev) => {
         const next = { ...prev };
         for (const r of results) {
@@ -864,7 +859,12 @@ export function App() {
       if (!combo) return;
 
       const target = e.target as HTMLElement | null;
-      if (target?.tagName === "CANVAS") return;
+      if (
+        target?.tagName === "CANVAS" ||
+        target?.closest?.(".remote-live-shell, .remote-login-stage")
+      ) {
+        return;
+      }
       const isXtermHelper = !!target?.classList?.contains("xterm-helper-textarea");
       const isEditable =
         !!target &&
@@ -891,6 +891,16 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
+
+  const scrubTabPassword = useCallback((tabId: string) => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tabId && t.sessionConfig?.password
+          ? { ...t, sessionConfig: { ...t.sessionConfig, password: undefined } }
+          : t
+      )
+    );
   }, []);
 
   const spawnBackendForTab = (tabId: string, sess: SessionConfig, cols: number, rows: number) => {
@@ -957,13 +967,7 @@ export function App() {
       const transientPw = sess.password;
       // Immediately scrub plaintext password from tab state once connect IPC is invoked
       if (transientPw) {
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === tabId && t.sessionConfig?.password
-              ? { ...t, sessionConfig: { ...t.sessionConfig, password: undefined } }
-              : t
-          )
-        );
+        scrubTabPassword(tabId);
       }
       rusttermIpc
         .openSshTab({
@@ -1682,6 +1686,7 @@ export function App() {
                   className="terminal-pane"
                   style={{ display: isVisible ? "flex" : "none" }}
                   onClick={() => setActiveTabId(paneTab.id)}
+                  onFocusCapture={() => setActiveTabId(paneTab.id)}
                 >
                   {splitMode !== "1" && (
                     <div className="pane-tabbar">
@@ -1729,6 +1734,7 @@ export function App() {
                         onEditRemoteFile={(entry, path, protocol, tabId) =>
                           setEditingFile({ entry, path, protocol, tabId })
                         }
+                        onScrubPassword={scrubTabPassword}
                         onNotify={showToast}
                       />
                     </Suspense>
@@ -1758,6 +1764,7 @@ export function App() {
                           navigator.clipboard?.writeText(value).catch(() => {});
                           showToast(`${label} copied to clipboard`);
                         }}
+                        onScrubPassword={scrubTabPassword}
                         onNotify={showToast}
                       />
                     </Suspense>

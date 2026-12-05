@@ -564,12 +564,14 @@ export const rusttermIpc = {
     macroId: string;
     tabIds: string[];
     vars?: Record<string, string>;
+    perTabVars?: Record<string, Record<string, string>>;
   }) =>
     invoke<MacroTabResult[]>("run_macro_on_tabs", {
       runId: opts.runId ?? null,
       macroId: opts.macroId,
       tabIds: opts.tabIds,
       vars: opts.vars ?? {},
+      perTabVars: opts.perTabVars ?? null,
     }),
   cancelMacroRun: (runId: string) => invoke<boolean>("cancel_macro_run", { runId }),
 

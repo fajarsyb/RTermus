@@ -400,6 +400,13 @@ function LeftSidebarImpl({
   const [generatedKey, setGeneratedKey] = useState<GeneratedKeyPairDto | null>(null);
   const [generatingKey, setGeneratingKey] = useState(false);
 
+  // Clear generated SSH private key material from React state whenever Vault locks
+  useEffect(() => {
+    if (!vaultUnlocked) {
+      setGeneratedKey(null);
+    }
+  }, [vaultUnlocked]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -976,6 +983,10 @@ function LeftSidebarImpl({
       const errors: string[] = [];
 
       for (const file of files) {
+        if (!isValidEntryName(file.name)) {
+          errors.push(`${file.name}: invalid file name`);
+          continue;
+        }
         if (file.size > MAX_INLINE_UPLOAD_BYTES) {
           errors.push(
             `${file.name} (${formatBytes(file.size)}) exceeds the 32 MiB sidebar upload limit`

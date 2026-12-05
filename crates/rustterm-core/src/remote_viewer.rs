@@ -98,6 +98,48 @@ pub fn validate_frame_update(
     }
     Ok(())
 }
+
+/// Validates a server-supplied VNC CopyRect against the active framebuffer dimensions.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_frame_copy(
+    fb_w: u16,
+    fb_h: u16,
+    src_x: u32,
+    src_y: u32,
+    dst_x: u32,
+    dst_y: u32,
+    w: u32,
+    h: u32,
+) -> Result<(), String> {
+    if fb_w == 0 || fb_h == 0 {
+        return Err("frame copy received before framebuffer resolution was negotiated".into());
+    }
+    if w == 0 || h == 0 {
+        return Err("empty frame copy rectangle".into());
+    }
+    let src_right = src_x
+        .checked_add(w)
+        .ok_or_else(|| "frame copy src_x+width overflow".to_string())?;
+    let src_bottom = src_y
+        .checked_add(h)
+        .ok_or_else(|| "frame copy src_y+height overflow".to_string())?;
+    let dst_right = dst_x
+        .checked_add(w)
+        .ok_or_else(|| "frame copy dst_x+width overflow".to_string())?;
+    let dst_bottom = dst_y
+        .checked_add(h)
+        .ok_or_else(|| "frame copy dst_y+height overflow".to_string())?;
+    if src_right > u32::from(fb_w)
+        || src_bottom > u32::from(fb_h)
+        || dst_right > u32::from(fb_w)
+        || dst_bottom > u32::from(fb_h)
+    {
+        return Err(format!(
+            "frame copy rect src=({src_x},{src_y}) dst=({dst_x},{dst_y}) {w}x{h} exceeds framebuffer {fb_w}x{fb_h}"
+        ));
+    }
+    Ok(())
+}
 use tokio_rustls::TlsConnector;
 use vnc::{PixelFormat, VncConnector, VncEncoding, VncEvent, X11Event};
 use zeroize::Zeroize;
@@ -1671,29 +1713,54 @@ pub async fn run_vnc_viewer(
                             let y = u32::from(rect.y);
                             let w = u32::from(rect.width);
                             let h = u32::from(rect.height);
-                            if fb_width > 0
-                                && fb_height > 0
-                                && validate_frame_update(fb_width, fb_height, x, y, w, h, rgba.len())
-                                    .is_ok()
+                            if fb_width == 0 || fb_height == 0 {
+                                let _ = event_tx
+                                    .send(ViewerEvent::Error(
+                                        "VNC frame update received before framebuffer resolution was negotiated"
+                                            .into(),
+                                    ))
+                                    .await;
+                                break;
+                            }
+                            if let Err(msg) =
+                                validate_frame_update(fb_width, fb_height, x, y, w, h, rgba.len())
                             {
-                                let _ = event_tx.send(ViewerEvent::FrameUpdate {
+                                let _ = event_tx.send(ViewerEvent::Error(msg)).await;
+                                break;
+                            }
+                            let _ = event_tx
+                                .send(ViewerEvent::FrameUpdate {
                                     x,
                                     y,
                                     width: w,
                                     height: h,
                                     rgba,
-                                }).await;
-                            }
+                                })
+                                .await;
                         }
                         VncEvent::Copy(dst, src) => {
-                            let _ = event_tx.send(ViewerEvent::FrameCopy {
-                                src_x: u32::from(src.x),
-                                src_y: u32::from(src.y),
-                                dst_x: u32::from(dst.x),
-                                dst_y: u32::from(dst.y),
-                                width: u32::from(dst.width),
-                                height: u32::from(dst.height),
-                            }).await;
+                            let src_x = u32::from(src.x);
+                            let src_y = u32::from(src.y);
+                            let dst_x = u32::from(dst.x);
+                            let dst_y = u32::from(dst.y);
+                            let w = u32::from(dst.width);
+                            let h = u32::from(dst.height);
+                            if let Err(msg) = validate_frame_copy(
+                                fb_width, fb_height, src_x, src_y, dst_x, dst_y, w, h,
+                            ) {
+                                let _ = event_tx.send(ViewerEvent::Error(msg)).await;
+                                break;
+                            }
+                            let _ = event_tx
+                                .send(ViewerEvent::FrameCopy {
+                                    src_x,
+                                    src_y,
+                                    dst_x,
+                                    dst_y,
+                                    width: w,
+                                    height: h,
+                                })
+                                .await;
                         }
                         VncEvent::Text(text) => {
                             if !text.is_empty() {
@@ -1877,5 +1944,15 @@ mod tests {
         assert!(validate_frame_update(1920, 1080, 0, 0, 100, 10, 100 * 10 * 4).is_ok());
         assert!(validate_frame_update(1920, 1080, 1900, 0, 100, 10, 100 * 10 * 4).is_err());
         assert!(validate_frame_update(1920, 1080, 0, 0, 100, 10, 100 * 10 * 4 - 1).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_vnc_copy_rects_and_uninitialized_framebuffer() {
+        assert!(validate_frame_copy(1920, 1080, 0, 0, 100, 100, 200, 150).is_ok());
+        assert!(validate_frame_copy(0, 0, 0, 0, 0, 0, 10, 10).is_err());
+        assert!(validate_frame_copy(1920, 1080, 0, 0, 0, 0, 0, 10).is_err());
+        assert!(validate_frame_copy(1920, 1080, 1900, 0, 0, 0, 100, 10).is_err());
+        assert!(validate_frame_copy(1920, 1080, 0, 0, 1900, 0, 100, 10).is_err());
+        assert!(validate_frame_copy(1920, 1080, u32::MAX, 0, 0, 0, 10, 10).is_err());
     }
 }

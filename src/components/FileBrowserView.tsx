@@ -43,6 +43,7 @@ interface FileBrowserViewProps {
   onStatusChange: (tabId: string, status: ConnectionStatus) => void;
   onCwdChange: (tabId: string, newCwd: string) => void;
   onEditRemoteFile: (entry: SftpEntry, path: string, protocol: "sftp" | "ftp", tabId: string) => void;
+  onScrubPassword?: (tabId: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -246,6 +247,7 @@ export function FileBrowserView({
   onStatusChange,
   onCwdChange,
   onEditRemoteFile,
+  onScrubPassword,
   onNotify,
 }: FileBrowserViewProps) {
   const protocol = tab.protocol === "ftp" ? "ftp" : "sftp";
@@ -441,6 +443,11 @@ export function FileBrowserView({
     );
     onStatusChange(tab.id, "connecting");
 
+    const transientPw = cfg.password;
+    if (transientPw) {
+      onScrubPassword?.(tab.id);
+    }
+
     const connectPromise =
       protocol === "ftp"
         ? rusttermIpc.openFtpTab({
@@ -448,7 +455,7 @@ export function FileBrowserView({
             host: cfg.host,
             port: cfg.port ?? 21,
             username: cfg.username,
-            password: cfg.password,
+            password: transientPw,
             saved_session_id: cfg.id,
           })
         : rusttermIpc.openSftpTab({
@@ -456,7 +463,7 @@ export function FileBrowserView({
             host: cfg.host,
             port: cfg.port ?? 22,
             username: cfg.username ?? "root",
-            password: cfg.password,
+            password: transientPw,
             private_key_path: cfg.authType === "private_key" ? cfg.keyPath : undefined,
             use_agent: cfg.authType === "agent",
             saved_session_id: cfg.id,
@@ -1005,8 +1012,10 @@ export function FileBrowserView({
     }
 
     const val = inlineValue.trim();
-    if (!val || val === "." || val === ".." || val.includes("/")) {
-      onNotify("Enter a valid file or folder name (cannot be '.', '..', or contain '/').");
+    if (!isValidEntryName(val)) {
+      onNotify(
+        "Enter a valid file or folder name (cannot be '.', '..', contain '/' or '\\\\', or control characters)."
+      );
       return;
     }
     try {

@@ -22,6 +22,7 @@ use tokio::io::{
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, watch};
+use zeroize::Zeroizing;
 
 pub const MAX_TFTP_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TFTP_SESSIONS: usize = 64;
@@ -871,7 +872,7 @@ async fn serve_ftp_connection<S>(
     root: PathBuf,
     root_canon: PathBuf,
     u: String,
-    p: String,
+    p: Zeroizing<String>,
     logs: mpsc::Sender<DaemonLogEvent>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1209,6 +1210,7 @@ pub async fn start_ftp_server_with_root(
     password: String,
     logs: mpsc::Sender<DaemonLogEvent>,
 ) -> Result<RunningDaemon, DaemonError> {
+    let password = Zeroizing::new(password);
     let _ = std::fs::create_dir_all(&root_dir);
     let canon_root = std::fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone());
     let listener = TcpListener::bind(bind).await.map_err(|e| DaemonError::BindFailed {
@@ -1467,7 +1469,7 @@ mod tests {
             root.clone(),
             root_canon.clone(),
             "rtermus".into(),
-            pw1.clone(),
+            Zeroizing::new(pw1.clone()),
             log_tx.clone(),
         ));
         let (r, mut w) = tokio::io::split(client1);
@@ -1499,7 +1501,7 @@ mod tests {
             root.clone(),
             root_canon,
             "rtermus".into(),
-            pw1.clone(),
+            Zeroizing::new(pw1.clone()),
             log_tx,
         ));
         let (r2, mut w2) = tokio::io::split(client2);

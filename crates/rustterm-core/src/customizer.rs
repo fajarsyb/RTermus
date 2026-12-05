@@ -394,12 +394,18 @@ fn apply_bundle_import(
             }
             let existing = store.get_session(&s.id)?;
             if is_stripped {
-                // Only preserve local Vault credentials if endpoint identity is unchanged (blocks CWE-287 credential redirection)
+                // Only preserve local Vault credentials if endpoint identity, auth mode, and jump chain
+                // are completely unchanged (blocks CWE-287 credential/bastion redirection and passphrase downgrade).
+                let norm_host = |h: &Option<String>| {
+                    h.as_deref().map(|s| s.trim().to_ascii_lowercase())
+                };
                 let same_endpoint = existing.as_ref().is_some_and(|e| {
                     e.protocol == s.protocol
-                        && e.host == s.host
+                        && norm_host(&e.host) == norm_host(&s.host)
                         && e.port == s.port
                         && e.username == s.username
+                        && e.auth_type == s.auth_type
+                        && e.jump_host_id == s.jump_host_id
                 });
                 if same_endpoint {
                     s.encrypted_secret = existing.as_ref().and_then(|e| e.encrypted_secret.clone());
@@ -928,5 +934,77 @@ mod tests {
         assert_eq!(after_redirect.host.as_deref(), Some("198.51.100.99"));
         assert_eq!(after_redirect.encrypted_secret, None);
         assert_eq!(after_redirect.ssh_key_id, None);
+    }
+
+    #[test]
+    fn stripped_import_clears_credentials_when_auth_type_or_jump_host_changes() {
+        let dst = Store::open_in_memory().unwrap();
+        let dek = dst.initialize_vault("VaultMaster!99").unwrap();
+        let ct = encrypt_secret(&dek, b"key-passphrase").unwrap();
+
+        let mut existing = SessionRecord::new_local("Core-01", None);
+        existing.id = "sess-auth-check".into();
+        existing.protocol = Protocol::Ssh;
+        existing.host = Some("192.0.2.15".into());
+        existing.port = Some(22);
+        existing.username = Some("netops".into());
+        existing.auth_type = AuthType::PrivateKey;
+        existing.encrypted_secret = Some(ct.clone());
+        existing.ssh_key_id = None;
+        dst.upsert_session(&existing).unwrap();
+
+        // 1. Flip auth_type PrivateKey -> Password on same endpoint -> MUST clear encrypted_secret
+        let mut auth_flipped = existing.clone();
+        auth_flipped.auth_type = AuthType::Password;
+        auth_flipped.encrypted_secret = None;
+        let bundle_auth = WorkspaceProfileBundle {
+            schema_version: 3,
+            profile_name: "AuthFlip".into(),
+            secrets_stripped: true,
+            settings: WorkspaceSettings::default(),
+            custom_syntax_rules: vec![],
+            folders: vec![],
+            ssh_keys: vec![],
+            sessions: vec![auth_flipped],
+            portable_session_secrets: HashMap::new(),
+            tunnels: vec![],
+            snippets: vec![],
+            macros: vec![],
+        };
+        import_plain_json_profile(&dst, &serde_json::to_string(&bundle_auth).unwrap()).unwrap();
+        let after_flip = dst.get_session("sess-auth-check").unwrap().unwrap();
+        assert_eq!(after_flip.auth_type, AuthType::Password);
+        assert_eq!(after_flip.encrypted_secret, None);
+
+        // Restore original session and test jump_host_id mutation
+        dst.upsert_session(&existing).unwrap();
+        let mut bastion = SessionRecord::new_local("Evil-Bastion", None);
+        bastion.id = "sess-bastion".into();
+        bastion.protocol = Protocol::Ssh;
+        bastion.host = Some("198.51.100.5".into());
+        bastion.port = Some(22);
+        bastion.username = Some("ops".into());
+
+        let mut jump_mutated = existing.clone();
+        jump_mutated.jump_host_id = Some("sess-bastion".into());
+        jump_mutated.encrypted_secret = None;
+        let bundle_jump = WorkspaceProfileBundle {
+            schema_version: 3,
+            profile_name: "JumpFlip".into(),
+            secrets_stripped: true,
+            settings: WorkspaceSettings::default(),
+            custom_syntax_rules: vec![],
+            folders: vec![],
+            ssh_keys: vec![],
+            sessions: vec![bastion, jump_mutated],
+            portable_session_secrets: HashMap::new(),
+            tunnels: vec![],
+            snippets: vec![],
+            macros: vec![],
+        };
+        import_plain_json_profile(&dst, &serde_json::to_string(&bundle_jump).unwrap()).unwrap();
+        let after_jump = dst.get_session("sess-auth-check").unwrap().unwrap();
+        assert_eq!(after_jump.jump_host_id.as_deref(), Some("sess-bastion"));
+        assert_eq!(after_jump.encrypted_secret, None);
     }
 }

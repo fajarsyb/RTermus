@@ -187,6 +187,27 @@ impl AppState {
         remove_transfer_entry(&self.active_transfers, transfer_id);
     }
 
+    /// Cancels and removes any pending SSH TOFU host-key prompts owned by `tab_id`
+    /// so closing a tab mid-handshake unblocks `check_server_key` immediately.
+    pub fn purge_pending_trust_for_tab(&self, tab_id: &str) {
+        let mut removed = Vec::new();
+        if let Ok(mut guard) = self.pending_trust.lock() {
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, entry)| entry.tab_id == tab_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys {
+                if let Some(entry) = guard.remove(&key) {
+                    removed.push(entry);
+                }
+            }
+        }
+        for entry in removed {
+            let _ = entry.responder.send(false);
+        }
+    }
+
     pub fn register_viewer(
         &self,
         tab_id: String,
@@ -474,44 +495,7 @@ impl AppState {
     }
 }
 
-/// Incremental UTF-8 decoder that carries trailing incomplete multi-byte sequences across chunk boundaries.
-#[derive(Default)]
-pub struct Utf8StreamDecoder {
-    pending: Vec<u8>,
-}
-
-impl Utf8StreamDecoder {
-    pub fn push(&mut self, incoming: &[u8]) -> String {
-        self.pending.extend_from_slice(incoming);
-        let mut out = String::new();
-        loop {
-            match std::str::from_utf8(&self.pending) {
-                Ok(valid) => {
-                    out.push_str(valid);
-                    self.pending.clear();
-                    break;
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        out.push_str(
-                            std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or_default(),
-                        );
-                    }
-                    if let Some(invalid_len) = err.error_len() {
-                        out.push('\u{FFFD}');
-                        self.pending.drain(..valid_up_to + invalid_len);
-                    } else {
-                        // Incomplete multi-byte sequence at tail: retain for next chunk
-                        self.pending.drain(..valid_up_to);
-                        break;
-                    }
-                }
-            }
-        }
-        out
-    }
-}
+pub use rustterm_core::highlighter::Utf8StreamDecoder;
 
 // =========================================================================
 // Event Payloads & DTOs
@@ -1860,6 +1844,7 @@ pub fn tab_resize(
 
 #[tauri::command]
 pub async fn tab_close(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
+    state.purge_pending_trust_for_tab(&tab_id);
     state.stop_tunnels_for_tab(&tab_id);
     state.unregister_viewer(&tab_id);
     state.sftp_clients.lock().await.remove(&tab_id);
@@ -3001,6 +2986,7 @@ async fn run_macro_on_tabs_inner(
     macro_id: String,
     tab_ids: Vec<String>,
     vars: HashMap<String, String>,
+    per_tab_vars: Option<HashMap<String, HashMap<String, String>>>,
 ) -> Result<Vec<MacroTabResultDto>, String> {
     if tab_ids.is_empty() {
         return Err("Select at least one terminal tab to run this macro".into());
@@ -3058,7 +3044,14 @@ async fn run_macro_on_tabs_inner(
             Ok(mut out_rx) => {
                 let sessions = Arc::clone(&state.sessions);
                 let def_clone = def.clone();
-                let vars_clone = vars.clone();
+                let mut vars_clone = vars.clone();
+                if let Some(tab_overrides) = per_tab_vars.as_ref().and_then(|m| m.get(&tid)) {
+                    for (k, v) in tab_overrides {
+                        if vars_clone.get(k).map(|s| s.is_empty()).unwrap_or(true) {
+                            vars_clone.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
                 let cancel_clone = Arc::clone(&cancel_token);
                 let app_clone = app.clone();
                 let rid_clone = rid.clone();
@@ -3185,9 +3178,19 @@ pub async fn run_macro_on_tabs(
     macro_id: String,
     tab_ids: Vec<String>,
     vars: Option<HashMap<String, String>>,
+    per_tab_vars: Option<HashMap<String, HashMap<String, String>>>,
 ) -> Result<Vec<MacroTabResultDto>, String> {
     state.touch();
-    run_macro_on_tabs_inner(&state, Some(app), run_id, macro_id, tab_ids, vars.unwrap_or_default()).await
+    run_macro_on_tabs_inner(
+        &state,
+        Some(app),
+        run_id,
+        macro_id,
+        tab_ids,
+        vars.unwrap_or_default(),
+        per_tab_vars,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3219,6 +3222,14 @@ impl std::fmt::Debug for DaemonStartDto {
     }
 }
 
+impl Drop for DaemonStartDto {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.one_time_password {
+            pw.zeroize();
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn start_daemon(
     app: AppHandle,
@@ -3227,8 +3238,9 @@ pub async fn start_daemon(
     bind: String,
     root_dir: Option<String>,
     username: Option<String>,
-    mut password: Option<String>,
+    password: Option<String>,
 ) -> Result<DaemonStartDto, String> {
+    let mut password = password.map(Zeroizing::new);
     let key = kind.to_lowercase();
     // Stop any previous daemon of this kind before rebinding to prevent AddrInUse (I4)
     state
@@ -3251,7 +3263,7 @@ pub async fn start_daemon(
     let _ = std::fs::create_dir_all(&root);
 
     let mut ftp_user_out: Option<String> = None;
-    let mut ftp_pass_out: Option<String> = None;
+    let mut ftp_pass_out: Option<Zeroizing<String>> = None;
 
     let daemon = match key.as_str() {
         "tftp" => start_tftp_server(&bind, root, log_tx)
@@ -3271,23 +3283,17 @@ pub async fn start_daemon(
             let ftp_pass = password
                 .take()
                 .filter(|p| !p.is_empty())
-                .unwrap_or_else(generate_ephemeral_ftp_password);
+                .unwrap_or_else(|| Zeroizing::new(generate_ephemeral_ftp_password()));
             ftp_user_out = Some(ftp_user.clone());
             ftp_pass_out = Some(ftp_pass.clone());
-            start_ftp_server_with_root(&bind, root, ftp_user, ftp_pass, log_tx)
+            start_ftp_server_with_root(&bind, root, ftp_user, (*ftp_pass).clone(), log_tx)
                 .await
                 .map_err(|e| e.to_string())?
         }
         other => {
-            if let Some(ref mut pw) = password {
-                pw.zeroize();
-            }
             return Err(format!("Unsupported daemon kind: {other}"));
         }
     };
-    if let Some(ref mut pw) = password {
-        pw.zeroize();
-    }
 
     let bound = daemon.bind_addr.to_string();
     state
@@ -3298,7 +3304,7 @@ pub async fn start_daemon(
     Ok(DaemonStartDto {
         bind_addr: bound,
         username: ftp_user_out,
-        one_time_password: ftp_pass_out,
+        one_time_password: ftp_pass_out.map(|p| (*p).clone()),
     })
 }
 
@@ -4216,11 +4222,12 @@ async fn export_profile_to_file_inner(
     strip_secrets: bool,
     destination_dir: Option<String>,
 ) -> Result<ExportFileResultDto, String> {
+    let passphrase = passphrase.map(Zeroizing::new);
     let fmt = format.trim().to_ascii_lowercase();
     if fmt != "enc" && fmt != "json" {
         return Err(format!("Unsupported export format '{format}'; expected 'enc' or 'json'"));
     }
-    if fmt == "enc" && passphrase.as_deref().unwrap_or("").is_empty() {
+    if fmt == "enc" && passphrase.as_deref().map(String::as_str).unwrap_or("").is_empty() {
         return Err("Encryption passphrase is required for .rustterm.enc export".into());
     }
 
@@ -4252,7 +4259,6 @@ async fn export_profile_to_file_inner(
     let filename = format!("{slug}-{stamp}.{ext}");
     let target_path = safe_download_target(&dest_dir, &filename).map_err(|e| e.to_string())?;
 
-    let passphrase = passphrase.map(Zeroizing::new);
     if fmt == "enc" {
         let pw_len = passphrase.as_deref().map(|p| p.chars().count()).unwrap_or(0);
         if pw_len < MIN_EXPORT_PASSPHRASE_LEN {
@@ -5093,6 +5099,7 @@ mod tests {
             "mac-ok".into(),
             vec!["tab-a".into(), "tab-b".into(), "tab-missing".into()],
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -5121,6 +5128,7 @@ mod tests {
             "mac-wait".into(),
             vec!["tab-a".into()],
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -5175,6 +5183,7 @@ mod tests {
             "mac-send-only".into(),
             vec!["tab-closed-rx".into()],
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -5222,5 +5231,140 @@ mod tests {
         assert_eq!(saved, updated);
         assert_eq!(state.get_app_settings_inner().unwrap(), updated);
         assert_eq!(*state.autolock_minutes.lock().unwrap(), 30);
+    }
+
+    #[tokio::test]
+    async fn run_macro_on_tabs_merges_per_tab_vars_under_single_run_id_without_self_cancelling() {
+        use rustterm_core::macros::{MacroDefinition, MacroStep};
+
+        let state = test_state();
+        let mac = MacroDefinition {
+            id: "mac-per-tab".into(),
+            name: "Per-Tab Host".into(),
+            category: "General".into(),
+            hotkey: None,
+            inter_step_delay_ms: 0,
+            steps: vec![
+                MacroStep::Send {
+                    payload: "echo ${HOST} ${USER} ${ENV}<ENTER>".into(),
+                },
+                MacroStep::WaitFor {
+                    pattern: "DONE".into(),
+                    timeout_ms: 2000,
+                },
+            ],
+        };
+        state.store.lock().unwrap().upsert_macro(&mac).unwrap();
+
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        state.sessions.insert(
+            "tab-r1".into(),
+            ActiveSession::Channel {
+                write_tx: tx_a,
+                resize_tx: None,
+            },
+        );
+        state.sessions.insert(
+            "tab-r2".into(),
+            ActiveSession::Channel {
+                write_tx: tx_b,
+                resize_tx: None,
+            },
+        );
+
+        let sessions_a = Arc::clone(&state.sessions);
+        let resp_a = tokio::spawn(async move {
+            let cmd = rx_a.recv().await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd), "echo 192.0.2.10 alice prod\r");
+            sessions_a.publish_output("tab-r1", b"DONE\n");
+        });
+        let sessions_b = Arc::clone(&state.sessions);
+        let resp_b = tokio::spawn(async move {
+            let cmd = rx_b.recv().await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd), "echo 192.0.2.20 bob prod\r");
+            sessions_b.publish_output("tab-r2", b"DONE\n");
+        });
+
+        let mut shared_vars = HashMap::new();
+        shared_vars.insert("ENV".into(), "prod".into());
+
+        let mut per_tab_vars: HashMap<String, HashMap<String, String>> = HashMap::new();
+        per_tab_vars.insert(
+            "tab-r1".into(),
+            HashMap::from([
+                ("HOST".into(), "192.0.2.10".into()),
+                ("USER".into(), "alice".into()),
+            ]),
+        );
+        per_tab_vars.insert(
+            "tab-r2".into(),
+            HashMap::from([
+                ("HOST".into(), "192.0.2.20".into()),
+                ("USER".into(), "bob".into()),
+            ]),
+        );
+
+        let results = run_macro_on_tabs_inner(
+            &state,
+            None,
+            Some("run-single-guard".into()),
+            "mac-per-tab".into(),
+            vec!["tab-r1".into(), "tab-r2".into()],
+            shared_vars,
+            Some(per_tab_vars),
+        )
+        .await
+        .unwrap();
+
+        resp_a.await.unwrap();
+        resp_b.await.unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].status, "done");
+        assert_eq!(results[1].status, "done");
+        assert!(state.active_macros.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn purge_pending_trust_for_tab_rejects_matching_and_preserves_other_tabs() {
+        let state = test_state();
+        let (tx_a, rx_a) = oneshot::channel::<bool>();
+        let (tx_b, rx_b) = oneshot::channel::<bool>();
+        {
+            let mut guard = state.pending_trust.lock().unwrap();
+            guard.insert(
+                "ch-a".into(),
+                PendingHostKeyChallenge {
+                    tab_id: "tab-a".into(),
+                    host_port: "192.0.2.10:22".into(),
+                    fingerprint: "SHA256:aaa".into(),
+                    responder: tx_a,
+                },
+            );
+            guard.insert(
+                "ch-b".into(),
+                PendingHostKeyChallenge {
+                    tab_id: "tab-b".into(),
+                    host_port: "192.0.2.20:22".into(),
+                    fingerprint: "SHA256:bbb".into(),
+                    responder: tx_b,
+                },
+            );
+        }
+
+        state.purge_pending_trust_for_tab("tab-a");
+
+        assert!(!rx_a.await.unwrap());
+        {
+            let remaining = state.pending_trust.lock().unwrap();
+            assert!(!remaining.contains_key("ch-a"));
+            assert!(remaining.contains_key("ch-b"));
+        }
+
+        // Other tab's challenge still resolves cleanly
+        let ch_b = state.pending_trust.lock().unwrap().remove("ch-b").unwrap();
+        let _ = ch_b.responder.send(true);
+        assert!(rx_b.await.unwrap());
     }
 }

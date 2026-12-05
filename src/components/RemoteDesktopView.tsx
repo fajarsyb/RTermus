@@ -51,6 +51,7 @@ interface RemoteDesktopViewProps {
   onStatusChange: (tabId: string, status: ConnectionStatus) => void;
   onEditSession: (session: SessionConfig) => void;
   onCopyText: (label: string, value: string) => void;
+  onScrubPassword?: (tabId: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -120,6 +121,7 @@ function RemoteDesktopViewImpl({
   onStatusChange,
   onEditSession,
   onCopyText,
+  onScrubPassword,
   onNotify,
 }: RemoteDesktopViewProps) {
   const cfg = session ?? tab.sessionConfig;
@@ -235,15 +237,20 @@ function RemoteDesktopViewImpl({
     }
   }, [vaultUnlocked]);
 
-  // Sync login defaults when edited from Edit Session modal
+  // Sync login defaults when edited from Edit Session modal; consume & scrub transient tab password once
   useEffect(() => {
     setUsername(cfg?.username ?? "");
     setDomain(cfg?.rdpDomain ?? "");
-    if (cfg?.password) setPassword(cfg.password);
+    if (cfg?.password) {
+      setPassword(cfg.password);
+      onScrubPassword?.(tab.id);
+    }
     setResolution(cfg?.rdpResolution ?? "dynamic");
     setAutoSync(cfg?.clipboardSync ?? false);
     setViewOnly(cfg?.vncViewOnly ?? false);
   }, [
+    tab.id,
+    onScrubPassword,
     cfg?.id,
     cfg?.username,
     cfg?.rdpDomain,
@@ -437,6 +444,7 @@ function RemoteDesktopViewImpl({
         setPhase("login");
         setPassword("");
         setShowPassword(false);
+        onScrubPassword?.(tab.id);
         setActiveMenu(null);
         setStatusMessage("");
         onStatusChange(tab.id, "disconnected");
@@ -510,9 +518,10 @@ function RemoteDesktopViewImpl({
           auto_sync_clipboard: autoSync,
         });
       }
-      // Scrub transient plaintext password from React state once dispatched to native backend
+      // Scrub transient plaintext password from React & parent tab state once dispatched to native backend
       setPassword("");
       setShowPassword(false);
+      onScrubPassword?.(tab.id);
     } catch (err) {
       setPhase("login");
       setStatusMessage("");
@@ -529,6 +538,7 @@ function RemoteDesktopViewImpl({
     setPhase("login");
     setPassword("");
     setShowPassword(false);
+    onScrubPassword?.(tab.id);
     setStatusMessage("");
     onStatusChange(tab.id, "disconnected");
   };

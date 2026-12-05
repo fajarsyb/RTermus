@@ -10,7 +10,7 @@ use thiserror::Error;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
-use crate::highlighter::strip_ansi;
+use crate::highlighter::{advance_raw_past_clean_bytes, strip_ansi, Utf8StreamDecoder};
 
 const MAX_WAIT_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -121,35 +121,61 @@ pub fn expand_macro_payload(template: &str, vars: &HashMap<String, String>) -> S
 }
 
 /// Splits off any trailing incomplete ANSI CSI/OSC escape sequence so incremental chunk stripping
-/// handles escape codes split across network packets without re-scanning the entire buffer.
+/// handles escape codes (including 2-byte OSC ST `\x1b\\`) split across network packets.
 fn split_trailing_incomplete_ansi(s: &str) -> (&str, &str) {
-    let bytes = s.as_bytes();
-    let search_start = bytes.len().saturating_sub(256);
-    let Some(rel_esc) = bytes[search_start..].iter().rposition(|&b| b == 0x1b) else {
-        return (s, "");
-    };
-    let esc_pos = search_start + rel_esc;
-    let tail = &s[esc_pos..];
-    let tb = tail.as_bytes();
-    if tb.len() == 1 {
-        return (&s[..esc_pos], tail);
-    }
-    match tb[1] {
-        b'[' => {
-            // CSI terminates at first byte in 0x40..=0x7E
-            if tb.len() < 64 && !tb[2..].iter().any(|&b| (0x40..=0x7E).contains(&b)) {
-                return (&s[..esc_pos], tail);
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= b.len() {
+            return (&s[..i], &s[i..]);
+        }
+        match b[i + 1] {
+            b'[' => {
+                // CSI terminates at first byte in 0x40..=0x7E
+                let mut j = i + 2;
+                while j < b.len() && !(0x40..=0x7E).contains(&b[j]) && (j - i) < 64 {
+                    j += 1;
+                }
+                if j >= b.len() && (j - i) < 64 {
+                    return (&s[..i], &s[i..]);
+                }
+                i = if j < b.len() { j + 1 } else { j };
+            }
+            b']' => {
+                // OSC terminates at BEL (0x07) or ST (\x1b\\)
+                let mut j = i + 2;
+                let mut closed = false;
+                while j < b.len() && (j - i) < 256 {
+                    if b[j] == 0x07 {
+                        j += 1;
+                        closed = true;
+                        break;
+                    }
+                    if b[j] == 0x1b {
+                        if j + 1 >= b.len() {
+                            return (&s[..i], &s[i..]);
+                        }
+                        if b[j + 1] == b'\\' {
+                            j += 2;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if !closed && j >= b.len() && (j - i) < 256 {
+                    return (&s[..i], &s[i..]);
+                }
+                i = j;
+            }
+            _ => {
+                i += 2;
             }
         }
-        b']' => {
-            // OSC terminates at BEL (0x07) or ST (\x1b\\)
-            let has_bel = tb[2..].contains(&0x07);
-            let has_st = tb[2..].windows(2).any(|w| w == [0x1b, b'\\']);
-            if tb.len() < 256 && !has_bel && !has_st {
-                return (&s[..esc_pos], tail);
-            }
-        }
-        _ => {}
     }
     (s, "")
 }
@@ -197,15 +223,22 @@ pub fn extract_macro_variables(def: &MacroDefinition) -> Vec<String> {
     out
 }
 
-fn trim_rolling_tail(buf: &mut String, max_bytes: usize) {
+fn trim_rolling_tail(buf: &mut String, max_bytes: usize) -> bool {
     if buf.len() <= max_bytes {
-        return;
+        return false;
     }
     let mut cut = buf.len() - max_bytes;
     while cut < buf.len() && !buf.is_char_boundary(cut) {
         cut += 1;
     }
     buf.drain(..cut);
+    true
+}
+
+fn rebuild_clean_from_raw(raw_acc: &str, clean_acc: &mut String, pending_esc: &mut String) {
+    let (complete, rem) = split_trailing_incomplete_ansi(raw_acc);
+    *clean_acc = strip_ansi(complete);
+    *pending_esc = rem.to_string();
 }
 
 async fn sleep_cancellable(ms: u64, cancel: &AtomicBool) -> Result<(), MacroError> {
@@ -237,6 +270,7 @@ pub async fn run_macro_with_progress(
     let mut raw_acc = String::new();
     let mut clean_acc = String::new();
     let mut pending_esc = String::new();
+    let mut utf8 = Utf8StreamDecoder::default();
     let total_steps = def.steps.len();
     let mut completed = 0usize;
 
@@ -280,10 +314,14 @@ pub async fn run_macro_with_progress(
                     if match_raw {
                         if let Some(pos) = raw_acc.find(expected.as_str()) {
                             raw_acc.drain(..pos + expected.len());
+                            rebuild_clean_from_raw(&raw_acc, &mut clean_acc, &mut pending_esc);
                             return Ok(());
                         }
                     } else if let Some(pos) = clean_acc.find(expected.as_str()) {
-                        clean_acc.drain(..pos + expected.len());
+                        let consumed = pos + expected.len();
+                        clean_acc.drain(..consumed);
+                        let raw_cut = advance_raw_past_clean_bytes(&raw_acc, consumed);
+                        raw_acc.drain(..raw_cut);
                         return Ok(());
                     }
 
@@ -296,33 +334,34 @@ pub async fn run_macro_with_progress(
                             recv_res = output_rx.recv() => {
                                 match recv_res {
                                     Ok(chunk) => {
-                                        let piece = String::from_utf8_lossy(&chunk);
-                                        if match_raw {
-                                            raw_acc.push_str(&piece);
-                                            trim_rolling_tail(&mut raw_acc, MAX_WAIT_BUFFER_BYTES);
-                                            if let Some(pos) = raw_acc.find(expected.as_str()) {
-                                                raw_acc.drain(..pos + expected.len());
-                                                return Ok(());
-                                            }
+                                        let piece = utf8.push(&chunk);
+                                        if piece.is_empty() {
+                                            continue;
+                                        }
+                                        raw_acc.push_str(&piece);
+                                        if trim_rolling_tail(&mut raw_acc, MAX_WAIT_BUFFER_BYTES) {
+                                            rebuild_clean_from_raw(&raw_acc, &mut clean_acc, &mut pending_esc);
                                         } else {
-                                            // Keep raw tail bounded in case a later step uses raw match
-                                            raw_acc.push_str(&piece);
-                                            trim_rolling_tail(&mut raw_acc, MAX_WAIT_BUFFER_BYTES);
-
                                             pending_esc.push_str(&piece);
                                             let (complete, rem) = split_trailing_incomplete_ansi(&pending_esc);
                                             if !complete.is_empty() {
-                                                let stripped = strip_ansi(complete);
-                                                clean_acc.push_str(&stripped);
-                                                trim_rolling_tail(&mut clean_acc, MAX_WAIT_BUFFER_BYTES);
+                                                clean_acc.push_str(&strip_ansi(complete));
                                             }
-                                            let next_pending = rem.to_string();
-                                            pending_esc = next_pending;
+                                            pending_esc = rem.to_string();
+                                        }
 
-                                            if let Some(pos) = clean_acc.find(expected.as_str()) {
-                                                clean_acc.drain(..pos + expected.len());
+                                        if match_raw {
+                                            if let Some(pos) = raw_acc.find(expected.as_str()) {
+                                                raw_acc.drain(..pos + expected.len());
+                                                rebuild_clean_from_raw(&raw_acc, &mut clean_acc, &mut pending_esc);
                                                 return Ok(());
                                             }
+                                        } else if let Some(pos) = clean_acc.find(expected.as_str()) {
+                                            let consumed = pos + expected.len();
+                                            clean_acc.drain(..consumed);
+                                            let raw_cut = advance_raw_past_clean_bytes(&raw_acc, consumed);
+                                            raw_acc.drain(..raw_cut);
+                                            return Ok(());
                                         }
                                     }
                                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -643,5 +682,110 @@ mod tests {
             expand_macro_payload("echo ${A}<ENTER>", &vars),
             "echo ${B}<CTRL+C><ENTER>\r"
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_handles_split_osc_st_chunked_utf8_and_mixed_raw_clean_steps() {
+        // 1. Split OSC ST (\x1b]0;Router\x1b | \\Router#) must strip OSC cleanly
+        let osc_def = MacroDefinition {
+            id: "m-split-osc".into(),
+            name: "Split OSC".into(),
+            category: "General".into(),
+            hotkey: None,
+            inter_step_delay_ms: 0,
+            steps: vec![MacroStep::WaitFor {
+                pattern: "TitleDone#".into(),
+                timeout_ms: 500,
+            }],
+        };
+        let (in_tx, _in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = broadcast::channel::<Vec<u8>>(8);
+        tokio::spawn(async move {
+            let _ = out_tx.send(b"Title\x1b]0;Hidden\x1b".to_vec());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = out_tx.send(b"\\Done#".to_vec());
+        });
+        let done = run_macro_with_progress(
+            &osc_def,
+            &HashMap::new(),
+            &in_tx,
+            &mut out_rx,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(done, 1);
+
+        // 2. Multi-byte UTF-8 prompt split across chunks must decode without U+FFFD
+        let utf8_def = MacroDefinition {
+            id: "m-utf8".into(),
+            name: "Split UTF8".into(),
+            category: "General".into(),
+            hotkey: None,
+            inter_step_delay_ms: 0,
+            steps: vec![MacroStep::WaitFor {
+                pattern: "日本語#".into(),
+                timeout_ms: 500,
+            }],
+        };
+        let (out_tx2, mut out_rx2) = broadcast::channel::<Vec<u8>>(8);
+        tokio::spawn(async move {
+            let full = "日本語# ".as_bytes();
+            let _ = out_tx2.send(full[..4].to_vec());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = out_tx2.send(full[4..].to_vec());
+        });
+        let done2 = run_macro_with_progress(
+            &utf8_def,
+            &HashMap::new(),
+            &in_tx,
+            &mut out_rx2,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(done2, 1);
+
+        // 3. Mixed clean -> raw -> clean WaitFor steps must keep raw_acc & clean_acc synchronized
+        let mixed_def = MacroDefinition {
+            id: "m-mixed".into(),
+            name: "Mixed Raw Clean".into(),
+            category: "General".into(),
+            hotkey: None,
+            inter_step_delay_ms: 0,
+            steps: vec![
+                MacroStep::WaitFor {
+                    pattern: "Step1".into(),
+                    timeout_ms: 500,
+                },
+                MacroStep::WaitFor {
+                    pattern: "\x1b[32mRAW_OK".into(),
+                    timeout_ms: 500,
+                },
+                MacroStep::WaitFor {
+                    pattern: "Step3".into(),
+                    timeout_ms: 500,
+                },
+            ],
+        };
+        let (out_tx3, mut out_rx3) = broadcast::channel::<Vec<u8>>(8);
+        tokio::spawn(async move {
+            let _ = out_tx3.send(b"\x1b[32mRAW_OK\x1b[0m Step1 ".to_vec());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = out_tx3.send(b"\x1b[32mRAW_OK\x1b[0m \x1b[36mStep3\x1b[0m".to_vec());
+        });
+        let done3 = run_macro_with_progress(
+            &mixed_def,
+            &HashMap::new(),
+            &in_tx,
+            &mut out_rx3,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(done3, 3);
     }
 }
