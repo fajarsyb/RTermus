@@ -138,7 +138,10 @@ where
         let mut buf = [0u8; 4096];
         loop {
             tokio::select! {
-                Some(user_data) = write_rx.recv() => {
+                maybe_user = write_rx.recv() => {
+                    let Some(user_data) = maybe_user else {
+                        break;
+                    };
                     if writer.write_all(&user_data).await.is_err() {
                         break;
                     }
@@ -385,5 +388,30 @@ mod tests {
             .expect("expected rejection");
         assert!(matches!(err, RshError::RemoteRejected(ref m) if m.contains("Permission denied")));
         server2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_rsh_handle_terminates_task_and_closes_stream() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let handshake_done = tokio::spawn(async move {
+            let mut req = vec![0u8; b"0\0alice\0root\0sh\0".len()];
+            server_io.read_exact(&mut req).await.unwrap();
+            server_io.write_all(&[0u8]).await.unwrap();
+            server_io
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handle = attach_rsh_stream(client_io, "alice", "root", "sh", tx)
+            .await
+            .unwrap();
+        let mut server_io = handshake_done.await.unwrap();
+
+        drop(handle);
+        let mut buf = [0u8; 16];
+        let n = timeout(Duration::from_millis(250), server_io.read(&mut buf))
+            .await
+            .expect("rsh task leaked: server stream did not close on handle drop")
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }

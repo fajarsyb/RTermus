@@ -1,8 +1,11 @@
 //! Isolated per-tab session registry and Multi-Execution fan-out (FR-101, FR-304, NFR-005).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 
+use portable_pty::{MasterPty, PtySize};
+use serialport::SerialPort;
 use thiserror::Error;
 
 use crate::pty::PtyHandle;
@@ -41,16 +44,50 @@ impl SessionManager {
         Self::default()
     }
 
-    pub fn insert(&self, tab_id: String, session: ActiveSession) {
+    pub fn insert(
+        &self,
+        tab_id: String,
+        session: ActiveSession,
+    ) -> tokio::sync::broadcast::Sender<Vec<u8>> {
         let (tap_tx, _) = tokio::sync::broadcast::channel(256);
+        self.insert_with_tap(tab_id, session, tap_tx.clone());
+        tap_tx
+    }
+
+    /// Inserts a session using a pre-allocated output tap sender (useful when an event pump
+    /// starts before handshake completes, such as SSH). Shuts down any overwritten session outside lock.
+    pub fn insert_with_tap(
+        &self,
+        tab_id: String,
+        session: ActiveSession,
+        tap_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
+    ) {
         self.output_taps
             .lock()
             .expect("output taps mutex poisoned")
             .insert(tab_id.clone(), tap_tx);
-        self.sessions
+        let prev = self
+            .sessions
             .lock()
             .expect("session manager mutex poisoned")
             .insert(tab_id, session);
+        if let Some(old) = prev {
+            match old {
+                ActiveSession::Ssh(h) => h.disconnect(),
+                ActiveSession::Serial(h) => h.close(),
+                ActiveSession::Pty(_) | ActiveSession::Channel { .. } => {}
+            }
+        }
+    }
+
+    /// Registers an output tap channel before the session finishes connecting and returns the sender.
+    pub fn reserve_output_tap(&self, tab_id: String) -> tokio::sync::broadcast::Sender<Vec<u8>> {
+        let (tap_tx, _) = tokio::sync::broadcast::channel(256);
+        self.output_taps
+            .lock()
+            .expect("output taps mutex poisoned")
+            .insert(tab_id, tap_tx.clone());
+        tap_tx
     }
 
     pub fn publish_output(&self, tab_id: &str, data: &[u8]) {
@@ -108,28 +145,55 @@ impl SessionManager {
     }
 
     pub fn write(&self, tab_id: &str, data: &[u8]) -> Result<(), ManagerError> {
-        let guard = self.sessions.lock().expect("session manager mutex poisoned");
-        let sess = guard
-            .get(tab_id)
-            .ok_or_else(|| ManagerError::TabNotFound(tab_id.to_string()))?;
+        enum WriteTarget {
+            Pty(Arc<Mutex<Box<dyn Write + Send>>>),
+            Serial(Arc<Mutex<Box<dyn SerialPort>>>),
+            Channel(tokio::sync::mpsc::UnboundedSender<Vec<u8>>),
+            SshDone(Result<(), String>),
+        }
 
-        match sess {
-            ActiveSession::Pty(h) => h.write_input(data).map_err(|e| ManagerError::WriteFailed {
-                tab_id: tab_id.to_string(),
-                reason: e.to_string(),
-            }),
-            ActiveSession::Ssh(h) => {
-                h.write_input(data.to_vec())
+        // Clone per-tab handle and release the global sessions mutex BEFORE performing any blocking I/O
+        let target = {
+            let guard = self.sessions.lock().expect("session manager mutex poisoned");
+            let sess = guard
+                .get(tab_id)
+                .ok_or_else(|| ManagerError::TabNotFound(tab_id.to_string()))?;
+            match sess {
+                ActiveSession::Pty(h) => WriteTarget::Pty(h.clone_writer()),
+                ActiveSession::Serial(h) => WriteTarget::Serial(h.clone_writer()),
+                ActiveSession::Channel { write_tx, .. } => WriteTarget::Channel(write_tx.clone()),
+                ActiveSession::Ssh(h) => {
+                    WriteTarget::SshDone(h.write_input(data.to_vec()).map_err(|e| e.to_string()))
+                }
+            }
+        };
+
+        match target {
+            WriteTarget::Pty(writer) => {
+                let mut w = writer.lock().map_err(|e| ManagerError::WriteFailed {
+                    tab_id: tab_id.to_string(),
+                    reason: e.to_string(),
+                })?;
+                w.write_all(data)
+                    .and_then(|_| w.flush())
                     .map_err(|e| ManagerError::WriteFailed {
                         tab_id: tab_id.to_string(),
                         reason: e.to_string(),
                     })
             }
-            ActiveSession::Serial(h) => h.write_input(data).map_err(|e| ManagerError::WriteFailed {
-                tab_id: tab_id.to_string(),
-                reason: e.to_string(),
-            }),
-            ActiveSession::Channel { write_tx, .. } => {
+            WriteTarget::Serial(writer) => {
+                let mut w = writer.lock().map_err(|e| ManagerError::WriteFailed {
+                    tab_id: tab_id.to_string(),
+                    reason: e.to_string(),
+                })?;
+                w.write_all(data)
+                    .and_then(|_| w.flush())
+                    .map_err(|e| ManagerError::WriteFailed {
+                        tab_id: tab_id.to_string(),
+                        reason: e.to_string(),
+                    })
+            }
+            WriteTarget::Channel(write_tx) => {
                 write_tx
                     .send(data.to_vec())
                     .map_err(|_| ManagerError::WriteFailed {
@@ -137,6 +201,10 @@ impl SessionManager {
                         reason: "channel closed".into(),
                     })
             }
+            WriteTarget::SshDone(res) => res.map_err(|reason| ManagerError::WriteFailed {
+                tab_id: tab_id.to_string(),
+                reason,
+            }),
         }
     }
 
@@ -150,27 +218,53 @@ impl SessionManager {
     }
 
     pub fn resize(&self, tab_id: &str, cols: u16, rows: u16) -> Result<(), ManagerError> {
-        let guard = self.sessions.lock().expect("session manager mutex poisoned");
-        let sess = guard
-            .get(tab_id)
-            .ok_or_else(|| ManagerError::TabNotFound(tab_id.to_string()))?;
+        enum ResizeTarget {
+            Pty(Arc<Mutex<Box<dyn MasterPty + Send>>>),
+            Done(Result<(), String>),
+        }
 
-        match sess {
-            ActiveSession::Pty(h) => h.resize(cols, rows).map_err(|e| ManagerError::ResizeFailed {
-                tab_id: tab_id.to_string(),
-                reason: e.to_string(),
-            }),
-            ActiveSession::Ssh(h) => h.resize(cols, rows).map_err(|e| ManagerError::ResizeFailed {
-                tab_id: tab_id.to_string(),
-                reason: e.to_string(),
-            }),
-            ActiveSession::Serial(_) => Ok(()),
-            ActiveSession::Channel { resize_tx, .. } => {
-                if let Some(tx) = resize_tx {
-                    let _ = tx.send((cols, rows));
+        let target = {
+            let guard = self.sessions.lock().expect("session manager mutex poisoned");
+            let sess = guard
+                .get(tab_id)
+                .ok_or_else(|| ManagerError::TabNotFound(tab_id.to_string()))?;
+
+            match sess {
+                ActiveSession::Pty(h) => ResizeTarget::Pty(h.clone_master()),
+                ActiveSession::Ssh(h) => {
+                    ResizeTarget::Done(h.resize(cols, rows).map_err(|e| e.to_string()))
                 }
-                Ok(())
+                ActiveSession::Serial(_) => ResizeTarget::Done(Ok(())),
+                ActiveSession::Channel { resize_tx, .. } => {
+                    if let Some(tx) = resize_tx {
+                        let _ = tx.send((cols, rows));
+                    }
+                    ResizeTarget::Done(Ok(()))
+                }
             }
+        };
+
+        match target {
+            ResizeTarget::Pty(master) => {
+                let m = master.lock().map_err(|e| ManagerError::ResizeFailed {
+                    tab_id: tab_id.to_string(),
+                    reason: e.to_string(),
+                })?;
+                m.resize(PtySize {
+                    rows: rows.max(1),
+                    cols: cols.max(2),
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| ManagerError::ResizeFailed {
+                    tab_id: tab_id.to_string(),
+                    reason: e.to_string(),
+                })
+            }
+            ResizeTarget::Done(res) => res.map_err(|reason| ManagerError::ResizeFailed {
+                tab_id: tab_id.to_string(),
+                reason,
+            }),
         }
     }
 
@@ -235,5 +329,22 @@ mod tests {
 
         mgr.close("tab-tap").unwrap();
         assert!(matches!(mgr.subscribe_output("tab-tap"), Err(ManagerError::TabNotFound(_))));
+    }
+
+    #[test]
+    fn inserting_duplicate_tab_id_closes_previous_session_and_returns_direct_tap() {
+        let mgr = SessionManager::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+
+        let _tap1 = mgr.insert("tab-dup".into(), ActiveSession::Channel { write_tx: tx1, resize_tx: None });
+        let tap2 = mgr.insert("tab-dup".into(), ActiveSession::Channel { write_tx: tx2, resize_tx: None });
+
+        // Overwritten first session's sender was dropped -> receiver sees Disconnected
+        assert!(matches!(rx1.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+
+        let mut sub = mgr.subscribe_output("tab-dup").unwrap();
+        let _ = tap2.send(b"direct-tap".to_vec());
+        assert_eq!(sub.try_recv().unwrap(), b"direct-tap");
     }
 }

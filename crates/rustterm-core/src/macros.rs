@@ -56,22 +56,102 @@ pub struct MacroStepProgress {
     pub status: String,
 }
 
-fn expand_vars_only(template: &str, vars: &HashMap<String, String>) -> String {
-    let mut out = template.to_string();
-    for (k, v) in vars {
-        out = out.replace(&format!("${{{k}}}"), v);
+fn expand_template_single_pass(
+    template: &str,
+    vars: &HashMap<String, String>,
+    expand_tokens: bool,
+) -> String {
+    const TOKENS: [(&str, &str); 6] = [
+        ("<ENTER>", "\r"),
+        ("<TAB>", "\t"),
+        ("<CTRL+C>", "\x03"),
+        ("<CTRL+D>", "\x04"),
+        ("<CTRL+Z>", "\x1a"),
+        ("<ESC>", "\x1b"),
+    ];
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 2 < bytes.len() && bytes[i + 1] == b'{' {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'}' {
+                end += 1;
+            }
+            if end < bytes.len() && end > start {
+                let candidate = &template[start..end];
+                if candidate
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    if let Some(val) = vars.get(candidate) {
+                        out.push_str(val);
+                    } else {
+                        out.push_str(&template[i..=end]);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if expand_tokens && bytes[i] == b'<' {
+            let rest = &template[i..];
+            if let Some((tok, repl)) = TOKENS.iter().find(|(tok, _)| rest.starts_with(tok)) {
+                out.push_str(repl);
+                i += tok.len();
+                continue;
+            }
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
 
-/// Expands `${VAR}` placeholders and `<ENTER>` / `<TAB>` / `<CTRL+C>` / `<CTRL+D>` / `<ESC>` tokens.
+fn expand_vars_only(template: &str, vars: &HashMap<String, String>) -> String {
+    expand_template_single_pass(template, vars, false)
+}
+
+/// Single-pass expansion of `${VAR}` placeholders and template `<ENTER>` / `<TAB>` / `<CTRL+C>` /
+/// `<CTRL+D>` / `<CTRL+Z>` / `<ESC>` tokens. Variable values are never re-expanded or token-interpreted.
 pub fn expand_macro_payload(template: &str, vars: &HashMap<String, String>) -> String {
-    expand_vars_only(template, vars)
-        .replace("<ENTER>", "\r")
-        .replace("<TAB>", "\t")
-        .replace("<CTRL+C>", "\x03")
-        .replace("<CTRL+D>", "\x04")
-        .replace("<ESC>", "\x1b")
+    expand_template_single_pass(template, vars, true)
+}
+
+/// Splits off any trailing incomplete ANSI CSI/OSC escape sequence so incremental chunk stripping
+/// handles escape codes split across network packets without re-scanning the entire buffer.
+fn split_trailing_incomplete_ansi(s: &str) -> (&str, &str) {
+    let bytes = s.as_bytes();
+    let search_start = bytes.len().saturating_sub(256);
+    let Some(rel_esc) = bytes[search_start..].iter().rposition(|&b| b == 0x1b) else {
+        return (s, "");
+    };
+    let esc_pos = search_start + rel_esc;
+    let tail = &s[esc_pos..];
+    let tb = tail.as_bytes();
+    if tb.len() == 1 {
+        return (&s[..esc_pos], tail);
+    }
+    match tb[1] {
+        b'[' => {
+            // CSI terminates at first byte in 0x40..=0x7E
+            if tb.len() < 64 && !tb[2..].iter().any(|&b| (0x40..=0x7E).contains(&b)) {
+                return (&s[..esc_pos], tail);
+            }
+        }
+        b']' => {
+            // OSC terminates at BEL (0x07) or ST (\x1b\\)
+            let has_bel = tb[2..].contains(&0x07);
+            let has_st = tb[2..].windows(2).any(|w| w == [0x1b, b'\\']);
+            if tb.len() < 256 && !has_bel && !has_st {
+                return (&s[..esc_pos], tail);
+            }
+        }
+        _ => {}
+    }
+    (s, "")
 }
 
 fn scan_var_names(text: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
@@ -154,7 +234,9 @@ pub async fn run_macro_with_progress(
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(MacroStepProgress),
 ) -> Result<usize, MacroError> {
-    let mut output_acc = String::new();
+    let mut raw_acc = String::new();
+    let mut clean_acc = String::new();
+    let mut pending_esc = String::new();
     let total_steps = def.steps.len();
     let mut completed = 0usize;
 
@@ -193,29 +275,55 @@ pub async fn run_macro_with_progress(
                 let wait_fut = async {
                     let mut cancel_tick = tokio::time::interval(Duration::from_millis(50));
                     cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                    // Check already-accumulated tail once before waiting for new chunks
+                    if match_raw {
+                        if let Some(pos) = raw_acc.find(expected.as_str()) {
+                            raw_acc.drain(..pos + expected.len());
+                            return Ok(());
+                        }
+                    } else if let Some(pos) = clean_acc.find(expected.as_str()) {
+                        clean_acc.drain(..pos + expected.len());
+                        return Ok(());
+                    }
+
                     loop {
                         if cancel.load(Ordering::SeqCst) {
                             return Err(MacroError::Cancelled);
-                        }
-                        if match_raw {
-                            if let Some(pos) = output_acc.find(expected.as_str()) {
-                                output_acc = output_acc[pos + expected.len()..].to_string();
-                                return Ok(());
-                            }
-                        } else {
-                            let clean = strip_ansi(&output_acc);
-                            if let Some(pos) = clean.find(expected.as_str()) {
-                                output_acc = clean[pos + expected.len()..].to_string();
-                                return Ok(());
-                            }
                         }
 
                         tokio::select! {
                             recv_res = output_rx.recv() => {
                                 match recv_res {
                                     Ok(chunk) => {
-                                        output_acc.push_str(&String::from_utf8_lossy(&chunk));
-                                        trim_rolling_tail(&mut output_acc, MAX_WAIT_BUFFER_BYTES);
+                                        let piece = String::from_utf8_lossy(&chunk);
+                                        if match_raw {
+                                            raw_acc.push_str(&piece);
+                                            trim_rolling_tail(&mut raw_acc, MAX_WAIT_BUFFER_BYTES);
+                                            if let Some(pos) = raw_acc.find(expected.as_str()) {
+                                                raw_acc.drain(..pos + expected.len());
+                                                return Ok(());
+                                            }
+                                        } else {
+                                            // Keep raw tail bounded in case a later step uses raw match
+                                            raw_acc.push_str(&piece);
+                                            trim_rolling_tail(&mut raw_acc, MAX_WAIT_BUFFER_BYTES);
+
+                                            pending_esc.push_str(&piece);
+                                            let (complete, rem) = split_trailing_incomplete_ansi(&pending_esc);
+                                            if !complete.is_empty() {
+                                                let stripped = strip_ansi(complete);
+                                                clean_acc.push_str(&stripped);
+                                                trim_rolling_tail(&mut clean_acc, MAX_WAIT_BUFFER_BYTES);
+                                            }
+                                            let next_pending = rem.to_string();
+                                            pending_esc = next_pending;
+
+                                            if let Some(pos) = clean_acc.find(expected.as_str()) {
+                                                clean_acc.drain(..pos + expected.len());
+                                                return Ok(());
+                                            }
+                                        }
                                     }
                                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                                     Err(broadcast::error::RecvError::Closed) => {
@@ -489,5 +597,51 @@ mod tests {
         let res2 = run_macro_with_progress(&delay_def, &HashMap::new(), &in_tx, &mut out_rx3, cancel3, |_| {}).await;
         assert!(matches!(res2, Err(MacroError::Cancelled)));
         assert!(started2.elapsed() < Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn wait_for_matches_split_ansi_escape_across_chunks() {
+        let def = MacroDefinition {
+            id: "m-split-ansi".into(),
+            name: "Split ANSI".into(),
+            category: "General".into(),
+            hotkey: None,
+            inter_step_delay_ms: 0,
+            steps: vec![MacroStep::WaitFor {
+                pattern: "Router#".into(),
+                timeout_ms: 1000,
+            }],
+        };
+        let (in_tx, _in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = broadcast::channel::<Vec<u8>>(8);
+        tokio::spawn(async move {
+            let _ = out_tx.send(b"\x1b[32".to_vec());
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = out_tx.send(b"mRouter# ".to_vec());
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = run_macro_with_progress(
+            &def,
+            &HashMap::new(),
+            &in_tx,
+            &mut out_rx,
+            cancel,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(done, 1);
+    }
+
+    #[test]
+    fn macro_variable_values_are_not_re_expanded_or_token_injected() {
+        let mut vars = HashMap::new();
+        vars.insert("A".into(), "${B}<CTRL+C><ENTER>".into());
+        vars.insert("B".into(), "PWNED".into());
+        assert_eq!(
+            expand_macro_payload("echo ${A}<ENTER>", &vars),
+            "echo ${B}<CTRL+C><ENTER>\r"
+        );
     }
 }

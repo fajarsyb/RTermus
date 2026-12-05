@@ -152,7 +152,10 @@ where
         let mut buf = [0u8; 4096];
         loop {
             tokio::select! {
-                Some(user_data) = write_rx.recv() => {
+                maybe_user = write_rx.recv() => {
+                    let Some(user_data) = maybe_user else {
+                        break;
+                    };
                     let escaped = escape_telnet_outgoing(&user_data);
                     if writer.write_all(&escaped).await.is_err() {
                         break;
@@ -257,5 +260,20 @@ mod tests {
         let server_got = timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
         assert!(server_got.starts_with(&[IAC, WONT, 24]));
         assert!(server_got.windows(6).any(|w| w == b"enable"));
+    }
+
+    #[tokio::test]
+    async fn dropping_telnet_handle_terminates_task_and_closes_stream() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handle = attach_telnet_stream(client_io, tx);
+        drop(handle);
+
+        let mut buf = [0u8; 16];
+        let n = timeout(Duration::from_millis(250), server_io.read(&mut buf))
+            .await
+            .expect("telnet task leaked: server stream did not close on handle drop")
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }

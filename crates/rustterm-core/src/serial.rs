@@ -127,6 +127,10 @@ pub struct SerialHandle {
 }
 
 impl SerialHandle {
+    pub fn clone_writer(&self) -> Arc<Mutex<Box<dyn SerialPort>>> {
+        Arc::clone(&self.writer)
+    }
+
     pub fn write_input(&self, data: &[u8]) -> Result<(), SerialError> {
         let mut w = self
             .writer

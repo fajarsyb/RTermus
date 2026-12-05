@@ -713,7 +713,11 @@ pub async fn connect_ssh(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                Some(cmd) = cmd_rx.recv() => {
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        let _ = channel.eof().await;
+                        break;
+                    };
                     match cmd {
                         SshCommand::Write(data) => {
                             if let Err(e) = channel.data(&data[..]).await {

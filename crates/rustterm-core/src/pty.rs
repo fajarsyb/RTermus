@@ -48,6 +48,14 @@ pub struct PtyHandle {
 }
 
 impl PtyHandle {
+    pub fn clone_writer(&self) -> Arc<Mutex<Box<dyn Write + Send>>> {
+        Arc::clone(&self.writer)
+    }
+
+    pub fn clone_master(&self) -> Arc<Mutex<Box<dyn MasterPty + Send>>> {
+        Arc::clone(&self.master)
+    }
+
     pub fn write_input(&self, data: &[u8]) -> Result<(), PtyError> {
         let mut w = self
             .writer
@@ -128,7 +136,7 @@ pub fn spawn_local_pty(
     std::thread::Builder::new()
         .name("rustterm-pty-reader".into())
         .spawn(move || {
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 32768];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,

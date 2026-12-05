@@ -78,7 +78,7 @@ use rustterm_core::tunnels::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -949,6 +949,7 @@ fn finalize_output_pump_session(sessions: &SessionManager, tab_id: &str) {
 fn spawn_output_pump(
     app: AppHandle,
     sessions: Arc<SessionManager>,
+    output_tap: broadcast::Sender<Vec<u8>>,
     tab_id: String,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
     syntax_highlight: bool,
@@ -965,7 +966,9 @@ fn spawn_output_pump(
                 maybe_chunk = rx.recv() => {
                     match maybe_chunk {
                         Some(chunk) => {
-                            sessions.publish_output(&tab_id, &chunk);
+                            if !chunk.is_empty() && output_tap.receiver_count() > 0 {
+                                let _ = output_tap.send(chunk.clone());
+                            }
                             batch.extend_from_slice(&chunk);
                         }
                         None => {
@@ -1052,12 +1055,13 @@ pub async fn open_local_tab(
         None
     };
 
-    state
+    let output_tap = state
         .sessions
         .insert(tid.clone(), ActiveSession::Pty(handle));
     spawn_output_pump(
         app,
         Arc::clone(&state.sessions),
+        output_tap,
         tid.clone(),
         rx,
         opts.syntax_highlight.unwrap_or(true),
@@ -1351,6 +1355,8 @@ pub async fn open_ssh_tab(
         }
     });
 
+    let output_tap = state.sessions.reserve_output_tap(tid.clone());
+    let output_tap_bg = output_tap.clone();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let app_events = app.clone();
     let tab_events = tid.clone();
@@ -1402,7 +1408,9 @@ pub async fn open_ssh_tab(
                     };
                     match ev {
                         SshEvent::Output(bytes) => {
-                            sessions_bg.publish_output(&tab_events, &bytes);
+                            if !bytes.is_empty() && output_tap_bg.receiver_count() > 0 {
+                                let _ = output_tap_bg.send(bytes.clone());
+                            }
                             batch.extend_from_slice(&bytes);
                         }
                         SshEvent::HostKeyPrompt { .. } => {
@@ -1459,10 +1467,16 @@ pub async fn open_ssh_tab(
         .lock()
         .map(|mut m| m.retain(|_, ch| ch.tab_id != tid));
 
-    let handle = res.map_err(|e| e.to_string())?;
+    let handle = match res {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = state.sessions.close(&tid);
+            return Err(e.to_string());
+        }
+    };
     state
         .sessions
-        .insert(tid.clone(), ActiveSession::Ssh(handle));
+        .insert_with_tap(tid.clone(), ActiveSession::Ssh(handle), output_tap);
     Ok(tid)
 }
 
@@ -1502,12 +1516,13 @@ pub async fn open_serial_tab(
     let tid = tab_id.unwrap_or_else(|| format!("serial-{}", Uuid::new_v4()));
     let (tx, rx) = mpsc::unbounded_channel();
     let handle = open_serial(config, tx).map_err(|e| e.to_string())?;
-    state
+    let output_tap = state
         .sessions
         .insert(tid.clone(), ActiveSession::Serial(handle));
     spawn_output_pump(
         app,
         Arc::clone(&state.sessions),
+        output_tap,
         tid.clone(),
         rx,
         syntax_highlight.unwrap_or(true),
@@ -1747,7 +1762,7 @@ pub async fn open_rsh_tab(
         None
     };
 
-    state.sessions.insert(
+    let output_tap = state.sessions.insert(
         tid.clone(),
         ActiveSession::Channel {
             write_tx: handle.into_channel(),
@@ -1757,6 +1772,7 @@ pub async fn open_rsh_tab(
     spawn_output_pump(
         app,
         Arc::clone(&state.sessions),
+        output_tap,
         tid.clone(),
         rx,
         input.syntax_highlight.unwrap_or(true),
@@ -1786,7 +1802,7 @@ pub async fn open_telnet_tab(
     } else {
         None
     };
-    state.sessions.insert(
+    let output_tap = state.sessions.insert(
         tid.clone(),
         ActiveSession::Channel {
             write_tx: handle.into_channel(),
@@ -1796,6 +1812,7 @@ pub async fn open_telnet_tab(
     spawn_output_pump(
         app,
         Arc::clone(&state.sessions),
+        output_tap,
         tid.clone(),
         rx,
         syntax_highlight.unwrap_or(true),
