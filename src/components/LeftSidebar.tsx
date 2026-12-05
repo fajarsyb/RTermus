@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { memo, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowUp,
   ArrowUpDown,
@@ -36,7 +36,7 @@ import type {
   TransferItem,
   TunnelRule,
 } from "../types/rustterm";
-import { extractMacroVariables } from "./MacroEditorModal";
+import { extractMacroVariables } from "../lib/macros";
 import {
   isTauriRuntime,
   rusttermIpc,
@@ -248,7 +248,7 @@ interface LeftSidebarProps {
   onCopyText: (label: string, value: string) => void;
 }
 
-export function LeftSidebar({
+function LeftSidebarImpl({
   mode,
   folders,
   sessions,
@@ -342,6 +342,8 @@ export function LeftSidebar({
     active: boolean;
   } | null>(null);
   const suppressClickRef = useRef(false);
+  const onMoveSessionToFolderRef = useRef(onMoveSessionToFolder);
+  onMoveSessionToFolderRef.current = onMoveSessionToFolder;
 
   useEffect(() => {
     const handlePointerMove = (e: PointerEvent) => {
@@ -374,7 +376,7 @@ export function LeftSidebar({
         if (target) {
           const nextFolderId = target === "__ROOT__" ? null : target;
           if ((st.session.folderId ?? null) !== nextFolderId) {
-            onMoveSessionToFolder(st.session.id, nextFolderId);
+            onMoveSessionToFolderRef.current(st.session.id, nextFolderId);
           }
         }
         window.setTimeout(() => {
@@ -391,7 +393,7 @@ export function LeftSidebar({
       window.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("pointerup", handlePointerUp);
     };
-  }, [onMoveSessionToFolder]);
+  }, []);
 
   // Sidebar KeyGen live state
   const [keyAlgo, setKeyAlgo] = useState<"ed25519" | "rsa4096">("ed25519");
@@ -2323,3 +2325,5 @@ export function LeftSidebar({
     </div>
   );
 }
+
+export const LeftSidebar = memo(LeftSidebarImpl);

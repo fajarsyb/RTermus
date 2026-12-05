@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   FolderOpen,
@@ -10,26 +10,46 @@ import {
   X,
 } from "lucide-react";
 import { ActionRibbon } from "./components/ActionRibbon";
-import { FileBrowserView } from "./components/FileBrowserView";
 import { LeftSidebar } from "./components/LeftSidebar";
+import { MultiExecBar, type MultiExecTabStatus } from "./components/MultiExecBar";
+import { TerminalView } from "./components/TerminalView";
+import { isTauriRuntime, rusttermIpc, type AppSettingsDto, type SessionSummaryDto } from "./lib/ipc";
 import {
   expandSnippetTokens,
   extractMacroVariables,
-  MacroEditorModal,
-  MacroVarPromptModal,
   normalizeKeyboardCombo,
-} from "./components/MacroEditorModal";
-import { MultiExecBar, type MultiExecTabStatus } from "./components/MultiExecBar";
-import {
-  HostKeyModal,
-  NewSessionModal,
-  RemoteEditorModal,
-  VaultUnlockModal,
-} from "./components/Modals";
-import { RemoteDesktopView } from "./components/RemoteDesktopView";
-import { SettingsModal, ToolsSuiteModal } from "./components/SettingsAndToolsModals";
-import { TerminalView } from "./components/TerminalView";
-import { isTauriRuntime, rusttermIpc, type AppSettingsDto, type SessionSummaryDto } from "./lib/ipc";
+} from "./lib/macros";
+
+const FileBrowserView = lazy(() =>
+  import("./components/FileBrowserView").then((m) => ({ default: m.FileBrowserView }))
+);
+const RemoteDesktopView = lazy(() =>
+  import("./components/RemoteDesktopView").then((m) => ({ default: m.RemoteDesktopView }))
+);
+const HostKeyModal = lazy(() =>
+  import("./components/Modals").then((m) => ({ default: m.HostKeyModal }))
+);
+const NewSessionModal = lazy(() =>
+  import("./components/Modals").then((m) => ({ default: m.NewSessionModal }))
+);
+const RemoteEditorModal = lazy(() =>
+  import("./components/Modals").then((m) => ({ default: m.RemoteEditorModal }))
+);
+const VaultUnlockModal = lazy(() =>
+  import("./components/Modals").then((m) => ({ default: m.VaultUnlockModal }))
+);
+const MacroEditorModal = lazy(() =>
+  import("./components/MacroEditorModal").then((m) => ({ default: m.MacroEditorModal }))
+);
+const MacroVarPromptModal = lazy(() =>
+  import("./components/MacroEditorModal").then((m) => ({ default: m.MacroVarPromptModal }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsAndToolsModals").then((m) => ({ default: m.SettingsModal }))
+);
+const ToolsSuiteModal = lazy(() =>
+  import("./components/SettingsAndToolsModals").then((m) => ({ default: m.ToolsSuiteModal }))
+);
 import type {
   AuthType,
   ClipboardHistoryItem,
@@ -289,10 +309,10 @@ export function App() {
     setHostKeyQueue((prev) => prev.slice(1));
   };
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
-  };
+  }, []);
 
   const recordClipboardHistory = (source: string, text: string) => {
     const trimmed = text;
@@ -567,9 +587,9 @@ export function App() {
     [tabs, activeTabId]
   );
 
-  const markTabStatus = (tabId: string, status: TerminalTab["status"]) => {
+  const markTabStatus = useCallback((tabId: string, status: TerminalTab["status"]) => {
     setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, status } : t)));
-  };
+  }, []);
 
   const executeMacroRun = async (
     macro: MacroDefinition,
@@ -698,7 +718,7 @@ export function App() {
     await rusttermIpc.cancelMacroRun(activeMacroRun.runId).catch(() => {});
   };
 
-  const handleRecordTerminalInput = (tabId: string, data: string) => {
+  const handleRecordTerminalInput = useCallback((tabId: string, data: string) => {
     const rec = recordingStateRef.current;
     if (!rec.tabId || rec.tabId !== tabId || !data) return;
 
@@ -765,7 +785,7 @@ export function App() {
     if (newSteps.length > 0) {
       setRecordedSteps((prev) => [...prev, ...newSteps]);
     }
-  };
+  }, []);
 
   const terminalTabs = useMemo(
     () => tabs.filter((t) => isTerminalProtocol(t.protocol)),
@@ -971,6 +991,36 @@ export function App() {
         });
     }
   };
+
+  const spawnBackendRef = useRef(spawnBackendForTab);
+  spawnBackendRef.current = spawnBackendForTab;
+  const followFolderRef = useRef(followFolder);
+  followFolderRef.current = followFolder;
+  const recordBroadcastRef = useRef(recordBroadcastStatus);
+  recordBroadcastRef.current = recordBroadcastStatus;
+
+  const handleTerminalReady = useCallback((tabId: string, cols: number, rows: number) => {
+    const pending = pendingBackendOpenRef.current.get(tabId);
+    if (pending) {
+      pendingBackendOpenRef.current.delete(tabId);
+      spawnBackendRef.current(tabId, pending, cols, rows);
+    }
+  }, []);
+
+  const handleTerminalCwdChange = useCallback((tabId: string, newCwd: string) => {
+    if (!followFolderRef.current) return;
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
+  }, []);
+
+  const handleTerminalClosed = useCallback(
+    (tabId: string) => markTabStatus(tabId, "disconnected"),
+    [markTabStatus]
+  );
+
+  const handleTerminalBroadcastResult = useCallback(
+    (res: Array<[string, string | null]>) => recordBroadcastRef.current(res, false),
+    []
+  );
 
   const openSession = (sess: SessionConfig) => {
     const existing = tabs.find((t) => t.sessionId === sess.id && t.status !== "disconnected");
@@ -1662,51 +1712,55 @@ export function App() {
                   )}
 
                   {paneTab.protocol === "sftp" || paneTab.protocol === "ftp" ? (
-                    <FileBrowserView
-                      tab={paneTab}
-                      session={(() => {
-                        const saved = sessions.find((s) => s.id === paneTab.sessionId);
-                        if (!saved) return paneTab.sessionConfig;
-                        return paneTab.sessionConfig?.password
-                          ? { ...saved, password: paneTab.sessionConfig.password }
-                          : saved;
-                      })()}
-                      onStatusChange={markTabStatus}
-                      onCwdChange={(tabId, newCwd) => {
-                        setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
-                      }}
-                      onEditRemoteFile={(entry, path, protocol, tabId) =>
-                        setEditingFile({ entry, path, protocol, tabId })
-                      }
-                      onNotify={showToast}
-                    />
+                    <Suspense fallback={null}>
+                      <FileBrowserView
+                        tab={paneTab}
+                        session={(() => {
+                          const saved = sessions.find((s) => s.id === paneTab.sessionId);
+                          if (!saved) return paneTab.sessionConfig;
+                          return paneTab.sessionConfig?.password
+                            ? { ...saved, password: paneTab.sessionConfig.password }
+                            : saved;
+                        })()}
+                        onStatusChange={markTabStatus}
+                        onCwdChange={(tabId, newCwd) => {
+                          setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
+                        }}
+                        onEditRemoteFile={(entry, path, protocol, tabId) =>
+                          setEditingFile({ entry, path, protocol, tabId })
+                        }
+                        onNotify={showToast}
+                      />
+                    </Suspense>
                   ) : paneTab.protocol === "rdp" || paneTab.protocol === "vnc" || paneTab.protocol === "xdmcp" ? (
-                    <RemoteDesktopView
-                      tab={paneTab}
-                      session={(() => {
-                        const saved = sessions.find((s) => s.id === paneTab.sessionId);
-                        if (!saved) return paneTab.sessionConfig;
-                        return paneTab.sessionConfig?.password
-                          ? { ...saved, password: paneTab.sessionConfig.password }
-                          : saved;
-                      })()}
-                      vaultUnlocked={vaultUnlocked}
-                      clipboardHistory={clipboardHistory}
-                      openRemoteCount={
-                        tabs.filter((t) => t.protocol === "rdp" || t.protocol === "vnc").length
-                      }
-                      onRecordClipboard={recordClipboardHistory}
-                      onStatusChange={markTabStatus}
-                      onEditSession={(sess) => {
-                        setEditingSession(sess);
-                        setShowNewSession(true);
-                      }}
-                      onCopyText={(label, value) => {
-                        navigator.clipboard?.writeText(value).catch(() => {});
-                        showToast(`${label} copied to clipboard`);
-                      }}
-                      onNotify={showToast}
-                    />
+                    <Suspense fallback={null}>
+                      <RemoteDesktopView
+                        tab={paneTab}
+                        session={(() => {
+                          const saved = sessions.find((s) => s.id === paneTab.sessionId);
+                          if (!saved) return paneTab.sessionConfig;
+                          return paneTab.sessionConfig?.password
+                            ? { ...saved, password: paneTab.sessionConfig.password }
+                            : saved;
+                        })()}
+                        vaultUnlocked={vaultUnlocked}
+                        clipboardHistory={clipboardHistory}
+                        openRemoteCount={
+                          tabs.filter((t) => t.protocol === "rdp" || t.protocol === "vnc").length
+                        }
+                        onRecordClipboard={recordClipboardHistory}
+                        onStatusChange={markTabStatus}
+                        onEditSession={(sess) => {
+                          setEditingSession(sess);
+                          setShowNewSession(true);
+                        }}
+                        onCopyText={(label, value) => {
+                          navigator.clipboard?.writeText(value).catch(() => {});
+                          showToast(`${label} copied to clipboard`);
+                        }}
+                        onNotify={showToast}
+                      />
+                    </Suspense>
                   ) : (
                     <TerminalView
                       tab={paneTab}
@@ -1716,20 +1770,11 @@ export function App() {
                       scrollback={appSettings.scrollback_lines}
                       copyOnSelect={appSettings.copy_on_select}
                       externalCommand={injectedByTab[paneTab.id] ?? null}
-                      onReady={(tabId, cols, rows) => {
-                        const pending = pendingBackendOpenRef.current.get(tabId);
-                        if (pending) {
-                          pendingBackendOpenRef.current.delete(tabId);
-                          spawnBackendForTab(tabId, pending, cols, rows);
-                        }
-                      }}
-                      onCwdChange={(tabId, newCwd) => {
-                        if (!followFolder) return;
-                        setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
-                      }}
-                      onClosed={(tabId) => markTabStatus(tabId, "disconnected")}
+                      onReady={handleTerminalReady}
+                      onCwdChange={handleTerminalCwdChange}
+                      onClosed={handleTerminalClosed}
                       onRecordInput={handleRecordTerminalInput}
-                      onBroadcastResult={(res) => recordBroadcastStatus(res, false)}
+                      onBroadcastResult={handleTerminalBroadcastResult}
                     />
                   )}
                 </div>
@@ -1764,7 +1809,8 @@ export function App() {
       </footer>
 
       {showNewSession && (
-        <NewSessionModal
+        <Suspense fallback={null}>
+          <NewSessionModal
           key={editingSession?.id ?? "new"}
           folders={folders}
           savedSessions={sessions}
@@ -1834,167 +1880,186 @@ export function App() {
             }
           }}
         />
+        </Suspense>
       )}
 
       {!vaultUnlocked && !vaultModalDismissed && (
-        <VaultUnlockModal
-          initialized={vaultInitialized}
-          onUnlock={async (pw) => {
-            try {
-              if (vaultInitialized) {
-                await rusttermIpc.vaultUnlock(pw);
-              } else {
-                await rusttermIpc.vaultInit(pw);
-                setVaultInitialized(true);
+        <Suspense fallback={null}>
+          <VaultUnlockModal
+            initialized={vaultInitialized}
+            onUnlock={async (pw) => {
+              try {
+                if (vaultInitialized) {
+                  await rusttermIpc.vaultUnlock(pw);
+                } else {
+                  await rusttermIpc.vaultInit(pw);
+                  setVaultInitialized(true);
+                }
+                setVaultUnlocked(true);
+                setVaultModalDismissed(true);
+                showToast("Vault unlocked (Argon2id + AES-256-GCM)");
+              } catch (err) {
+                showToast(`Vault error: ${String(err)}`);
               }
-              setVaultUnlocked(true);
+            }}
+            onLocalOnly={() => {
               setVaultModalDismissed(true);
-              showToast("Vault unlocked (Argon2id + AES-256-GCM)");
-            } catch (err) {
-              showToast(`Vault error: ${String(err)}`);
-            }
-          }}
-          onLocalOnly={() => {
-            setVaultModalDismissed(true);
-            showToast("Local-Only mode active (Vault remains locked)");
-          }}
-        />
+              showToast("Local-Only mode active (Vault remains locked)");
+            }}
+          />
+        </Suspense>
       )}
 
-      <HostKeyModal
-        state={hostKeyModal}
-        onTrust={() => {
-          if (hostKeyModal?.kind === "tofu") {
-            rusttermIpc
-              .respondHostKey(hostKeyModal.challengeId, hostKeyModal.tabId, true)
-              .catch(() => {});
-            showToast(`Trusted ${hostKeyModal.hostPort} and saved to known_hosts`);
-          }
-          popHostKeyModal();
-        }}
-        onClose={() => {
-          if (hostKeyModal?.kind === "tofu") {
-            rusttermIpc
-              .respondHostKey(hostKeyModal.challengeId, hostKeyModal.tabId, false)
-              .catch(() => {});
-          }
-          popHostKeyModal();
-        }}
-      />
-
-      <RemoteEditorModal
-        file={editingFile}
-        onClose={() => setEditingFile(null)}
-        onSaveUpload={async (path, filename, content, protocol, tabId) => {
-          if (native) {
-            try {
-              const fullPath =
-                path === "."
-                  ? filename
-                  : path === "/"
-                    ? `/${filename}`
-                    : `${path.replace(/\/$/, "")}/${filename}`;
-              if (protocol === "ftp") {
-                await rusttermIpc.ftpWriteText(tabId, fullPath, content);
-              } else {
-                await rusttermIpc.sftpWriteText(tabId, fullPath, content);
+      {hostKeyModal && (
+        <Suspense fallback={null}>
+          <HostKeyModal
+            state={hostKeyModal}
+            onTrust={() => {
+              if (hostKeyModal?.kind === "tofu") {
+                rusttermIpc
+                  .respondHostKey(hostKeyModal.challengeId, hostKeyModal.tabId, true)
+                  .catch(() => {});
+                showToast(`Trusted ${hostKeyModal.hostPort} and saved to known_hosts`);
               }
-            } catch (e) {
-              showToast(`${protocol.toUpperCase()} upload error: ${String(e)}`);
-              return;
-            }
-          }
-          setEditingFile(null);
-          showToast(`Saved & uploaded ${filename} via ${protocol.toUpperCase()}`);
-        }}
-      />
+              popHostKeyModal();
+            }}
+            onClose={() => {
+              if (hostKeyModal?.kind === "tofu") {
+                rusttermIpc
+                  .respondHostKey(hostKeyModal.challengeId, hostKeyModal.tabId, false)
+                  .catch(() => {});
+              }
+              popHostKeyModal();
+            }}
+          />
+        </Suspense>
+      )}
+
+      {editingFile && (
+        <Suspense fallback={null}>
+          <RemoteEditorModal
+            file={editingFile}
+            onClose={() => setEditingFile(null)}
+            onSaveUpload={async (path, filename, content, protocol, tabId) => {
+              if (native) {
+                try {
+                  const fullPath =
+                    path === "."
+                      ? filename
+                      : path === "/"
+                        ? `/${filename}`
+                        : `${path.replace(/\/$/, "")}/${filename}`;
+                  if (protocol === "ftp") {
+                    await rusttermIpc.ftpWriteText(tabId, fullPath, content);
+                  } else {
+                    await rusttermIpc.sftpWriteText(tabId, fullPath, content);
+                  }
+                } catch (e) {
+                  showToast(`${protocol.toUpperCase()} upload error: ${String(e)}`);
+                  return;
+                }
+              }
+              setEditingFile(null);
+              showToast(`Saved & uploaded ${filename} via ${protocol.toUpperCase()}`);
+            }}
+          />
+        </Suspense>
+      )}
 
       {editingMacro && (
-        <MacroEditorModal
-          initial={editingMacro.draft}
-          onClose={() => setEditingMacro(null)}
-          onSave={async (def) => {
-            if (native) {
-              await rusttermIpc.upsertMacro(def);
-            }
-            setMacros((prev) => {
-              const exists = prev.some((m) => m.id === def.id);
-              return exists ? prev.map((m) => (m.id === def.id ? def : m)) : [...prev, def];
-            });
-            setEditingMacro(null);
-            showToast(`Saved macro "${def.name}"`);
-          }}
-        />
+        <Suspense fallback={null}>
+          <MacroEditorModal
+            initial={editingMacro.draft}
+            onClose={() => setEditingMacro(null)}
+            onSave={async (def) => {
+              if (native) {
+                await rusttermIpc.upsertMacro(def);
+              }
+              setMacros((prev) => {
+                const exists = prev.some((m) => m.id === def.id);
+                return exists ? prev.map((m) => (m.id === def.id ? def : m)) : [...prev, def];
+              });
+              setEditingMacro(null);
+              showToast(`Saved macro "${def.name}"`);
+            }}
+          />
+        </Suspense>
       )}
 
       {macroVarPrompt && (
-        <MacroVarPromptModal
-          macro={macroVarPrompt.macro}
-          defaults={macroVarPrompt.defaults}
-          targetCount={macroVarPrompt.targetTabIds.length}
-          onClose={() => setMacroVarPrompt(null)}
-          onConfirm={(vars) => {
-            const { macro, targetTabIds } = macroVarPrompt;
-            setLastMacroVars((prev) => ({ ...prev, ...vars }));
-            setMacroVarPrompt(null);
-            executeMacroRun(macro, targetTabIds, vars, targetTabIds.length > 1);
-          }}
-        />
+        <Suspense fallback={null}>
+          <MacroVarPromptModal
+            macro={macroVarPrompt.macro}
+            defaults={macroVarPrompt.defaults}
+            targetCount={macroVarPrompt.targetTabIds.length}
+            onClose={() => setMacroVarPrompt(null)}
+            onConfirm={(vars) => {
+              const { macro, targetTabIds } = macroVarPrompt;
+              setLastMacroVars((prev) => ({ ...prev, ...vars }));
+              setMacroVarPrompt(null);
+              executeMacroRun(macro, targetTabIds, vars, targetTabIds.length > 1);
+            }}
+          />
+        </Suspense>
       )}
 
       {showSettings && (
-        <SettingsModal
-          syntaxHighlight={syntaxHighlight}
-          loggingEnabled={loggingEnabled}
-          initialSection={settingsInitialSection}
-          vaultUnlocked={vaultUnlocked}
-          appSettings={appSettings}
-          onSettingsUpdated={setAppSettings}
-          onToggleHighlight={() => setSyntaxHighlight((v) => !v)}
-          onToggleLogging={() => setLoggingEnabled((v) => !v)}
-          onWorkspaceImported={refreshWorkspaceFromStore}
-          onClose={() => setShowSettings(false)}
-          onSaved={showToast}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            syntaxHighlight={syntaxHighlight}
+            loggingEnabled={loggingEnabled}
+            initialSection={settingsInitialSection}
+            vaultUnlocked={vaultUnlocked}
+            appSettings={appSettings}
+            onSettingsUpdated={setAppSettings}
+            onToggleHighlight={() => setSyntaxHighlight((v) => !v)}
+            onToggleLogging={() => setLoggingEnabled((v) => !v)}
+            onWorkspaceImported={refreshWorkspaceFromStore}
+            onClose={() => setShowSettings(false)}
+            onSaved={showToast}
+          />
+        </Suspense>
       )}
 
       {showToolsSuite && (
-        <ToolsSuiteModal
-          vaultUnlocked={vaultUnlocked}
-          onClose={() => setShowToolsSuite(false)}
-          onAddDiscoveredHost={async (ip, hostname) => {
-            const added: SessionConfig = {
-              id: `s-scan-${Date.now()}`,
-              folderId: null,
-              name: hostname,
-              protocol: "ssh",
-              host: ip,
-              port: 22,
-              username: "",
-              authType: "password",
-              legacyCompat: true,
-              profile: "cisco",
-              syntaxHighlight: true,
-              loggingEnabled: true,
-            };
-            if (native) {
-              await rusttermIpc
-                .upsertSession({
-                  id: added.id,
-                  name: added.name,
-                  protocol: "ssh",
-                  host: added.host,
-                  port: 22,
-                  auth_type: "password",
-                  legacy_compat: true,
-                })
-                .catch(() => {});
-            }
-            setSessions((prev) => [...prev, added]);
-            showToast(`Added ${ip} to Saved Sessions`);
-          }}
-          onNotify={showToast}
-        />
+        <Suspense fallback={null}>
+          <ToolsSuiteModal
+            vaultUnlocked={vaultUnlocked}
+            onClose={() => setShowToolsSuite(false)}
+            onAddDiscoveredHost={async (ip, hostname) => {
+              const added: SessionConfig = {
+                id: `s-scan-${Date.now()}`,
+                folderId: null,
+                name: hostname,
+                protocol: "ssh",
+                host: ip,
+                port: 22,
+                username: "",
+                authType: "password",
+                legacyCompat: true,
+                profile: "cisco",
+                syntaxHighlight: true,
+                loggingEnabled: true,
+              };
+              if (native) {
+                await rusttermIpc
+                  .upsertSession({
+                    id: added.id,
+                    name: added.name,
+                    protocol: "ssh",
+                    host: added.host,
+                    port: 22,
+                    auth_type: "password",
+                    legacy_compat: true,
+                  })
+                  .catch(() => {});
+              }
+              setSessions((prev) => [...prev, added]);
+              showToast(`Added ${ip} to Saved Sessions`);
+            }}
+            onNotify={showToast}
+          />
+        </Suspense>
       )}
 
       {toast && <div className="toast">{toast}</div>}

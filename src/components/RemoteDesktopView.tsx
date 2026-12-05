@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Camera,
@@ -110,7 +110,7 @@ function mapMouseButton(btn: number): "left" | "middle" | "right" {
   return "left";
 }
 
-export function RemoteDesktopView({
+function RemoteDesktopViewImpl({
   tab,
   session,
   vaultUnlocked = false,
@@ -168,15 +168,26 @@ export function RemoteDesktopView({
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const pendingFramesRef = useRef<RemoteFrameEvent[]>([]);
+  const rafIdRef = useRef<number | null>(null);
   const lastMoveSentRef = useRef<number>(0);
   const lastSyncedLocalClipRef = useRef<string>("");
   const phaseRef = useRef<ViewerPhase>("login");
   const autoSyncRef = useRef<boolean>(autoSync);
 
+  const getCanvasCtx = (canvas: HTMLCanvasElement): CanvasRenderingContext2D | null => {
+    if (ctxRef.current && ctxRef.current.canvas === canvas) {
+      return ctxRef.current;
+    }
+    const next = canvas.getContext("2d");
+    ctxRef.current = next;
+    return next;
+  };
+
   const paintFrame = (canvas: HTMLCanvasElement, ev: RemoteFrameEvent) => {
     if (ev.width === 0 || ev.height === 0) return;
-    const ctx = canvas.getContext("2d");
+    const ctx = getCanvasCtx(canvas);
     if (!ctx) return;
     try {
       const rgba = decodeBase64ToRgba(ev.rgba_b64);
@@ -188,14 +199,28 @@ export function RemoteDesktopView({
     }
   };
 
+  const flushQueuedFrames = () => {
+    rafIdRef.current = null;
+    const canvas = canvasRef.current;
+    if (!canvas || pendingFramesRef.current.length === 0) return;
+    const queued = pendingFramesRef.current.splice(0);
+    for (const frame of queued) {
+      paintFrame(canvas, frame);
+    }
+  };
+
+  const scheduleFrameFlush = () => {
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = window.requestAnimationFrame(flushQueuedFrames);
+  };
+
   useEffect(() => {
     phaseRef.current = phase;
+    ctxRef.current = null;
     if (phase === "connected" && canvasRef.current && pendingFramesRef.current.length > 0) {
-      const queued = pendingFramesRef.current.splice(0);
-      for (const frame of queued) {
-        paintFrame(canvasRef.current, frame);
-      }
+      flushQueuedFrames();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, remoteDims.width, remoteDims.height]);
 
   useEffect(() => {
@@ -363,14 +388,13 @@ export function RemoteDesktopView({
     sub(
       rusttermIpc.onRemoteFrame((ev) => {
         if (cancelled || ev.tab_id !== tab.id) return;
-        const canvas = canvasRef.current;
-        if (!canvas) {
-          if (pendingFramesRef.current.length < 16) {
-            pendingFramesRef.current.push(ev);
-          }
-          return;
+        if (pendingFramesRef.current.length >= 32) {
+          pendingFramesRef.current.shift();
         }
-        paintFrame(canvas, ev);
+        pendingFramesRef.current.push(ev);
+        if (canvasRef.current) {
+          scheduleFrameFlush();
+        }
       })
     );
 
@@ -379,7 +403,10 @@ export function RemoteDesktopView({
         if (cancelled || ev.tab_id !== tab.id) return;
         const canvas = canvasRef.current;
         if (!canvas || ev.width === 0 || ev.height === 0) return;
-        const ctx = canvas.getContext("2d");
+        if (pendingFramesRef.current.length > 0) {
+          flushQueuedFrames();
+        }
+        const ctx = getCanvasCtx(canvas);
         if (!ctx) return;
         ctx.drawImage(
           canvas,
@@ -423,6 +450,11 @@ export function RemoteDesktopView({
 
     return () => {
       cancelled = true;
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      ctxRef.current = null;
       document.removeEventListener("fullscreenchange", onFsChange);
       for (const fn of cleanups) fn();
     };
@@ -1586,3 +1618,5 @@ export function RemoteDesktopView({
     </div>
   );
 }
+
+export const RemoteDesktopView = memo(RemoteDesktopViewImpl);

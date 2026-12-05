@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   ArrowLeftRight,
   Columns2,
@@ -34,7 +35,7 @@ interface ActionRibbonProps {
   onOpenSettings: () => void;
 }
 
-export function ActionRibbon({
+function ActionRibbonImpl({
   sidebarMode,
   splitMode,
   multiExec,
@@ -153,3 +154,5 @@ export function ActionRibbon({
     </div>
   );
 }
+
+export const ActionRibbon = memo(ActionRibbonImpl);

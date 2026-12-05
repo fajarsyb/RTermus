@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -10,7 +10,7 @@ import {
   subscribeTerminalOutput,
 } from "../lib/ipc";
 import { stripControlChars } from "../lib/validation";
-import { expandSnippetTokens } from "./MacroEditorModal";
+import { expandSnippetTokens } from "../lib/macros";
 
 interface TerminalViewProps {
   tab: TerminalTab;
@@ -27,7 +27,7 @@ interface TerminalViewProps {
   onBroadcastResult?: (results: Array<[string, string | null]>) => void;
 }
 
-export function TerminalView({
+function TerminalViewImpl({
   tab,
   multiExec = false,
   multiExecTargetIds = [],
@@ -229,3 +229,5 @@ export function TerminalView({
 
   return <div ref={hostRef} className="xterm-host" />;
 }
+
+export const TerminalView = memo(TerminalViewImpl);

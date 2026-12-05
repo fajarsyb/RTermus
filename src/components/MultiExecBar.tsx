@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent, type KeyboardEvent } from "react";
+import { memo, useMemo, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Layers, Play, Send, Square, X, Zap } from "lucide-react";
 import type { Folder, MacroDefinition, SessionConfig, TerminalTab } from "../types/rustterm";
 
@@ -28,7 +28,7 @@ interface MultiExecBarProps {
   onExit: () => void;
 }
 
-export function MultiExecBar({
+function MultiExecBarImpl({
   terminalTabs,
   folders,
   sessions,
@@ -320,3 +320,5 @@ export function MultiExecBar({
     </div>
   );
 }
+
+export const MultiExecBar = memo(MultiExecBarImpl);
