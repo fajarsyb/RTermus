@@ -1,18 +1,18 @@
-# Panduan Menjalankan RustTerm di macOS, Windows, dan Linux
+# Panduan Menjalankan RTermus di macOS, Windows, dan Linux
 
-Dokumen ini menjelaskan langkah lengkap instalasi prasyarat, menjalankan aplikasi desktop **RustTerm**, membangun installer (*release bundle*), menjalankan uji otomatis, serta *troubleshooting* untuk **macOS**, **Windows**, dan **Linux**.
+Dokumen ini menjelaskan langkah lengkap instalasi prasyarat, menjalankan aplikasi desktop **RTermus**, membangun installer (*release bundle*), menjalankan uji otomatis, serta *troubleshooting* untuk **macOS**, **Windows**, dan **Linux**.
 
 ---
 
 ## Ringkasan Prasyarat Umum
 
-Untuk menjalankan atau mem-build RustTerm dari source code di semua OS, Anda membutuhkan:
+Untuk menjalankan atau mem-build RTermus dari source code di semua OS, Anda membutuhkan:
 
 - **Git**
 - **Node.js 20+ / 22 LTS** (beserta `npm`)
 - **Rust toolchain (`stable`)** via [rustup.rs](https://rustup.rs/)
 
-> **Catatan:** Embedded **RDP** (`ironrdp` + `rustls/ring`) dan **VNC** (`vnc-rs`) di RustTerm adalah *pure-Rust* — **tidak** memerlukan instalasi CMake, NASM, OpenSSL sistem (untuk RDP), ataupun aplikasi RDP/VNC eksternal.
+> **Catatan:** Embedded **RDP** (`ironrdp` + `rustls/ring`) dan **VNC** (`vnc-rs`) di RTermus adalah *pure-Rust* — **tidak** memerlukan instalasi CMake, NASM, OpenSSL sistem (untuk RDP), ataupun aplikasi RDP/VNC eksternal.
 
 ---
 
@@ -54,13 +54,13 @@ cargo tauri build
 ```
 
 Hasil bundle akan tersedia di:
-- `target/release/bundle/macos/RustTerm.app`
-- `target/release/bundle/dmg/RustTerm_0.1.0_*.dmg`
+- `target/release/bundle/macos/RTermus.app`
+- `target/release/bundle/dmg/RTermus_0.1.0_*.dmg`
 
 ### 1.4 Lokasi Data & Catatan Khusus macOS
 
 - **Database Vault & Log:** `~/Library/Application Support/io.rustterm.RustTerm/rustterm.db` dan `~/Library/Application Support/io.rustterm.RustTerm/logs/`
-- **RDP & VNC:** Langsung berjalan di dalam tab RustTerm (*Connect Inside Tab*). Jika ingin opsi **External Client**, Anda bisa memasang *Windows App* (App Store) atau `brew install freerdp`.
+- **RDP & VNC:** Langsung berjalan di dalam tab RTermus (*Connect Inside Tab*). Jika ingin opsi **External Client**, Anda bisa memasang *Windows App* (App Store) atau `brew install freerdp`.
 - **XDMCP / X11 (opsional):** Pasang [XQuartz](https://www.xquartz.org/) (`brew install --cask xquartz`) lalu logout & login ulang agar `DISPLAY` aktif.
 - **Serial RS232:** Port USB-Serial otomatis terdeteksi di `/dev/cu.usbserial-*` atau `/dev/cu.usbmodem*`.
 
@@ -112,14 +112,14 @@ cargo tauri build
 ```
 
 Hasil installer akan tersedia di:
-- `target\release\bundle\msi\RustTerm_0.1.0_x64_en-US.msi`
-- `target\release\bundle\nsis\RustTerm_0.1.0_x64-setup.exe`
+- `target\release\bundle\msi\RTermus_0.1.0_x64_en-US.msi`
+- `target\release\bundle\nsis\RTermus_0.1.0_x64-setup.exe`
 
 ### 2.4 Lokasi Data & Catatan Khusus Windows
 
 - **Database Vault & Log:** `%APPDATA%\rustterm\RustTerm\data\rustterm.db` dan `%APPDATA%\rustterm\RustTerm\data\logs\`
 - **Local Terminal:** Menggunakan native **Windows ConPTY** (`cmd.exe` / PowerShell).
-- **RDP & VNC:** Langsung berjalan di dalam tab RustTerm. Tombol **External Client** untuk RDP memakai `mstsc.exe` bawaan Windows.
+- **RDP & VNC:** Langsung berjalan di dalam tab RTermus. Tombol **External Client** untuk RDP memakai `mstsc.exe` bawaan Windows.
 - **XDMCP / X11 (opsional):** Pasang X Server lokal seperti **VcXsrv** atau **Xming**.
 - **Serial RS232:** Menggunakan port standar Windows (`COM1`, `COM3`, dst.).
 
@@ -260,7 +260,7 @@ SSH_HOST=<ip-server> SSH_PORT=22 SSH_USER=<user> SSH_PASS='<password>' \
 ## 6. Troubleshooting Umum
 
 - **macOS Gatekeeper saat membuka `.app` / `.dmg` hasil build lokal di Mac lain:**
-  Buka *System Settings → Privacy & Security*, lalu klik **Open Anyway** (atau klik kanan pada `RustTerm.app` → **Open**).
+  Buka *System Settings → Privacy & Security*, lalu klik **Open Anyway** (atau klik kanan pada `RTermus.app` → **Open**).
 - **Windows SmartScreen saat menjalankan `.exe` / `.msi` tanpa sertifikat Code Signing:**
   Klik **More info** lalu pilih **Run anyway**.
 - **RDP menampilkan prompt verifikasi sertifikat TLS pada koneksi pertama:**

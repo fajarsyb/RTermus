@@ -106,7 +106,7 @@ export function ActionRibbon({
           <span>Tools</span>
         </button>
 
-        <button className="ribbon-btn" onClick={onOpenSettings} title="RustTerm Settings & Customizer">
+        <button className="ribbon-btn" onClick={onOpenSettings} title="RTermus Settings & Customizer">
           <Settings size={14} />
           <span>Settings</span>
         </button>

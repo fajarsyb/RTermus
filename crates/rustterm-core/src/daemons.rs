@@ -679,7 +679,7 @@ pub async fn start_ftp_server_with_root(
                     tokio::spawn(async move {
                         let (r, mut w) = stream.into_split();
                         let mut reader = BufReader::new(r);
-                        let _ = w.write_all(b"220 RustTerm FTP Server ready.\r\n").await;
+                        let _ = w.write_all(b"220 RTermus FTP Server ready.\r\n").await;
                         let mut cur_user = None;
                         let mut authed = false;
                         let mut cwd = "/".to_string();

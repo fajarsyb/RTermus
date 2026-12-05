@@ -724,7 +724,7 @@ export function VaultUnlockModal({ initialized, onUnlock, onLocalOnly }: VaultUn
 
         <div>
           <h2 style={{ fontSize: 20, fontWeight: 700 }}>
-            {initialized ? "Unlock RustTerm Vault" : "Initialize RustTerm Vault"}
+            {initialized ? "Unlock RTermus Vault" : "Initialize RTermus Vault"}
           </h2>
           <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4, lineHeight: 1.5 }}>
             {initialized

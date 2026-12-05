@@ -3931,7 +3931,7 @@ async fn export_profile_to_file_inner(
 
     let clean_name = profile_name.trim();
     let effective_name = if clean_name.is_empty() {
-        "RustTerm Profile"
+        "RTermus Profile"
     } else {
         clean_name
     }

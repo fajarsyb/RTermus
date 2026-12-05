@@ -962,7 +962,7 @@ export function App() {
           )}
           <div className="app-title">
             <span className="brand-dot" />
-            <span>RustTerm</span>
+            <span>RTermus</span>
             <span className="version-tag">v0.1</span>
           </div>
         </div>

@@ -51,7 +51,7 @@ impl Default for WorkspaceSettings {
             font_size: 13,
             scrollback_lines: 10_000,
             vault_autolock_minutes: 15,
-            startup_banner: "RustTerm — Remote Computing & Network Toolbox".into(),
+            startup_banner: "RTermus — Remote Computing & Network Toolbox".into(),
         }
     }
 }

@@ -1,4 +1,4 @@
-//! RustTerm Tauri v2 Desktop Application Shell.
+//! RTermus Tauri v2 Desktop Application Shell.
 
 pub mod commands;
 
@@ -10,7 +10,7 @@ use crate::commands::AppState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let state = AppState::open_default().expect("failed to initialize RustTerm local vault store");
+    let state = AppState::open_default().expect("failed to initialize RTermus local vault store");
 
     tauri::Builder::default()
         .manage(state)
@@ -131,5 +131,5 @@ pub fn run() {
             commands::import_profile_bundle,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running RustTerm Tauri application");
+        .expect("error while running RTermus Tauri application");
 }

@@ -2227,7 +2227,7 @@ export function LeftSidebar({
                 setKeyAlgo("ed25519");
                 setGeneratingKey(true);
                 try {
-                  const kp = await rusttermIpc.generateSshKey("ed25519", "user@rustterm");
+                  const kp = await rusttermIpc.generateSshKey("ed25519", "user@rtermus");
                   setGeneratedKey(kp);
                 } finally {
                   setGeneratingKey(false);
@@ -2244,7 +2244,7 @@ export function LeftSidebar({
                 setKeyAlgo("rsa4096");
                 setGeneratingKey(true);
                 try {
-                  const kp = await rusttermIpc.generateSshKey("rsa4096", "user@rustterm");
+                  const kp = await rusttermIpc.generateSshKey("rsa4096", "user@rtermus");
                   setGeneratedKey(kp);
                 } finally {
                   setGeneratingKey(false);

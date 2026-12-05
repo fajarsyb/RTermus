@@ -1438,7 +1438,7 @@ export function RemoteDesktopView({
                   type="button"
                   className="btn btn-secondary"
                   onClick={handleExternalLaunch}
-                  title="Launch native OS client outside RustTerm"
+                  title="Launch native OS client outside RTermus"
                 >
                   <ExternalLink size={13} /> External Client
                 </button>

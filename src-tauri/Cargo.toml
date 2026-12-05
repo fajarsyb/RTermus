@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "RustTerm cross-platform remote computing & network toolbox desktop app"
+description = "RTermus cross-platform remote computing & network toolbox desktop app"
 
 [lib]
 name = "rustterm_desktop_lib"

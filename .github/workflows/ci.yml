@@ -1,4 +1,4 @@
-name: RustTerm Cross-Platform CI
+name: RTermus Cross-Platform CI
 
 on:
   push:

@@ -114,7 +114,7 @@ export function SettingsModal({
   const [knownHosts, setKnownHosts] = useState<KnownHostDto[]>([]);
   const [newMasterPw, setNewMasterPw] = useState("");
   const [x11Info, setX11Info] = useState<X11EnvDto | null>(null);
-  const [bundleName, setBundleName] = useState("RustTerm Profile");
+  const [bundleName, setBundleName] = useState("RTermus Profile");
   const [exportFormat, setExportFormat] = useState<"enc" | "json">("enc");
   const [bundlePass, setBundlePass] = useState("");
   const [includeSecrets, setIncludeSecrets] = useState(false);
@@ -224,7 +224,7 @@ export function SettingsModal({
           }}
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 15 }}>
-            <Settings2 size={16} color="#f97316" /> RustTerm Settings
+            <Settings2 size={16} color="#f97316" /> RTermus Settings
           </span>
           <button className="tab-close" onClick={onClose}>
             <X size={16} />
@@ -597,7 +597,7 @@ export function SettingsModal({
                         try {
                           const strip = exportFormat === "json" ? true : !(vaultUnlocked && includeSecrets);
                           const res = await rusttermIpc.exportProfileToFile({
-                            profileName: bundleName.trim() || "RustTerm Profile",
+                            profileName: bundleName.trim() || "RTermus Profile",
                             format: exportFormat,
                             passphrase: exportFormat === "enc" ? bundlePass : undefined,
                             stripSecrets: strip,
@@ -630,7 +630,7 @@ export function SettingsModal({
                           try {
                             const strip = !(vaultUnlocked && includeSecrets);
                             const b64 = await rusttermIpc.exportProfileBundle(
-                              bundleName.trim() || "RustTerm Profile",
+                              bundleName.trim() || "RTermus Profile",
                               bundlePass,
                               strip
                             );
@@ -918,7 +918,7 @@ export function ToolsSuiteModal({
     try {
       const kp = await rusttermIpc.generateSshKey(
         keyAlgo,
-        keyComment.trim() || "user@rustterm",
+        keyComment.trim() || "user@rtermus",
         keyPassphrase || undefined
       );
       setGeneratedKey(kp);
@@ -954,7 +954,7 @@ export function ToolsSuiteModal({
           }}
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 15 }}>
-            <Sliders size={16} color="#f97316" /> RustTerm Embedded Tools Suite
+            <Sliders size={16} color="#f97316" /> RTermus Embedded Tools Suite
           </span>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             {(
@@ -1234,7 +1234,7 @@ export function ToolsSuiteModal({
           {tab === "packages" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                Native OS package install commands resolved by RustTerm for your operating system:
+                Native OS package install commands resolved by RTermus for your operating system:
               </div>
               {packages.map((item) => {
                 const fullCmd = `${item.install_cmd.program} ${item.install_cmd.args.join(" ")}`;

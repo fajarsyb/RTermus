@@ -119,7 +119,7 @@ export function TerminalView({
         .catch(() => {});
     } else {
       term.writeln(
-        "\x1b[1;33m[RustTerm] Native backend not detected. Launch desktop app via: npm run desktop\x1b[0m"
+        "\x1b[1;33m[RTermus] Native backend not detected. Launch desktop app via: npm run desktop\x1b[0m"
       );
     }
 
