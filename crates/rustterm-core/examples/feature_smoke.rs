@@ -192,6 +192,7 @@ async fn main() {
     let mdef = MacroDefinition {
         id: "m-smoke".into(),
         name: "SmokeMacro".into(),
+        category: "General".into(),
         hotkey: None,
         inter_step_delay_ms: 0,
         steps: vec![

@@ -33,6 +33,7 @@ pub enum ActiveSession {
 #[derive(Default)]
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, ActiveSession>>,
+    output_taps: Mutex<HashMap<String, tokio::sync::broadcast::Sender<Vec<u8>>>>,
 }
 
 impl SessionManager {
@@ -41,10 +42,38 @@ impl SessionManager {
     }
 
     pub fn insert(&self, tab_id: String, session: ActiveSession) {
+        let (tap_tx, _) = tokio::sync::broadcast::channel(256);
+        self.output_taps
+            .lock()
+            .expect("output taps mutex poisoned")
+            .insert(tab_id.clone(), tap_tx);
         self.sessions
             .lock()
             .expect("session manager mutex poisoned")
             .insert(tab_id, session);
+    }
+
+    pub fn publish_output(&self, tab_id: &str, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let guard = self.output_taps.lock().expect("output taps mutex poisoned");
+        if let Some(tx) = guard.get(tab_id) {
+            if tx.receiver_count() > 0 {
+                let _ = tx.send(data.to_vec());
+            }
+        }
+    }
+
+    pub fn subscribe_output(
+        &self,
+        tab_id: &str,
+    ) -> Result<tokio::sync::broadcast::Receiver<Vec<u8>>, ManagerError> {
+        let guard = self.output_taps.lock().expect("output taps mutex poisoned");
+        guard
+            .get(tab_id)
+            .map(|tx| tx.subscribe())
+            .ok_or_else(|| ManagerError::TabNotFound(tab_id.to_string()))
     }
 
     pub fn list_tab_ids(&self) -> Vec<String> {
@@ -146,6 +175,10 @@ impl SessionManager {
     }
 
     pub fn close(&self, tab_id: &str) -> Result<(), ManagerError> {
+        self.output_taps
+            .lock()
+            .expect("output taps mutex poisoned")
+            .remove(tab_id);
         let removed = self
             .sessions
             .lock()
@@ -188,5 +221,19 @@ mod tests {
         assert!(matches!(mgr.write("tab-1", b"x"), Err(ManagerError::TabNotFound(_))));
         assert!(mgr.write("tab-2", b"still-alive\n").is_ok());
         assert_eq!(rx2.try_recv().unwrap(), b"still-alive\n");
+    }
+
+    #[test]
+    fn output_tap_publishes_to_subscribers_and_closes_on_tab_close() {
+        let mgr = SessionManager::new();
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        mgr.insert("tab-tap".into(), ActiveSession::Channel { write_tx: tx1, resize_tx: None });
+
+        let mut sub = mgr.subscribe_output("tab-tap").unwrap();
+        mgr.publish_output("tab-tap", b"Router# ");
+        assert_eq!(sub.try_recv().unwrap(), b"Router# ");
+
+        mgr.close("tab-tap").unwrap();
+        assert!(matches!(mgr.subscribe_output("tab-tap"), Err(ManagerError::TabNotFound(_))));
     }
 }

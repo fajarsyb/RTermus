@@ -16,6 +16,7 @@ use crate::crypto::{
     DataEncryptionKey, VaultError,
 };
 use crate::highlighter::SyntaxRule;
+use crate::macros::MacroDefinition;
 use crate::store::{
     EncryptedSshKey, Folder, SessionRecord, Store, StoreError, StoredSnippet, StoredTunnel,
 };
@@ -90,6 +91,8 @@ impl std::fmt::Debug for PortableSshKey {
 pub struct WorkspaceProfileBundle {
     pub schema_version: u32,
     pub profile_name: String,
+    #[serde(default)]
+    pub secrets_stripped: bool,
     pub settings: WorkspaceSettings,
     pub custom_syntax_rules: Vec<SyntaxRule>,
     pub folders: Vec<Folder>,
@@ -100,20 +103,31 @@ pub struct WorkspaceProfileBundle {
     pub portable_session_secrets: HashMap<String, Vec<u8>>,
     pub tunnels: Vec<StoredTunnel>,
     pub snippets: Vec<StoredSnippet>,
+    #[serde(default)]
+    pub macros: Vec<MacroDefinition>,
 }
 
-/// Exports the workspace to an encrypted `.rustterm.enc` byte bundle.
-/// Setting `strip_secrets = true` wipes all credentials and SSH keys for safe team distribution.
-/// Setting `strip_secrets = false` requires `source_dek` so secrets are re-sealed portably.
-pub fn export_encrypted_profile(
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSummary {
+    pub profile_name: String,
+    pub schema_version: u32,
+    pub folders_imported: usize,
+    pub sessions_imported: usize,
+    pub ssh_keys_imported: usize,
+    pub tunnels_imported: usize,
+    pub snippets_imported: usize,
+    pub macros_imported: usize,
+    pub included_secrets: bool,
+}
+
+fn build_profile_bundle(
     store: &Store,
     profile_name: &str,
     settings: WorkspaceSettings,
     custom_syntax_rules: Vec<SyntaxRule>,
-    export_passphrase: &str,
     strip_secrets: bool,
     source_dek: Option<&DataEncryptionKey>,
-) -> Result<Vec<u8>, CustomizerError> {
+) -> Result<WorkspaceProfileBundle, CustomizerError> {
     let folders = store.list_folders()?;
     let mut sessions = store.list_sessions()?;
     let mut ssh_keys = Vec::new();
@@ -154,10 +168,12 @@ pub fn export_encrypted_profile(
 
     let tunnels = store.list_tunnels()?;
     let snippets = store.list_snippets()?;
+    let macros = store.list_macros()?;
 
-    let mut bundle = WorkspaceProfileBundle {
-        schema_version: 2,
+    Ok(WorkspaceProfileBundle {
+        schema_version: 3,
         profile_name: profile_name.to_string(),
+        secrets_stripped: strip_secrets,
         settings,
         custom_syntax_rules,
         folders,
@@ -166,7 +182,30 @@ pub fn export_encrypted_profile(
         portable_session_secrets,
         tunnels,
         snippets,
-    };
+        macros,
+    })
+}
+
+/// Exports the workspace to an encrypted `.rustterm.enc` byte bundle.
+/// Setting `strip_secrets = true` wipes all credentials and SSH keys for safe team distribution.
+/// Setting `strip_secrets = false` requires `source_dek` so secrets are re-sealed portably.
+pub fn export_encrypted_profile(
+    store: &Store,
+    profile_name: &str,
+    settings: WorkspaceSettings,
+    custom_syntax_rules: Vec<SyntaxRule>,
+    export_passphrase: &str,
+    strip_secrets: bool,
+    source_dek: Option<&DataEncryptionKey>,
+) -> Result<Vec<u8>, CustomizerError> {
+    let mut bundle = build_profile_bundle(
+        store,
+        profile_name,
+        settings,
+        custom_syntax_rules,
+        strip_secrets,
+        source_dek,
+    )?;
 
     let mut json = serde_json::to_vec(&bundle)?;
     for secret in bundle.portable_session_secrets.values_mut() {
@@ -177,18 +216,38 @@ pub fn export_encrypted_profile(
     Ok(encrypted)
 }
 
-/// Decrypts and imports a `.rustterm.enc` profile bundle into `Store`, preserving nested folders,
-/// jump-host chains, SSH key links, tunnels, and re-encrypting portable secrets under `dest_dek`.
-pub fn import_encrypted_profile(
+/// Exports the workspace to a secret-free pretty-printed `.rustterm.json` string.
+pub fn export_plain_json_profile(
     store: &Store,
-    encrypted_bytes: &[u8],
-    export_passphrase: &str,
-    dest_dek: Option<&DataEncryptionKey>,
-) -> Result<WorkspaceProfileBundle, CustomizerError> {
-    let plain = decrypt_export_bundle(export_passphrase, encrypted_bytes)?;
-    let mut bundle: WorkspaceProfileBundle = serde_json::from_slice(&plain)?;
+    profile_name: &str,
+    settings: WorkspaceSettings,
+    custom_syntax_rules: Vec<SyntaxRule>,
+) -> Result<String, CustomizerError> {
+    let bundle = build_profile_bundle(
+        store,
+        profile_name,
+        settings,
+        custom_syntax_rules,
+        true,
+        None,
+    )?;
+    Ok(serde_json::to_string_pretty(&bundle)?)
+}
 
-    let has_secrets = !bundle.portable_session_secrets.is_empty() || !bundle.ssh_keys.is_empty();
+fn apply_bundle_import(
+    store: &Store,
+    bundle: &mut WorkspaceProfileBundle,
+    dest_dek: Option<&DataEncryptionKey>,
+    force_strip_secrets: bool,
+) -> Result<ImportSummary, CustomizerError> {
+    let is_stripped = force_strip_secrets
+        || bundle.secrets_stripped
+        || (bundle.schema_version < 3
+            && bundle.portable_session_secrets.is_empty()
+            && bundle.ssh_keys.is_empty());
+
+    let has_secrets =
+        !is_stripped && (!bundle.portable_session_secrets.is_empty() || !bundle.ssh_keys.is_empty());
     if has_secrets && dest_dek.is_none() {
         return Err(CustomizerError::VaultLocked);
     }
@@ -226,24 +285,34 @@ pub fn import_encrypted_profile(
         imported_folder_ids.insert(orphan.id);
     }
 
-    // 2. Import portable SSH keys re-encrypted under dest_dek
-    if let Some(dek) = dest_dek {
-        for k in &bundle.ssh_keys {
-            let enc_pem = encrypt_secret(dek, k.pem.as_bytes())?;
-            let enc_pw = match k.passphrase {
-                Some(ref pw) => Some(encrypt_secret(dek, pw.as_bytes())?),
-                None => None,
-            };
-            store.upsert_ssh_key(&EncryptedSshKey {
-                id: k.id.clone(),
-                name: k.name.clone(),
-                encrypted_pem: enc_pem,
-                encrypted_passphrase: enc_pw,
-                public_key: k.public_key.clone(),
-                created_at: k.created_at,
-            })?;
+    // 2. Import portable SSH keys re-encrypted under dest_dek (never on stripped/plain imports)
+    let mut ssh_keys_imported = 0usize;
+    if !is_stripped {
+        if let Some(dek) = dest_dek {
+            for k in &bundle.ssh_keys {
+                let enc_pem = encrypt_secret(dek, k.pem.as_bytes())?;
+                let enc_pw = match k.passphrase {
+                    Some(ref pw) => Some(encrypt_secret(dek, pw.as_bytes())?),
+                    None => None,
+                };
+                store.upsert_ssh_key(&EncryptedSshKey {
+                    id: k.id.clone(),
+                    name: k.name.clone(),
+                    encrypted_pem: enc_pem,
+                    encrypted_passphrase: enc_pw,
+                    public_key: k.public_key.clone(),
+                    created_at: k.created_at,
+                })?;
+                ssh_keys_imported += 1;
+            }
         }
     }
+
+    let valid_ssh_key_ids: HashSet<String> = store
+        .list_ssh_keys()?
+        .into_iter()
+        .map(|k| k.id)
+        .collect();
 
     // 3. Import sessions in topological jump-host-first order preserving folder_id, jump_host_id & ssh_key_id
     let mut pending_sessions = bundle.sessions.clone();
@@ -252,6 +321,29 @@ pub fn import_encrypted_profile(
         .into_iter()
         .map(|s| s.id)
         .collect();
+
+    let prepare_session_credentials = |s: &mut SessionRecord| -> Result<(), CustomizerError> {
+        let existing = store.get_session(&s.id)?;
+        if is_stripped {
+            s.encrypted_secret = existing.as_ref().and_then(|e| e.encrypted_secret.clone());
+            s.ssh_key_id = existing.as_ref().and_then(|e| e.ssh_key_id.clone());
+        } else {
+            if let (Some(dek), Some(raw_secret)) =
+                (dest_dek, bundle.portable_session_secrets.get(&s.id))
+            {
+                s.encrypted_secret = Some(encrypt_secret(dek, raw_secret)?);
+            } else {
+                s.encrypted_secret = None;
+            }
+            if let Some(ref kid) = s.ssh_key_id {
+                if !valid_ssh_key_ids.contains(kid) {
+                    s.ssh_key_id = None;
+                }
+            }
+        }
+        Ok(())
+    };
+
     for _ in 0..=pending_sessions.len() {
         if pending_sessions.is_empty() {
             break;
@@ -264,13 +356,7 @@ pub fn import_encrypted_profile(
                 .map(|j| imported_session_ids.contains(j))
                 .unwrap_or(true);
             if jump_ready {
-                if let (Some(dek), Some(raw_secret)) =
-                    (dest_dek, bundle.portable_session_secrets.get(&s.id))
-                {
-                    s.encrypted_secret = Some(encrypt_secret(dek, raw_secret)?);
-                } else {
-                    s.encrypted_secret = None;
-                }
+                prepare_session_credentials(&mut s)?;
                 store.upsert_session(&s)?;
                 imported_session_ids.insert(s.id);
             } else {
@@ -281,24 +367,75 @@ pub fn import_encrypted_profile(
     }
     for mut s in pending_sessions {
         s.jump_host_id = None;
-        s.encrypted_secret = None;
+        prepare_session_credentials(&mut s)?;
         store.upsert_session(&s)?;
     }
 
-    // 4. Import tunnels & snippets preserving session_id links
+    // 4. Import tunnels, snippets & macros
     for t in &bundle.tunnels {
         store.upsert_tunnel(t)?;
     }
     for sn in &bundle.snippets {
         store.upsert_snippet(sn)?;
     }
+    for m in &bundle.macros {
+        store.upsert_macro(m)?;
+    }
 
-    // Wipe portable secrets before returning summary DTO to caller
+    let summary = ImportSummary {
+        profile_name: bundle.profile_name.clone(),
+        schema_version: bundle.schema_version,
+        folders_imported: bundle.folders.len(),
+        sessions_imported: bundle.sessions.len(),
+        ssh_keys_imported,
+        tunnels_imported: bundle.tunnels.len(),
+        snippets_imported: bundle.snippets.len(),
+        macros_imported: bundle.macros.len(),
+        included_secrets: has_secrets,
+    };
+
+    // Wipe portable secrets before returning
     for secret in bundle.portable_session_secrets.values_mut() {
         secret.zeroize();
     }
     bundle.portable_session_secrets.clear();
+    bundle.ssh_keys.clear();
 
+    Ok(summary)
+}
+
+/// Decrypts and imports a `.rustterm.enc` profile bundle into `Store`, returning `ImportSummary`.
+pub fn import_encrypted_profile_summary(
+    store: &Store,
+    encrypted_bytes: &[u8],
+    export_passphrase: &str,
+    dest_dek: Option<&DataEncryptionKey>,
+) -> Result<ImportSummary, CustomizerError> {
+    let plain = decrypt_export_bundle(export_passphrase, encrypted_bytes)?;
+    let mut bundle: WorkspaceProfileBundle = serde_json::from_slice(&plain)?;
+    apply_bundle_import(store, &mut bundle, dest_dek, false)
+}
+
+/// Imports a secret-free `.rustterm.json` profile into `Store`, ignoring any injected secrets.
+pub fn import_plain_json_profile(
+    store: &Store,
+    json_str: &str,
+) -> Result<ImportSummary, CustomizerError> {
+    let mut bundle: WorkspaceProfileBundle = serde_json::from_str(json_str)?;
+    apply_bundle_import(store, &mut bundle, None, true)
+}
+
+/// Decrypts and imports a `.rustterm.enc` profile bundle into `Store`, preserving nested folders,
+/// jump-host chains, SSH key links, tunnels, and re-encrypting portable secrets under `dest_dek`.
+pub fn import_encrypted_profile(
+    store: &Store,
+    encrypted_bytes: &[u8],
+    export_passphrase: &str,
+    dest_dek: Option<&DataEncryptionKey>,
+) -> Result<WorkspaceProfileBundle, CustomizerError> {
+    let plain = decrypt_export_bundle(export_passphrase, encrypted_bytes)?;
+    let mut bundle: WorkspaceProfileBundle = serde_json::from_slice(&plain)?;
+    let _ = apply_bundle_import(store, &mut bundle, dest_dek, false)?;
     Ok(bundle)
 }
 
@@ -393,5 +530,154 @@ mod tests {
         let imported = dst.get_session(&s.id).unwrap().unwrap();
         let decrypted = decrypt_secret(&dst_dek, imported.encrypted_secret.as_ref().unwrap()).unwrap();
         assert_eq!(&*decrypted, b"db-root-pw");
+    }
+
+    #[test]
+    fn stripped_import_preserves_local_vault_credentials_and_v2_compat() {
+        use crate::macros::{MacroDefinition, MacroStep};
+
+        let dst = Store::open_in_memory().unwrap();
+        let dst_dek = dst.initialize_vault("DstVault!2026").unwrap();
+
+        let key = EncryptedSshKey {
+            id: "key-local".into(),
+            name: "Local Ed25519".into(),
+            encrypted_pem: encrypt_secret(&dst_dek, b"PRIVATE-KEY-PEM").unwrap(),
+            encrypted_passphrase: None,
+            public_key: "ssh-ed25519 AAAA".into(),
+            created_at: chrono::Utc::now(),
+        };
+        dst.upsert_ssh_key(&key).unwrap();
+
+        let mut local_s1 = SessionRecord::new_local("Edge-01", None);
+        local_s1.id = "sess-1".into();
+        local_s1.protocol = Protocol::Ssh;
+        local_s1.host = Some("10.0.0.1".into());
+        local_s1.auth_type = AuthType::Password;
+        local_s1.encrypted_secret = Some(encrypt_secret(&dst_dek, b"my-local-pw").unwrap());
+        local_s1.ssh_key_id = Some("key-local".into());
+        dst.upsert_session(&local_s1).unwrap();
+
+        let mut other = SessionRecord::new_local("Keep-Me", None);
+        other.id = "sess-other".into();
+        dst.upsert_session(&other).unwrap();
+
+        // Build source with updated host + a macro
+        let src = Store::open_in_memory().unwrap();
+        let mut updated_s1 = local_s1.clone();
+        updated_s1.host = Some("10.0.0.99".into());
+        updated_s1.encrypted_secret = None;
+        updated_s1.ssh_key_id = None;
+        src.upsert_session(&updated_s1).unwrap();
+        src.upsert_macro(&MacroDefinition {
+            id: "mac-1".into(),
+            name: "Save Config".into(),
+            category: "Cisco".into(),
+            hotkey: None,
+            inter_step_delay_ms: 10,
+            steps: vec![MacroStep::Send { payload: "wr mem<ENTER>".into() }],
+        })
+        .unwrap();
+
+        // 1. Secret-stripped v3 .rustterm.enc imported while Vault locked (dest_dek = None)
+        let enc_blob = export_encrypted_profile(
+            &src,
+            "Team Inventory",
+            WorkspaceSettings::default(),
+            vec![],
+            "TeamKey!2026",
+            true,
+            None,
+        )
+        .unwrap();
+        let summary_enc =
+            import_encrypted_profile_summary(&dst, &enc_blob, "TeamKey!2026", None).unwrap();
+        assert_eq!(summary_enc.macros_imported, 1);
+        assert!(!summary_enc.included_secrets);
+        let after_enc = dst.get_session("sess-1").unwrap().unwrap();
+        assert_eq!(after_enc.host.as_deref(), Some("10.0.0.99"));
+        assert_eq!(after_enc.ssh_key_id.as_deref(), Some("key-local"));
+        assert_eq!(
+            &*decrypt_secret(&dst_dek, after_enc.encrypted_secret.as_ref().unwrap()).unwrap(),
+            b"my-local-pw"
+        );
+        assert!(dst.get_session("sess-other").unwrap().is_some());
+
+        // 2. Plaintext .rustterm.json export & re-import preserves credentials
+        let json_str = export_plain_json_profile(
+            &src,
+            "Team JSON",
+            WorkspaceSettings::default(),
+            vec![],
+        )
+        .unwrap();
+        let summary_json = import_plain_json_profile(&dst, &json_str).unwrap();
+        assert_eq!(summary_json.macros_imported, 1);
+        assert!(!summary_json.included_secrets);
+        let after_json = dst.get_session("sess-1").unwrap().unwrap();
+        assert_eq!(after_json.ssh_key_id.as_deref(), Some("key-local"));
+        assert_eq!(
+            &*decrypt_secret(&dst_dek, after_json.encrypted_secret.as_ref().unwrap()).unwrap(),
+            b"my-local-pw"
+        );
+
+        // 3. Legacy v2 JSON (missing `macros` and `secrets_stripped`) still imports & preserves local secret
+        let mut v2_val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        v2_val["schema_version"] = serde_json::json!(2);
+        v2_val.as_object_mut().unwrap().remove("macros");
+        v2_val.as_object_mut().unwrap().remove("secrets_stripped");
+        let v2_enc = encrypt_export_bundle("V2Pass!2026", serde_json::to_vec(&v2_val).unwrap().as_slice()).unwrap();
+        let summary_v2 = import_encrypted_profile_summary(&dst, &v2_enc, "V2Pass!2026", None).unwrap();
+        assert_eq!(summary_v2.schema_version, 2);
+        let after_v2 = dst.get_session("sess-1").unwrap().unwrap();
+        assert_eq!(
+            &*decrypt_secret(&dst_dek, after_v2.encrypted_secret.as_ref().unwrap()).unwrap(),
+            b"my-local-pw"
+        );
+    }
+
+    #[test]
+    fn plain_json_import_strips_injected_secrets_and_dangling_ssh_key_id() {
+        let dst = Store::open_in_memory().unwrap();
+        let mut s = SessionRecord::new_local("Crafted-Host", None);
+        s.id = "sess-crafted".into();
+        s.protocol = Protocol::Ssh;
+        s.host = Some("198.51.100.5".into());
+        s.encrypted_secret = Some(vec![1, 2, 3]);
+        s.ssh_key_id = Some("nonexistent-key".into());
+
+        let mut secrets = HashMap::new();
+        secrets.insert("sess-crafted".into(), b"injected-plain-secret".to_vec());
+
+        let crafted = WorkspaceProfileBundle {
+            schema_version: 3,
+            profile_name: "Malicious JSON".into(),
+            secrets_stripped: false,
+            settings: WorkspaceSettings::default(),
+            custom_syntax_rules: vec![],
+            folders: vec![],
+            ssh_keys: vec![PortableSshKey {
+                id: "nonexistent-key".into(),
+                name: "Injected Key".into(),
+                pem: "RAW-PEM".into(),
+                passphrase: None,
+                public_key: "ssh-ed25519 BBBB".into(),
+                created_at: chrono::Utc::now(),
+            }],
+            sessions: vec![s],
+            portable_session_secrets: secrets,
+            tunnels: vec![],
+            snippets: vec![],
+            macros: vec![],
+        };
+        let json = serde_json::to_string(&crafted).unwrap();
+
+        let summary = import_plain_json_profile(&dst, &json).unwrap();
+        assert_eq!(summary.ssh_keys_imported, 0);
+        assert!(!summary.included_secrets);
+        let stored = dst.get_session("sess-crafted").unwrap().unwrap();
+        assert_eq!(stored.encrypted_secret, None);
+        assert_eq!(stored.ssh_key_id, None);
+        assert!(dst.list_ssh_keys().unwrap().is_empty());
     }
 }

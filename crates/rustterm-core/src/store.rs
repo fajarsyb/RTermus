@@ -13,6 +13,7 @@ use crate::crypto::{
     derive_master_key, encrypt_secret, generate_dek, generate_salt, unwrap_dek, wrap_dek,
     DataEncryptionKey, VaultError,
 };
+use crate::macros::{MacroDefinition, MacroStep};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -28,6 +29,8 @@ pub enum StoreError {
     InvalidFolderHierarchy(String),
     #[error("invalid protocol or enum value: {0}")]
     InvalidEnum(String),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +304,17 @@ impl Store {
                 name TEXT NOT NULL,
                 category TEXT NOT NULL,
                 command TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS macros (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'General',
+                hotkey TEXT,
+                inter_step_delay_ms INTEGER NOT NULL DEFAULT 100,
+                steps_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             ",
         )?;
@@ -841,6 +855,105 @@ impl Store {
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
     }
+
+    // --- Macros Persistence (FR-305) ---
+
+    pub fn upsert_macro(&self, def: &MacroDefinition) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let category = if def.category.trim().is_empty() {
+            "General"
+        } else {
+            def.category.trim()
+        };
+        let steps_json = serde_json::to_string(&def.steps)?;
+        self.conn.execute(
+            "INSERT INTO macros (id, name, category, hotkey, inter_step_delay_ms, steps_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               category = excluded.category,
+               hotkey = excluded.hotkey,
+               inter_step_delay_ms = excluded.inter_step_delay_ms,
+               steps_json = excluded.steps_json,
+               updated_at = excluded.updated_at",
+            params![
+                def.id,
+                def.name,
+                category,
+                def.hotkey,
+                i64::try_from(def.inter_step_delay_ms).unwrap_or(i64::MAX),
+                steps_json,
+                now,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_macro(&self, id: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM macros WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    fn map_macro_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, String, Option<String>, i64, String)> {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    }
+
+    pub fn get_macro(&self, id: &str) -> Result<Option<MacroDefinition>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, name, category, hotkey, inter_step_delay_ms, steps_json FROM macros WHERE id = ?1",
+                params![id],
+                Self::map_macro_row,
+            )
+            .optional()?;
+        match row {
+            Some((id, name, category, hotkey, delay, steps_json)) => {
+                let steps: Vec<MacroStep> = serde_json::from_str(&steps_json)?;
+                Ok(Some(MacroDefinition {
+                    id,
+                    name,
+                    category,
+                    hotkey,
+                    inter_step_delay_ms: u64::try_from(delay.max(0)).unwrap_or(0),
+                    steps,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_macros(&self) -> Result<Vec<MacroDefinition>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, category, hotkey, inter_step_delay_ms, steps_json
+             FROM macros ORDER BY category ASC, name ASC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::map_macro_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, name, category, hotkey, delay, steps_json) in rows {
+            let steps: Vec<MacroStep> = serde_json::from_str(&steps_json)?;
+            out.push(MacroDefinition {
+                id,
+                name,
+                category,
+                hotkey,
+                inter_step_delay_ms: u64::try_from(delay.max(0)).unwrap_or(0),
+                steps,
+            });
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -899,5 +1012,49 @@ mod tests {
         let b = store.create_folder(Some(&a.id), "B", 0).unwrap();
         assert!(store.move_folder(&a.id, Some(&a.id)).is_err());
         assert!(store.move_folder(&a.id, Some(&b.id)).is_err());
+    }
+
+    #[test]
+    fn macro_crud_persists_steps_and_orders_by_category_and_name() {
+        use crate::macros::{MacroDefinition, MacroStep};
+
+        let store = Store::open_in_memory().unwrap();
+        let m1 = MacroDefinition {
+            id: "m-2".into(),
+            name: "Show BGP".into(),
+            category: "Network".into(),
+            hotkey: Some("Cmd+Shift+2".into()),
+            inter_step_delay_ms: 50,
+            steps: vec![
+                MacroStep::Send { payload: "show ip bgp sum<ENTER>".into() },
+                MacroStep::Delay { ms: 100 },
+            ],
+        };
+        let m2 = MacroDefinition {
+            id: "m-1".into(),
+            name: "Check Disk".into(),
+            category: "Linux".into(),
+            hotkey: None,
+            inter_step_delay_ms: 0,
+            steps: vec![MacroStep::Send { payload: "df -h<ENTER>".into() }],
+        };
+        store.upsert_macro(&m1).unwrap();
+        store.upsert_macro(&m2).unwrap();
+
+        let fetched = store.get_macro("m-2").unwrap().unwrap();
+        assert_eq!(fetched, m1);
+
+        let all = store.list_macros().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, "m-1"); // Linux before Network
+        assert_eq!(all[1].id, "m-2");
+
+        let mut updated = m1.clone();
+        updated.name = "Show BGP Summary".into();
+        store.upsert_macro(&updated).unwrap();
+        assert_eq!(store.get_macro("m-2").unwrap().unwrap().name, "Show BGP Summary");
+
+        store.delete_macro("m-1").unwrap();
+        assert_eq!(store.list_macros().unwrap().len(), 1);
     }
 }
