@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Calculator,
   Copy,
+  Download,
   FileDiff,
   KeyRound,
   Package,
@@ -9,6 +10,7 @@ import {
   Settings2,
   Sliders,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
@@ -21,6 +23,30 @@ import {
   type PackageCatalogItemDto,
   type X11EnvDto,
 } from "../lib/ipc";
+import type { ExportFileResult, ImportSummary } from "../types/rustterm";
+
+const MAX_IMPORT_FILE_BYTES = 16 * 1024 * 1024;
+const B64_CHUNK_SIZE = 8192;
+
+function bytesToBase64Chunked(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += B64_CHUNK_SIZE) {
+    const slice = bytes.subarray(i, Math.min(i + B64_CHUNK_SIZE, bytes.length));
+    let bin = "";
+    for (let j = 0; j < slice.length; j += 1) {
+      bin += String.fromCharCode(slice[j]);
+    }
+    parts.push(bin);
+  }
+  return btoa(parts.join(""));
+}
+
+function formatSizeBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 function computeSubnet(cidrInput: string) {
   const m = cidrInput.trim().match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)\/(\d+)$/);
@@ -58,8 +84,11 @@ function computeSubnet(cidrInput: string) {
 interface SettingsModalProps {
   syntaxHighlight: boolean;
   loggingEnabled: boolean;
+  initialSection?: string;
+  vaultUnlocked?: boolean;
   onToggleHighlight: () => void;
   onToggleLogging: () => void;
+  onWorkspaceImported?: () => Promise<void> | void;
   onClose: () => void;
   onSaved: (msg: string) => void;
 }
@@ -67,12 +96,15 @@ interface SettingsModalProps {
 export function SettingsModal({
   syntaxHighlight,
   loggingEnabled,
+  initialSection = "terminal",
+  vaultUnlocked = false,
   onToggleHighlight,
   onToggleLogging,
+  onWorkspaceImported,
   onClose,
   onSaved,
 }: SettingsModalProps) {
-  const [section, setSection] = useState("terminal");
+  const [section, setSection] = useState(initialSection);
   const [fontSize, setFontSize] = useState("13");
   const [scrollback, setScrollback] = useState("10000");
   const [vaultTimeout, setVaultTimeout] = useState("15");
@@ -82,9 +114,29 @@ export function SettingsModal({
   const [knownHosts, setKnownHosts] = useState<KnownHostDto[]>([]);
   const [newMasterPw, setNewMasterPw] = useState("");
   const [x11Info, setX11Info] = useState<X11EnvDto | null>(null);
-  const [bundleName, setBundleName] = useState("");
+  const [bundleName, setBundleName] = useState("RustTerm Profile");
+  const [exportFormat, setExportFormat] = useState<"enc" | "json">("enc");
   const [bundlePass, setBundlePass] = useState("");
-  const [stripSecrets, setStripSecrets] = useState(true);
+  const [includeSecrets, setIncludeSecrets] = useState(false);
+  const [exportDir, setExportDir] = useState("");
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportResult, setExportResult] = useState<ExportFileResult | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importFileName, setImportFileName] = useState<string | null>(null);
+  const [importFileBytes, setImportFileBytes] = useState<number>(0);
+  const [importDetectedFormat, setImportDetectedFormat] = useState<"auto" | "enc" | "json">("auto");
+  const [importContent, setImportContent] = useState("");
+  const [showPasteFallback, setShowPasteFallback] = useState(false);
+  const [importPass, setImportPass] = useState("");
+  const [importBusy, setImportBusy] = useState(false);
+  const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -92,8 +144,15 @@ export function SettingsModal({
       rusttermIpc.listKnownHosts().then(setKnownHosts).catch(() => {});
     } else if (section === "x11") {
       rusttermIpc.detectX11().then(setX11Info).catch(() => {});
+    } else if (section === "customizer" && !exportDir) {
+      rusttermIpc
+        .localDefaultDirs()
+        .then((dirs) => {
+          if (dirs.downloads_dir) setExportDir(dirs.downloads_dir);
+        })
+        .catch(() => {});
     }
-  }, [section]);
+  }, [section, exportDir]);
 
   const navItems = [
     ["general", "General & Startup"],
@@ -102,8 +161,51 @@ export function SettingsModal({
     ["vault", "Vault & Master Password"],
     ["sftp", "SFTP & External Editor"],
     ["x11", "X11 & Display Server"],
-    ["customizer", "Workspace Customizer"],
+    ["customizer", "Export & Import"],
   ];
+
+  const effectiveImportIsEnc = useMemo(() => {
+    if (importDetectedFormat === "enc") return true;
+    if (importDetectedFormat === "json") return false;
+    const trimmed = importContent.trim();
+    if (!trimmed) return false;
+    return !trimmed.startsWith("{");
+  }, [importDetectedFormat, importContent]);
+
+  const handleSelectImportFile = async (file: File | null) => {
+    setImportError(null);
+    setImportSummary(null);
+    if (!file) return;
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      setImportError("Selected file exceeds the 16 MiB import limit.");
+      return;
+    }
+    try {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith(".json")) {
+        const text = await file.text();
+        setImportContent(text);
+        setImportDetectedFormat("json");
+      } else {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const looksJson =
+          bytes.length > 0 &&
+          new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 64)).trimStart().startsWith("{");
+        if (looksJson && !lower.endsWith(".enc")) {
+          setImportContent(new TextDecoder("utf-8").decode(bytes));
+          setImportDetectedFormat("json");
+        } else {
+          setImportContent(bytesToBase64Chunked(bytes));
+          setImportDetectedFormat("enc");
+        }
+      }
+      setImportFileName(file.name);
+      setImportFileBytes(file.size);
+    } catch (e) {
+      setImportError(`Failed to read file: ${String(e)}`);
+    }
+  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -371,56 +473,362 @@ export function SettingsModal({
             )}
 
             {section === "customizer" && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <div className="form-field">
-                  <label className="form-label">Profile Bundle Name</label>
-                  <input
-                    className="form-input"
-                    value={bundleName}
-                    onChange={(e) => setBundleName(e.target.value)}
-                  />
+              <div className="config-io-grid">
+                <div className="config-io-card">
+                  <div className="config-io-title">
+                    <Download size={14} color="#f97316" />
+                    <span>Export Workspace</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    Includes folders, sessions, jump-host chains, tunnels, snippets, and macros.
+                  </div>
+
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="export-profile-name">
+                      Profile Name
+                    </label>
+                    <input
+                      id="export-profile-name"
+                      className="form-input"
+                      value={bundleName}
+                      onChange={(e) => setBundleName(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <span className="form-label">Export Format</span>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className={`btn ${exportFormat === "enc" ? "btn-primary" : "btn-secondary"}`}
+                        style={{ flex: 1, padding: "6px 8px", fontSize: 11 }}
+                        onClick={() => {
+                          setExportFormat("enc");
+                          setExportError(null);
+                        }}
+                      >
+                        Encrypted (.rustterm.enc)
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn ${exportFormat === "json" ? "btn-primary" : "btn-secondary"}`}
+                        style={{ flex: 1, padding: "6px 8px", fontSize: 11 }}
+                        onClick={() => {
+                          setExportFormat("json");
+                          setIncludeSecrets(false);
+                          setExportError(null);
+                        }}
+                      >
+                        Plain JSON (.json, no secrets)
+                      </button>
+                    </div>
+                  </div>
+
+                  {exportFormat === "enc" && (
+                    <>
+                      <div className="form-field">
+                        <label className="form-label" htmlFor="export-passphrase">
+                          Encryption Passphrase
+                        </label>
+                        <input
+                          id="export-passphrase"
+                          type="password"
+                          className="form-input mono"
+                          value={bundlePass}
+                          onChange={(e) => setBundlePass(e.target.value)}
+                        />
+                      </div>
+
+                      <label
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          fontSize: 12,
+                          color: vaultUnlocked ? "var(--text-primary)" : "var(--text-muted)",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={vaultUnlocked && includeSecrets}
+                          disabled={!vaultUnlocked}
+                          onChange={(e) => setIncludeSecrets(e.target.checked)}
+                          style={{ accentColor: "#f97316" }}
+                        />
+                        Include saved passwords &amp; SSH keys
+                      </label>
+                      {!vaultUnlocked && (
+                        <div style={{ fontSize: 11, color: "var(--status-yellow)" }}>
+                          Unlock Vault first to include passwords &amp; SSH keys. Secret-stripped export works while locked.
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="export-dest-dir">
+                      Destination Folder
+                    </label>
+                    <input
+                      id="export-dest-dir"
+                      className="form-input mono"
+                      value={exportDir}
+                      onChange={(e) => setExportDir(e.target.value)}
+                    />
+                  </div>
+
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={exportBusy}
+                      onClick={async () => {
+                        setExportError(null);
+                        setExportResult(null);
+                        if (exportFormat === "enc" && !bundlePass) {
+                          setExportError("Enter an encryption passphrase for .rustterm.enc export.");
+                          return;
+                        }
+                        if (!isTauriRuntime()) {
+                          setExportError("Native Tauri runtime required to write export files.");
+                          return;
+                        }
+                        setExportBusy(true);
+                        try {
+                          const strip = exportFormat === "json" ? true : !(vaultUnlocked && includeSecrets);
+                          const res = await rusttermIpc.exportProfileToFile({
+                            profileName: bundleName.trim() || "RustTerm Profile",
+                            format: exportFormat,
+                            passphrase: exportFormat === "enc" ? bundlePass : undefined,
+                            stripSecrets: strip,
+                            destinationDir: exportDir.trim() || undefined,
+                          });
+                          setExportResult(res);
+                          onSaved(`Exported ${res.sessions_count} sessions to ${res.file_path}`);
+                        } catch (e) {
+                          setExportError(String(e));
+                        } finally {
+                          setExportBusy(false);
+                        }
+                      }}
+                    >
+                      <Download size={13} /> {exportBusy ? "Exporting..." : "Save Export File"}
+                    </button>
+
+                    {exportFormat === "enc" && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={exportBusy}
+                        onClick={async () => {
+                          setExportError(null);
+                          if (!bundlePass) {
+                            setExportError("Enter an encryption passphrase first.");
+                            return;
+                          }
+                          setExportBusy(true);
+                          try {
+                            const strip = !(vaultUnlocked && includeSecrets);
+                            const b64 = await rusttermIpc.exportProfileBundle(
+                              bundleName.trim() || "RustTerm Profile",
+                              bundlePass,
+                              strip
+                            );
+                            await navigator.clipboard?.writeText(b64).catch(() => {});
+                            onSaved(`Copied encrypted Base64 bundle (${b64.length} chars) to clipboard`);
+                          } catch (e) {
+                            setExportError(String(e));
+                          } finally {
+                            setExportBusy(false);
+                          }
+                        }}
+                      >
+                        <Copy size={13} /> Copy Base64
+                      </button>
+                    )}
+                  </div>
+
+                  {exportError && (
+                    <div style={{ fontSize: 11, color: "var(--status-red)" }}>{exportError}</div>
+                  )}
+                  {exportResult && (
+                    <div className="config-io-summary">
+                      <div style={{ fontWeight: 600, color: "var(--status-green)" }}>
+                        Saved ({formatSizeBytes(exportResult.bytes_written)})
+                      </div>
+                      <div className="mono" style={{ fontSize: 10, wordBreak: "break-all" }}>
+                        {exportResult.file_path}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                        {exportResult.folders_count} folders · {exportResult.sessions_count} sessions ·{" "}
+                        {exportResult.tunnels_count} tunnels · {exportResult.snippets_count} snippets ·{" "}
+                        {exportResult.macros_count} macros
+                        {exportResult.included_secrets ? " (with encrypted secrets)" : " (secret-free)"}
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <div className="form-field">
-                  <label className="form-label">Bundle Encryption Passphrase (.rustterm.enc)</label>
+
+                <div className="config-io-card">
+                  <div className="config-io-title">
+                    <Upload size={14} color="#38bdf8" />
+                    <span>Import Workspace</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    Merges by UUID without deleting local sessions. Secret-free imports preserve existing local Vault credentials.
+                  </div>
+
                   <input
-                    type="password"
-                    className="form-input mono"
-                    value={bundlePass}
-                    onChange={(e) => setBundlePass(e.target.value)}
+                    ref={importFileInputRef}
+                    type="file"
+                    accept=".enc,.json,.rustterm.enc,.rustterm.json"
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] ?? null;
+                      handleSelectImportFile(f);
+                      e.target.value = "";
+                    }}
                   />
+
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => importFileInputRef.current?.click()}
+                    >
+                      <Upload size={13} /> Choose .rustterm.enc or .json File
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ fontSize: 11, padding: "6px 10px" }}
+                      onClick={() => setShowPasteFallback((v) => !v)}
+                    >
+                      {showPasteFallback ? "Hide Paste Box" : "Or Paste Content"}
+                    </button>
+                    {importFileName && (
+                      <button
+                        type="button"
+                        className="tab-close"
+                        title="Clear selected file"
+                        onClick={() => {
+                          setImportFileName(null);
+                          setImportFileBytes(0);
+                          setImportContent("");
+                          setImportDetectedFormat("auto");
+                          setImportSummary(null);
+                          setImportError(null);
+                        }}
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+
+                  {importFileName && (
+                    <div className="mono" style={{ fontSize: 11, color: "var(--status-cyan)" }}>
+                      Selected: {importFileName} ({formatSizeBytes(importFileBytes)}) ·{" "}
+                      {importDetectedFormat.toUpperCase()}
+                    </div>
+                  )}
+
+                  {showPasteFallback && (
+                    <div className="form-field">
+                      <label className="form-label" htmlFor="import-paste-content">
+                        Or Paste JSON / Encrypted Base64 Bundle
+                      </label>
+                      <textarea
+                        id="import-paste-content"
+                        className="form-input mono"
+                        rows={4}
+                        value={importContent}
+                        onChange={(e) => {
+                          setImportContent(e.target.value);
+                          setImportFileName(null);
+                          setImportDetectedFormat("auto");
+                          setImportError(null);
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {effectiveImportIsEnc && (
+                    <>
+                      <div className="form-field">
+                        <label className="form-label" htmlFor="import-passphrase">
+                          Decryption Passphrase (.rustterm.enc)
+                        </label>
+                        <input
+                          id="import-passphrase"
+                          type="password"
+                          className="form-input mono"
+                          value={importPass}
+                          onChange={(e) => setImportPass(e.target.value)}
+                        />
+                      </div>
+                      {!vaultUnlocked && (
+                        <div style={{ fontSize: 11, color: "var(--status-yellow)" }}>
+                          Vault is locked: secret-stripped bundles import normally, but bundles containing passwords or SSH keys require unlocking Vault first.
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ width: "fit-content" }}
+                    disabled={importBusy || !importContent.trim()}
+                    onClick={async () => {
+                      setImportError(null);
+                      setImportSummary(null);
+                      if (!isTauriRuntime()) {
+                        setImportError("Native Tauri runtime required to import configurations.");
+                        return;
+                      }
+                      if (effectiveImportIsEnc && !importPass) {
+                        setImportError("Enter the decryption passphrase for this .rustterm.enc bundle.");
+                        return;
+                      }
+                      setImportBusy(true);
+                      try {
+                        const summary = await rusttermIpc.importProfileFromContent({
+                          format: importDetectedFormat,
+                          content: importContent,
+                          passphrase: effectiveImportIsEnc ? importPass : undefined,
+                        });
+                        setImportSummary(summary);
+                        setImportPass("");
+                        await onWorkspaceImported?.();
+                        onSaved(
+                          `Imported "${summary.profile_name}": ${summary.sessions_imported} sessions, ${summary.macros_imported} macros`
+                        );
+                      } catch (e) {
+                        setImportError(String(e));
+                      } finally {
+                        setImportBusy(false);
+                      }
+                    }}
+                  >
+                    <Upload size={13} /> {importBusy ? "Importing..." : "Import Configuration"}
+                  </button>
+
+                  {importError && (
+                    <div style={{ fontSize: 11, color: "var(--status-red)" }}>{importError}</div>
+                  )}
+                  {importSummary && (
+                    <div className="config-io-summary">
+                      <div style={{ fontWeight: 600, color: "var(--status-green)" }}>
+                        Imported &ldquo;{importSummary.profile_name}&rdquo; (v{importSummary.schema_version})
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                        {importSummary.folders_imported} folders · {importSummary.sessions_imported} sessions ·{" "}
+                        {importSummary.ssh_keys_imported} SSH keys · {importSummary.tunnels_imported} tunnels ·{" "}
+                        {importSummary.snippets_imported} snippets · {importSummary.macros_imported} macros
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    checked={stripSecrets}
-                    onChange={() => setStripSecrets((v) => !v)}
-                    style={{ accentColor: "#f97316" }}
-                  />
-                  Strip saved passwords &amp; SSH keys (safe for team distribution)
-                </label>
-                <button
-                  className="btn btn-primary"
-                  style={{ width: "fit-content" }}
-                  onClick={async () => {
-                    if (!bundlePass) {
-                      onSaved("Enter an export passphrase first");
-                      return;
-                    }
-                    try {
-                      const b64 = await rusttermIpc.exportProfileBundle(
-                        bundleName.trim() || "RustTerm Profile",
-                        bundlePass,
-                        stripSecrets
-                      );
-                      await navigator.clipboard?.writeText(b64).catch(() => {});
-                      onSaved(`Exported encrypted bundle (${b64.length} chars) to clipboard`);
-                    } catch (e) {
-                      onSaved(`Export error: ${String(e)}`);
-                    }
-                  }}
-                >
-                  Export Encrypted .rustterm.enc Bundle
-                </button>
               </div>
             )}
 

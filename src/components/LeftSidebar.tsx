@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowUp,
+  ArrowUpDown,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -205,6 +206,7 @@ interface LeftSidebarProps {
   onDeleteFolder: (id: string) => void;
   onMoveSessionToFolder: (sessionId: string, folderId: string | null) => void;
   onNewSession: () => void;
+  onOpenExportImport: () => void;
   onToggleFollowFolder: () => void;
   onEditRemoteFile: (entry: SftpEntry, path: string) => void;
   onSftpAction: (msg: string) => void;
@@ -237,6 +239,7 @@ export function LeftSidebar({
   onDeleteFolder,
   onMoveSessionToFolder,
   onNewSession,
+  onOpenExportImport,
   onToggleFollowFolder,
   onEditRemoteFile,
   onSftpAction,
@@ -652,6 +655,15 @@ export function LeftSidebar({
         <div className="sidebar-header">
           <span className="sidebar-title">Saved Sessions</span>
           <div style={{ display: "flex", gap: 4 }}>
+            <button
+              className="sftp-tool-btn"
+              style={{ flex: "none", padding: "4px 6px" }}
+              title="Export / Import Sessions"
+              aria-label="Export or import session configuration"
+              onClick={onOpenExportImport}
+            >
+              <ArrowUpDown size={12} />
+            </button>
             <button
               className="sftp-tool-btn"
               style={{ flex: "none", padding: "4px 6px" }}

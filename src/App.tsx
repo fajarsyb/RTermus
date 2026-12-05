@@ -30,6 +30,7 @@ import type {
   Folder,
   HostKeyModalState,
   LocalDaemon,
+  MacroDefinition,
   Protocol,
   SessionConfig,
   SftpEntry,
@@ -203,11 +204,13 @@ export function App() {
 
   const [tunnels, setTunnels] = useState<TunnelRule[]>([]);
   const [snippets, setSnippets] = useState<CommandSnippet[]>([]);
+  const [, setMacros] = useState<MacroDefinition[]>([]);
   const [daemons, setDaemons] = useState<LocalDaemon[]>(BUILTIN_DAEMONS);
 
   const [showNewSession, setShowNewSession] = useState(false);
   const [editingSession, setEditingSession] = useState<SessionConfig | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] = useState("terminal");
   const [showToolsSuite, setShowToolsSuite] = useState(false);
   const [hostKeyQueue, setHostKeyQueue] = useState<Exclude<HostKeyModalState, null>[]>([]);
   const [editingFile, setEditingFile] = useState<{
@@ -248,6 +251,45 @@ export function App() {
         ...deduped,
       ].slice(0, 12);
     });
+  };
+
+  const refreshWorkspaceFromStore = async () => {
+    if (!native) return;
+    await Promise.all([
+      rusttermIpc
+        .listFolders()
+        .then((rows) => setFolders(rows.map((f) => ({ id: f.id, name: f.name }))))
+        .catch(() => {}),
+      rusttermIpc
+        .listSessions()
+        .then((rows) => setSessions(rows.map(mapSummaryToConfig)))
+        .catch(() => {}),
+      rusttermIpc
+        .listTunnels()
+        .then((rows) =>
+          setTunnels((prev) => {
+            const activeMap = new Map(prev.map((t) => [t.id, t.active]));
+            return rows.map((t) => ({
+              id: t.id,
+              name: t.name,
+              mode: (t.mode === "R" || t.mode === "D" ? t.mode : "L") as "L" | "R" | "D",
+              localBind: t.local_bind,
+              remoteTarget: t.remote_target,
+              sessionId: t.session_id,
+              active: activeMap.get(t.id) ?? false,
+            }));
+          })
+        )
+        .catch(() => {}),
+      rusttermIpc
+        .listSnippets()
+        .then((rows) => setSnippets(rows))
+        .catch(() => {}),
+      rusttermIpc
+        .listMacros()
+        .then((rows) => setMacros(rows))
+        .catch(() => {}),
+    ]);
   };
 
   // Hydrate all real persisted state from SQLite + subscribe to Tauri events
@@ -305,6 +347,14 @@ export function App() {
       .then((rows) => {
         if (cancelled) return;
         setSnippets(rows);
+      })
+      .catch(() => {});
+
+    rusttermIpc
+      .listMacros()
+      .then((rows) => {
+        if (cancelled) return;
+        setMacros(rows);
       })
       .catch(() => {});
 
@@ -623,7 +673,10 @@ export function App() {
           }
         }}
         onOpenToolsSuite={() => setShowToolsSuite(true)}
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={() => {
+          setSettingsInitialSection("terminal");
+          setShowSettings(true);
+        }}
       />
 
       {multiExec && (
@@ -753,6 +806,10 @@ export function App() {
             onNewSession={() => {
               setEditingSession(null);
               setShowNewSession(true);
+            }}
+            onOpenExportImport={() => {
+              setSettingsInitialSection("customizer");
+              setShowSettings(true);
             }}
             onToggleFollowFolder={() => setFollowFolder((f) => !f)}
             onEditRemoteFile={(entry, path) => {
@@ -1208,8 +1265,11 @@ export function App() {
         <SettingsModal
           syntaxHighlight={syntaxHighlight}
           loggingEnabled={loggingEnabled}
+          initialSection={settingsInitialSection}
+          vaultUnlocked={vaultUnlocked}
           onToggleHighlight={() => setSyntaxHighlight((v) => !v)}
           onToggleLogging={() => setLoggingEnabled((v) => !v)}
+          onWorkspaceImported={refreshWorkspaceFromStore}
           onClose={() => setShowSettings(false)}
           onSaved={showToast}
         />
