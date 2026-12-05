@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   FolderOpen,
-  Layers,
   ListTree,
   Play,
   Plus,
@@ -14,11 +13,13 @@ import { ActionRibbon } from "./components/ActionRibbon";
 import { FileBrowserView } from "./components/FileBrowserView";
 import { LeftSidebar } from "./components/LeftSidebar";
 import {
+  expandSnippetTokens,
   extractMacroVariables,
   MacroEditorModal,
   MacroVarPromptModal,
   normalizeKeyboardCombo,
 } from "./components/MacroEditorModal";
+import { MultiExecBar, type MultiExecTabStatus } from "./components/MultiExecBar";
 import {
   HostKeyModal,
   NewSessionModal,
@@ -215,6 +216,9 @@ export function App() {
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>("sessions");
   const [splitMode, setSplitMode] = useState<SplitMode>("1");
   const [multiExec, setMultiExec] = useState(false);
+  const [multiExecLiveSync, setMultiExecLiveSync] = useState(true);
+  const [multiExecTargetIds, setMultiExecTargetIds] = useState<Set<string>>(() => new Set());
+  const [multiExecStatus, setMultiExecStatus] = useState<Record<string, MultiExecTabStatus>>({});
   const [syntaxHighlight, setSyntaxHighlight] = useState(true);
   const [loggingEnabled, setLoggingEnabled] = useState(true);
   const [followFolder, setFollowFolder] = useState(true);
@@ -509,6 +513,17 @@ export function App() {
             },
           };
         });
+        setMultiExecStatus((prev) => ({
+          ...prev,
+          [ev.tab_id]:
+            ev.status === "running"
+              ? { state: "running", detail: `${ev.step_index + 1}/${ev.total_steps}` }
+              : ev.status === "done"
+                ? { state: "ok", detail: ev.detail }
+                : ev.status === "cancelled"
+                  ? { state: "cancelled", detail: ev.detail }
+                  : { state: "error", detail: ev.detail },
+        }));
       })
       .then((u) => (cancelled ? u() : cleanups.push(u)))
       .catch(() => {});
@@ -549,6 +564,18 @@ export function App() {
         macroId: macro.id,
         tabIds: targetTabIds,
         vars,
+      });
+      setMultiExecStatus((prev) => {
+        const next = { ...prev };
+        for (const r of results) {
+          next[r.tab_id] =
+            r.status === "done"
+              ? { state: "ok", detail: `Completed (${r.steps_completed} steps)` }
+              : r.status === "cancelled"
+                ? { state: "cancelled", detail: r.error ?? "Cancelled" }
+                : { state: "error", detail: r.error ?? "Macro failed" };
+        }
+        return next;
       });
       const okCount = results.filter((r) => r.status === "done").length;
       const cancelledCount = results.filter((r) => r.status === "cancelled").length;
@@ -671,6 +698,42 @@ export function App() {
     }
   };
 
+  const terminalTabs = useMemo(
+    () => tabs.filter((t) => isTerminalProtocol(t.protocol)),
+    [tabs]
+  );
+
+  const activeMultiExecTargets = useMemo(
+    () =>
+      terminalTabs
+        .filter((t) => t.status === "connected" && multiExecTargetIds.has(t.id))
+        .map((t) => t.id),
+    [terminalTabs, multiExecTargetIds]
+  );
+
+  const recordBroadcastStatus = (
+    results: Array<[string, string | null]>,
+    notifySummary: boolean
+  ) => {
+    setMultiExecStatus((prev) => {
+      const next = { ...prev };
+      for (const [tid, err] of results) {
+        next[tid] = err
+          ? { state: "error", detail: err }
+          : { state: "ok", detail: "Delivered" };
+      }
+      return next;
+    });
+    const failed = results.filter(([, err]) => err !== null);
+    const okCount = results.length - failed.length;
+    if (failed.length > 0) {
+      const firstTab = tabs.find((t) => t.id === failed[0][0])?.title ?? failed[0][0];
+      showToast(`Broadcast: ${okCount}/${results.length} OK · ${firstTab}: ${failed[0][1]}`);
+    } else if (notifySummary) {
+      showToast(`Sent to ${okCount}/${results.length} terminal tab${results.length === 1 ? "" : "s"}`);
+    }
+  };
+
   // Global macro hotkey listener (skips regular inputs; allows Cmd/Ctrl+Shift combos inside xterm)
   const triggerMacroRunRef = useRef(triggerMacroRun);
   triggerMacroRunRef.current = triggerMacroRun;
@@ -678,7 +741,7 @@ export function App() {
     macros,
     activeTab,
     multiExec,
-    tabs,
+    activeMultiExecTargets,
     modalOpen: false,
     activeMacroRun,
   });
@@ -686,7 +749,7 @@ export function App() {
     macros,
     activeTab,
     multiExec,
-    tabs,
+    activeMultiExecTargets,
     modalOpen:
       editingMacro !== null ||
       macroVarPrompt !== null ||
@@ -723,7 +786,7 @@ export function App() {
       e.preventDefault();
       e.stopPropagation();
       const targets = ctx.multiExec
-        ? ctx.tabs.filter((t) => isTerminalProtocol(t.protocol) && t.status === "connected").map((t) => t.id)
+        ? ctx.activeMultiExecTargets
         : ctx.activeTab
           ? [ctx.activeTab.id]
           : [];
@@ -839,6 +902,23 @@ export function App() {
     if (native) {
       rusttermIpc.tabClose(id).catch(() => {});
     }
+    setMultiExecTargetIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+    setMultiExecStatus((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    if (recordingTabId === id) {
+      setRecordingTabId(null);
+      setRecordedSteps([]);
+      recordBufferRef.current = "";
+    }
     setTabs((prev) => {
       const next = prev.filter((t) => t.id !== id);
       if (activeTabId === id) {
@@ -869,8 +949,6 @@ export function App() {
     return new Set(ordered.slice(0, maxCount).map((t) => t.id));
   }, [tabs, activeTab, splitMode]);
 
-  const allTabIds = useMemo(() => tabs.map((t) => t.id), [tabs]);
-
   return (
     <div className="app-shell">
       <header className="window-titlebar">
@@ -897,7 +975,15 @@ export function App() {
           <button className="menu-item" onClick={() => setSidebarMode("servers")}>Servers</button>
           <button className="menu-item" onClick={() => setSidebarMode("macros")}>Macros</button>
           <button className="menu-item" onClick={() => setShowToolsSuite(true)}>Tools</button>
-          <button className="menu-item" onClick={() => setShowSettings(true)}>Settings</button>
+          <button
+            className="menu-item"
+            onClick={() => {
+              setSettingsInitialSection("terminal");
+              setShowSettings(true);
+            }}
+          >
+            Settings
+          </button>
         </nav>
       </header>
 
@@ -926,8 +1012,25 @@ export function App() {
         }}
         onSelectSidebar={setSidebarMode}
         onToggleMultiExec={() => {
-          setMultiExec((m) => !m);
-          showToast(!multiExec ? "Multi-Execution ON: input broadcasts to all open tabs" : "Multi-Execution OFF");
+          if (!multiExec) {
+            const connectedTerminals = terminalTabs
+              .filter((t) => t.status === "connected")
+              .map((t) => t.id);
+            setMultiExecTargetIds(new Set(connectedTerminals));
+            setMultiExecStatus({});
+            setMultiExecLiveSync(true);
+            setMultiExec(true);
+            if (connectedTerminals.length === 0) {
+              showToast("No connected terminal tabs available for Multi-Execution");
+            } else {
+              showToast(
+                `Multi-Execution ON: ${connectedTerminals.length} terminal tab${connectedTerminals.length === 1 ? "" : "s"} selected`
+              );
+            }
+          } else {
+            setMultiExec(false);
+            showToast("Multi-Execution OFF");
+          }
         }}
         onChangeSplit={setSplitMode}
         onToggleHighlight={() => setSyntaxHighlight((v) => !v)}
@@ -949,15 +1052,83 @@ export function App() {
       />
 
       {multiExec && (
-        <div className="multiexec-banner">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-            <Layers size={14} />
-            <strong>Multi-Execution Active:</strong> Input broadcasts to all {tabs.length} open tabs simultaneously.
-          </span>
-          <button className="btn btn-secondary" style={{ padding: "3px 10px", fontSize: 11 }} onClick={() => setMultiExec(false)}>
-            Exit MultiExec
-          </button>
-        </div>
+        <MultiExecBar
+          terminalTabs={terminalTabs}
+          folders={folders}
+          sessions={sessions}
+          selectedTabIds={multiExecTargetIds}
+          liveSync={multiExecLiveSync}
+          macros={macros}
+          activeMacroRunId={activeMacroRun?.runId ?? null}
+          tabStatus={multiExecStatus}
+          onToggleTab={(tabId) => {
+            setMultiExecTargetIds((prev) => {
+              const next = new Set(prev);
+              if (next.has(tabId)) next.delete(tabId);
+              else next.add(tabId);
+              return next;
+            });
+          }}
+          onSelectAll={() => {
+            setMultiExecTargetIds(
+              new Set(terminalTabs.filter((t) => t.status === "connected").map((t) => t.id))
+            );
+          }}
+          onSelectNone={() => setMultiExecTargetIds(new Set())}
+          onSelectByFolder={(folderId) => {
+            const sessById = new Map(sessions.map((s) => [s.id, s]));
+            const matched = terminalTabs
+              .filter((t) => {
+                if (t.status !== "connected") return false;
+                const fid = t.sessionConfig?.folderId ?? sessById.get(t.sessionId)?.folderId ?? null;
+                return fid === folderId;
+              })
+              .map((t) => t.id);
+            setMultiExecTargetIds(new Set(matched));
+            const folderName = folders.find((f) => f.id === folderId)?.name ?? "folder";
+            showToast(`Selected ${matched.length} tab${matched.length === 1 ? "" : "s"} from "${folderName}"`);
+          }}
+          onToggleLiveSync={() => setMultiExecLiveSync((v) => !v)}
+          onSendCommand={async (cmd) => {
+            if (activeMultiExecTargets.length === 0) {
+              showToast("Select at least one connected terminal tab first");
+              return;
+            }
+            const expanded = expandSnippetTokens(cmd);
+            const endsCtrl =
+              expanded.endsWith("\r") ||
+              expanded.endsWith("\x03") ||
+              expanded.endsWith("\x04") ||
+              expanded.endsWith("\x1b");
+            const payload = endsCtrl ? expanded : `${expanded}\r`;
+            if (!native) {
+              injectCommand(activeMultiExecTargets, cmd);
+              return;
+            }
+            try {
+              const res = await rusttermIpc.tabBroadcast(activeMultiExecTargets, payload);
+              recordBroadcastStatus(res, true);
+            } catch (e) {
+              showToast(`Broadcast error: ${String(e)}`);
+            }
+          }}
+          onSendCtrlC={async () => {
+            if (activeMultiExecTargets.length === 0) return;
+            if (!native) return;
+            try {
+              const res = await rusttermIpc.tabBroadcast(activeMultiExecTargets, "\x03");
+              recordBroadcastStatus(res, true);
+            } catch (e) {
+              showToast(`Broadcast error: ${String(e)}`);
+            }
+          }}
+          onRunMacro={(mac) => triggerMacroRun(mac, activeMultiExecTargets)}
+          onCancelMacro={cancelActiveMacroRun}
+          onExit={() => {
+            setMultiExec(false);
+            showToast("Multi-Execution OFF");
+          }}
+        />
       )}
 
       <div className="workspace-body">
@@ -1193,15 +1364,14 @@ export function App() {
             }}
             onRunSnippet={(cmd) => {
               if (multiExec) {
-                const eligible = tabs
-                  .filter((t) => isTerminalProtocol(t.protocol) && t.status === "connected")
-                  .map((t) => t.id);
-                if (eligible.length === 0) {
-                  showToast("Select or open a connected terminal tab first");
+                if (activeMultiExecTargets.length === 0) {
+                  showToast("Select at least one connected terminal tab in Multi-Execution");
                   return;
                 }
-                injectCommand(eligible, cmd);
-                showToast(`Broadcast snippet to ${eligible.length} terminal tab${eligible.length === 1 ? "" : "s"}`);
+                injectCommand(activeMultiExecTargets, cmd);
+                showToast(
+                  `Broadcast snippet to ${activeMultiExecTargets.length} selected terminal tab${activeMultiExecTargets.length === 1 ? "" : "s"}`
+                );
               } else if (activeTab && isTerminalProtocol(activeTab.protocol) && activeTab.status === "connected") {
                 injectCommand([activeTab.id], cmd);
               } else {
@@ -1219,9 +1389,7 @@ export function App() {
             }}
             onRunMacro={(mac) => {
               const targetIds = multiExec
-                ? tabs
-                    .filter((t) => isTerminalProtocol(t.protocol) && t.status === "connected")
-                    .map((t) => t.id)
+                ? activeMultiExecTargets
                 : activeTab
                   ? [activeTab.id]
                   : [];
@@ -1310,7 +1478,7 @@ export function App() {
               {tabs.map((t) => (
                 <div
                   key={t.id}
-                  className={`term-tab ${t.id === activeTab?.id ? "active" : ""} ${multiExec ? "multi-selected" : ""}`}
+                  className={`term-tab ${t.id === activeTab?.id ? "active" : ""} ${multiExec && multiExecTargetIds.has(t.id) ? "multi-selected" : ""}`}
                   onClick={() => setActiveTabId(t.id)}
                 >
                   <span
@@ -1361,7 +1529,7 @@ export function App() {
                   {splitMode !== "1" && (
                     <div className="pane-tabbar">
                       <div
-                        className={`term-tab ${paneTab.id === activeTab?.id ? "active" : ""} ${multiExec ? "multi-selected" : ""}`}
+                        className={`term-tab ${paneTab.id === activeTab?.id ? "active" : ""} ${multiExec && multiExecTargetIds.has(paneTab.id) ? "multi-selected" : ""}`}
                       >
                         <span
                           className={`dot ${
@@ -1434,8 +1602,8 @@ export function App() {
                   ) : (
                     <TerminalView
                       tab={paneTab}
-                      multiExec={multiExec}
-                      multiExecTargetIds={allTabIds}
+                      multiExec={multiExec && multiExecLiveSync && multiExecTargetIds.has(paneTab.id)}
+                      multiExecTargetIds={activeMultiExecTargets}
                       externalCommand={injectedByTab[paneTab.id] ?? null}
                       onReady={(tabId, cols, rows) => {
                         const pending = pendingBackendOpenRef.current.get(tabId);
@@ -1449,6 +1617,7 @@ export function App() {
                         setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
                       }}
                       onRecordInput={handleRecordTerminalInput}
+                      onBroadcastResult={(res) => recordBroadcastStatus(res, false)}
                     />
                   )}
                 </div>

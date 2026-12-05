@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use rustterm_core::crypto::{decrypt_secret, encrypt_secret};
 use rustterm_core::customizer::{
-    export_encrypted_profile, import_encrypted_profile, WorkspaceSettings,
+    export_encrypted_profile, export_plain_json_profile, import_encrypted_profile,
+    import_plain_json_profile, WorkspaceSettings,
 };
 use rustterm_core::daemons::{
     build_http_response_async, handle_ftp_command, parse_syslog_datagram, parse_tftp_packet,
@@ -18,7 +19,7 @@ use rustterm_core::ftp::{parse_epsv_port, parse_ftp_list_line, parse_pasv_addr, 
 use rustterm_core::highlighter::{highlight_line, strip_ansi};
 use rustterm_core::known_hosts::{trust_host_key, verify_host_key, HostKeyDecision};
 use rustterm_core::logger::SessionLogger;
-use rustterm_core::macros::{run_macro, MacroDefinition, MacroStep};
+use rustterm_core::macros::{run_macro, run_macro_with_progress, MacroDefinition, MacroStep};
 use rustterm_core::manager::{ActiveSession, SessionManager};
 use rustterm_core::monitor::{parse_proc_meminfo, parse_proc_net_dev, parse_proc_stat_cpu};
 use rustterm_core::packages::{build_install_command, curated_network_packages};
@@ -381,6 +382,90 @@ async fn main() {
         b"node-pass"
     );
     pass("Phase 4: KeyGen, CIDR Calc, Diff, RDP/VNC/Mosh Guards, Packages & Portable .rustterm.enc");
+
+    // 8b. Tahap 1 Smoke: v3 JSON/Encrypted round-trip with macros + credential-preserving re-import
+    //     + concurrent multi-tab ANSI-prompt macro runner via SessionManager output taps
+    {
+        use std::collections::HashMap;
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let mac = MacroDefinition {
+            id: "mac-smoke-v3".into(),
+            name: "ANSI Multi-Tab Check".into(),
+            category: "Network".into(),
+            hotkey: Some("Cmd+Shift+9".into()),
+            inter_step_delay_ms: 5,
+            steps: vec![
+                MacroStep::Send { payload: "show host ${HOST}<ENTER>".into() },
+                MacroStep::WaitFor { pattern: "${HOST}#".into(), timeout_ms: 1500 },
+            ],
+        };
+        store.upsert_macro(&mac).unwrap();
+        let json_export =
+            export_plain_json_profile(&store, "Tahap1-JSON", WorkspaceSettings::default(), vec![])
+                .unwrap();
+        let json_summary = import_plain_json_profile(&dst, &json_export).unwrap();
+        assert_eq!(json_summary.macros_imported, 1);
+        assert!(!json_summary.included_secrets);
+        // Existing local Vault password on `dst` MUST still be intact after secret-free JSON re-import
+        let preserved = dst.get_session(&target.id).unwrap().unwrap();
+        assert_eq!(
+            &*decrypt_secret(&dst_dek, preserved.encrypted_secret.as_ref().unwrap()).unwrap(),
+            b"node-pass"
+        );
+
+        let mgr = Arc::new(SessionManager::new());
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        mgr.insert("m-tab-1".into(), ActiveSession::Channel { write_tx: tx1, resize_tx: None });
+        mgr.insert("m-tab-2".into(), ActiveSession::Channel { write_tx: tx2, resize_tx: None });
+
+        let mut sub1 = mgr.subscribe_output("m-tab-1").unwrap();
+        let mut sub2 = mgr.subscribe_output("m-tab-2").unwrap();
+
+        let mgr_r1 = Arc::clone(&mgr);
+        let r1 = tokio::spawn(async move {
+            assert_eq!(rx1.recv().await.unwrap(), b"show host R1\r");
+            mgr_r1.publish_output("m-tab-1", b"\x1b[32mR1#\x1b[0m ");
+        });
+        let mgr_r2 = Arc::clone(&mgr);
+        let r2 = tokio::spawn(async move {
+            assert_eq!(rx2.recv().await.unwrap(), b"show host R1\r");
+            mgr_r2.publish_output("m-tab-2", b"\x1b[36mR1#\x1b[0m ");
+        });
+
+        let mut vars = HashMap::new();
+        vars.insert("HOST".into(), "R1".into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (w1_tx, mut w1_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (w2_tx, mut w2_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let mgr_w1 = Arc::clone(&mgr);
+        let fw1 = tokio::spawn(async move {
+            while let Some(b) = w1_rx.recv().await {
+                let _ = mgr_w1.write("m-tab-1", &b);
+            }
+        });
+        let mgr_w2 = Arc::clone(&mgr);
+        let fw2 = tokio::spawn(async move {
+            while let Some(b) = w2_rx.recv().await {
+                let _ = mgr_w2.write("m-tab-2", &b);
+            }
+        });
+
+        let (c1, c2) = tokio::join!(
+            run_macro_with_progress(&mac, &vars, &w1_tx, &mut sub1, Arc::clone(&cancel), |_| {}),
+            run_macro_with_progress(&mac, &vars, &w2_tx, &mut sub2, Arc::clone(&cancel), |_| {}),
+        );
+        drop(w1_tx);
+        drop(w2_tx);
+        fw1.await.unwrap();
+        fw2.await.unwrap();
+        r1.await.unwrap();
+        r2.await.unwrap();
+        assert_eq!(c1.unwrap(), 2);
+        assert_eq!(c2.unwrap(), 2);
+        pass("Tahap 1: v3 JSON/Enc Credential-Preserving Import & Multi-Tab ANSI Macro Runner");
+    }
 
     // 9. Optional Live Real-Socket Loopback Suite (run with LIVE_SOCKET_TESTS=1)
     if std::env::var("LIVE_SOCKET_TESTS").as_deref() == Ok("1") {

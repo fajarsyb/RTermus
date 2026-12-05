@@ -14,6 +14,7 @@ interface TerminalViewProps {
   onReady?: (tabId: string, cols: number, rows: number) => void;
   onCwdChange?: (tabId: string, newCwd: string) => void;
   onRecordInput?: (tabId: string, data: string) => void;
+  onBroadcastResult?: (results: Array<[string, string | null]>) => void;
 }
 
 export function TerminalView({
@@ -24,6 +25,7 @@ export function TerminalView({
   onReady,
   onCwdChange,
   onRecordInput,
+  onBroadcastResult,
 }: TerminalViewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -31,11 +33,13 @@ export function TerminalView({
   const multiExecRef = useRef(multiExec);
   const multiTargetsRef = useRef(multiExecTargetIds);
   const onRecordInputRef = useRef(onRecordInput);
+  const onBroadcastResultRef = useRef(onBroadcastResult);
 
   tabRef.current = tab;
   multiExecRef.current = multiExec;
   multiTargetsRef.current = multiExecTargetIds;
   onRecordInputRef.current = onRecordInput;
+  onBroadcastResultRef.current = onBroadcastResult;
 
   useEffect(() => {
     const el = hostRef.current;
@@ -118,7 +122,10 @@ export function TerminalView({
       if (!native) return;
       onRecordInputRef.current?.(tabRef.current.id, data);
       if (multiExecRef.current && multiTargetsRef.current.length > 0) {
-        rusttermIpc.tabBroadcast(multiTargetsRef.current, data).catch(() => {});
+        rusttermIpc
+          .tabBroadcast(multiTargetsRef.current, data)
+          .then((res) => onBroadcastResultRef.current?.(res))
+          .catch(() => {});
       } else {
         rusttermIpc.tabWrite(tabRef.current.id, data).catch(() => {});
       }

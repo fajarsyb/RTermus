@@ -1792,3 +1792,77 @@ button {
   border-color: var(--accent-rust);
   color: var(--text-primary);
 }
+
+/* --- Selective Multi-Execution Panel --- */
+.multiexec-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 12px;
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.14), rgba(249, 115, 22, 0.08));
+  border-bottom: 1px solid rgba(245, 158, 11, 0.45);
+  flex-shrink: 0;
+}
+
+.multiexec-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.multiexec-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.multiexec-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  background: var(--bg-terminal);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.multiexec-chip.selected {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.7);
+  color: var(--text-primary);
+}
+
+.multiexec-chip.disconnected {
+  opacity: 0.55;
+}
+
+.multiexec-status {
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+}
+
+.multiexec-status-ok {
+  background: rgba(34, 197, 94, 0.18);
+  color: var(--status-green);
+}
+
+.multiexec-status-run {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--status-cyan);
+}
+
+.multiexec-status-err {
+  background: rgba(239, 68, 68, 0.2);
+  color: var(--status-red);
+}
