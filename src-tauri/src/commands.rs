@@ -773,6 +773,10 @@ pub fn remove_known_host(
 // 3. Terminal Sessions: Local PTY, SSHv2 (+ Jump Host), Serial, Telnet, MultiExec
 // =========================================================================
 
+fn finalize_output_pump_session(sessions: &SessionManager, tab_id: &str) {
+    let _ = sessions.close(tab_id);
+}
+
 fn spawn_output_pump(
     app: AppHandle,
     sessions: Arc<SessionManager>,
@@ -831,6 +835,7 @@ fn spawn_output_pump(
                 }
             }
         }
+        finalize_output_pump_session(&sessions, &tab_id);
         let _ = app.emit(
             "terminal:closed",
             TerminalClosedPayload {
@@ -2824,10 +2829,11 @@ async fn run_macro_on_tabs_inner(
                     let tid_writer = tid_clone.clone();
                     let writer_task = tokio::spawn(async move {
                         while let Some(bytes) = in_rx.recv().await {
-                            if sessions_writer.write(&tid_writer, &bytes).is_err() {
-                                break;
+                            if let Err(e) = sessions_writer.write(&tid_writer, &bytes) {
+                                return Err(e.to_string());
                             }
                         }
+                        Ok::<(), String>(())
                     });
 
                     let total_steps = def_clone.steps.len();
@@ -2862,14 +2868,24 @@ async fn run_macro_on_tabs_inner(
                     .await;
 
                     drop(in_tx);
-                    let _ = writer_task.await;
+                    let write_res = match writer_task.await {
+                        Ok(inner) => inner,
+                        Err(e) => Err(format!("Macro writer task failed: {e}")),
+                    };
 
-                    let (status, error, steps_completed) = match run_res {
-                        Ok(n) => ("done".to_string(), None, n),
-                        Err(MacroError::Cancelled) => {
-                            ("cancelled".to_string(), Some("Cancelled by user".into()), last_done_steps)
-                        }
-                        Err(e) => ("error".to_string(), Some(e.to_string()), last_done_steps),
+                    let (status, error, steps_completed) = match (run_res, write_res) {
+                        (Ok(n), Ok(())) => ("done".to_string(), None, n),
+                        (Ok(_), Err(we)) => (
+                            "error".to_string(),
+                            Some(we),
+                            last_done_steps.saturating_sub(1),
+                        ),
+                        (Err(MacroError::Cancelled), _) => (
+                            "cancelled".to_string(),
+                            Some("Cancelled by user".into()),
+                            last_done_steps,
+                        ),
+                        (Err(e), _) => ("error".to_string(), Some(e.to_string()), last_done_steps),
                     };
 
                     if let Some(ref app_h) = app_clone {
@@ -4760,5 +4776,60 @@ mod tests {
         .unwrap();
         assert_eq!(cancel_res[0].status, "cancelled");
         assert!(state.active_macros.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn output_pump_cleanup_closes_session_and_unblocks_macro_subscribers() {
+        let state = test_state();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        state
+            .sessions
+            .insert("tab-exiting".into(), ActiveSession::Channel { write_tx: tx, resize_tx: None });
+        let mut sub = state.sessions.subscribe_output("tab-exiting").unwrap();
+
+        finalize_output_pump_session(&state.sessions, "tab-exiting");
+
+        assert!(matches!(
+            sub.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ));
+        assert!(state.sessions.subscribe_output("tab-exiting").is_err());
+    }
+
+    #[tokio::test]
+    async fn macro_runner_reports_error_when_send_only_write_fails() {
+        use rustterm_core::macros::{MacroDefinition, MacroStep};
+
+        let state = test_state();
+        let mac_send = MacroDefinition {
+            id: "mac-send-only".into(),
+            name: "Send Only".into(),
+            category: "General".into(),
+            hotkey: None,
+            inter_step_delay_ms: 0,
+            steps: vec![MacroStep::Send { payload: "uptime<ENTER>".into() }],
+        };
+        state.store.lock().unwrap().upsert_macro(&mac_send).unwrap();
+
+        let (tx_closed, rx_closed) = mpsc::unbounded_channel();
+        drop(rx_closed); // Receiver dropped so SessionManager::write returns WriteFailed
+        state.sessions.insert(
+            "tab-closed-rx".into(),
+            ActiveSession::Channel { write_tx: tx_closed, resize_tx: None },
+        );
+
+        let res = run_macro_on_tabs_inner(
+            &state,
+            None,
+            Some("run-write-err".into()),
+            "mac-send-only".into(),
+            vec!["tab-closed-rx".into()],
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].status, "error");
+        assert!(res[0].error.as_deref().unwrap_or("").contains("channel closed"));
     }
 }

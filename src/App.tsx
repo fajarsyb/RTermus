@@ -1616,6 +1616,7 @@ export function App() {
                         if (!followFolder) return;
                         setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, cwd: newCwd } : t)));
                       }}
+                      onClosed={(tabId) => markTabStatus(tabId, "disconnected")}
                       onRecordInput={handleRecordTerminalInput}
                       onBroadcastResult={(res) => recordBroadcastStatus(res, false)}
                     />

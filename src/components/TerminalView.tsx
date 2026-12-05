@@ -13,6 +13,7 @@ interface TerminalViewProps {
   externalCommand?: { seq: number; command: string } | null;
   onReady?: (tabId: string, cols: number, rows: number) => void;
   onCwdChange?: (tabId: string, newCwd: string) => void;
+  onClosed?: (tabId: string, reason: string) => void;
   onRecordInput?: (tabId: string, data: string) => void;
   onBroadcastResult?: (results: Array<[string, string | null]>) => void;
 }
@@ -24,6 +25,7 @@ export function TerminalView({
   externalCommand,
   onReady,
   onCwdChange,
+  onClosed,
   onRecordInput,
   onBroadcastResult,
 }: TerminalViewProps) {
@@ -32,12 +34,14 @@ export function TerminalView({
   const tabRef = useRef(tab);
   const multiExecRef = useRef(multiExec);
   const multiTargetsRef = useRef(multiExecTargetIds);
+  const onClosedRef = useRef(onClosed);
   const onRecordInputRef = useRef(onRecordInput);
   const onBroadcastResultRef = useRef(onBroadcastResult);
 
   tabRef.current = tab;
   multiExecRef.current = multiExec;
   multiTargetsRef.current = multiExecTargetIds;
+  onClosedRef.current = onClosed;
   onRecordInputRef.current = onRecordInput;
   onBroadcastResultRef.current = onBroadcastResult;
 
@@ -106,6 +110,7 @@ export function TerminalView({
         .onTerminalClosed((ev) => {
           if (cancelled || ev.tab_id !== tabRef.current.id) return;
           term.writeln(`\r\n\x1b[1;33m[Session closed: ${ev.reason}]\x1b[0m`);
+          onClosedRef.current?.(tabRef.current.id, ev.reason);
         })
         .then((fn) => {
           if (cancelled) fn();

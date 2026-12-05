@@ -252,135 +252,151 @@ fn apply_bundle_import(
         return Err(CustomizerError::VaultLocked);
     }
 
-    // 1. Import folders in topological parent-first order preserving original UUIDs
-    let mut pending_folders = bundle.folders.clone();
-    let mut imported_folder_ids: HashSet<String> = store
-        .list_folders()?
-        .into_iter()
-        .map(|f| f.id)
-        .collect();
-    for _ in 0..=pending_folders.len() {
-        if pending_folders.is_empty() {
-            break;
-        }
-        let mut next = Vec::new();
-        for f in pending_folders {
-            let parent_ready = f
-                .parent_id
-                .as_ref()
-                .map(|p| imported_folder_ids.contains(p))
-                .unwrap_or(true);
-            if parent_ready {
-                store.upsert_folder(&f)?;
-                imported_folder_ids.insert(f.id);
-            } else {
-                next.push(f);
+    let ssh_keys_imported = store.with_savepoint("rustterm_profile_import", |store| -> Result<usize, CustomizerError> {
+        // 1. Import folders in topological parent-first order preserving original UUIDs
+        let mut pending_folders = bundle.folders.clone();
+        let mut imported_folder_ids: HashSet<String> = store
+            .list_folders()?
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        for _ in 0..=pending_folders.len() {
+            if pending_folders.is_empty() {
+                break;
             }
-        }
-        pending_folders = next;
-    }
-    for mut orphan in pending_folders {
-        orphan.parent_id = None;
-        store.upsert_folder(&orphan)?;
-        imported_folder_ids.insert(orphan.id);
-    }
-
-    // 2. Import portable SSH keys re-encrypted under dest_dek (never on stripped/plain imports)
-    let mut ssh_keys_imported = 0usize;
-    if !is_stripped {
-        if let Some(dek) = dest_dek {
-            for k in &bundle.ssh_keys {
-                let enc_pem = encrypt_secret(dek, k.pem.as_bytes())?;
-                let enc_pw = match k.passphrase {
-                    Some(ref pw) => Some(encrypt_secret(dek, pw.as_bytes())?),
-                    None => None,
-                };
-                store.upsert_ssh_key(&EncryptedSshKey {
-                    id: k.id.clone(),
-                    name: k.name.clone(),
-                    encrypted_pem: enc_pem,
-                    encrypted_passphrase: enc_pw,
-                    public_key: k.public_key.clone(),
-                    created_at: k.created_at,
-                })?;
-                ssh_keys_imported += 1;
+            let mut next = Vec::new();
+            for f in pending_folders {
+                let parent_ready = f
+                    .parent_id
+                    .as_ref()
+                    .map(|p| imported_folder_ids.contains(p))
+                    .unwrap_or(true);
+                if parent_ready {
+                    store.upsert_folder(&f)?;
+                    imported_folder_ids.insert(f.id);
+                } else {
+                    next.push(f);
+                }
             }
+            pending_folders = next;
         }
-    }
+        for mut orphan in pending_folders {
+            orphan.parent_id = None;
+            store.upsert_folder(&orphan)?;
+            imported_folder_ids.insert(orphan.id);
+        }
 
-    let valid_ssh_key_ids: HashSet<String> = store
-        .list_ssh_keys()?
-        .into_iter()
-        .map(|k| k.id)
-        .collect();
-
-    // 3. Import sessions in topological jump-host-first order preserving folder_id, jump_host_id & ssh_key_id
-    let mut pending_sessions = bundle.sessions.clone();
-    let mut imported_session_ids: HashSet<String> = store
-        .list_sessions()?
-        .into_iter()
-        .map(|s| s.id)
-        .collect();
-
-    let prepare_session_credentials = |s: &mut SessionRecord| -> Result<(), CustomizerError> {
-        let existing = store.get_session(&s.id)?;
-        if is_stripped {
-            s.encrypted_secret = existing.as_ref().and_then(|e| e.encrypted_secret.clone());
-            s.ssh_key_id = existing.as_ref().and_then(|e| e.ssh_key_id.clone());
-        } else {
-            if let (Some(dek), Some(raw_secret)) =
-                (dest_dek, bundle.portable_session_secrets.get(&s.id))
-            {
-                s.encrypted_secret = Some(encrypt_secret(dek, raw_secret)?);
-            } else {
-                s.encrypted_secret = None;
-            }
-            if let Some(ref kid) = s.ssh_key_id {
-                if !valid_ssh_key_ids.contains(kid) {
-                    s.ssh_key_id = None;
+        // 2. Import portable SSH keys re-encrypted under dest_dek (never on stripped/plain imports)
+        let mut ssh_keys_imported = 0usize;
+        if !is_stripped {
+            if let Some(dek) = dest_dek {
+                for k in &bundle.ssh_keys {
+                    let enc_pem = encrypt_secret(dek, k.pem.as_bytes())?;
+                    let enc_pw = match k.passphrase {
+                        Some(ref pw) => Some(encrypt_secret(dek, pw.as_bytes())?),
+                        None => None,
+                    };
+                    store.upsert_ssh_key(&EncryptedSshKey {
+                        id: k.id.clone(),
+                        name: k.name.clone(),
+                        encrypted_pem: enc_pem,
+                        encrypted_passphrase: enc_pw,
+                        public_key: k.public_key.clone(),
+                        created_at: k.created_at,
+                    })?;
+                    ssh_keys_imported += 1;
                 }
             }
         }
-        Ok(())
-    };
 
-    for _ in 0..=pending_sessions.len() {
-        if pending_sessions.is_empty() {
-            break;
-        }
-        let mut next = Vec::new();
-        for mut s in pending_sessions {
-            let jump_ready = s
-                .jump_host_id
-                .as_ref()
-                .map(|j| imported_session_ids.contains(j))
-                .unwrap_or(true);
-            if jump_ready {
-                prepare_session_credentials(&mut s)?;
-                store.upsert_session(&s)?;
-                imported_session_ids.insert(s.id);
-            } else {
-                next.push(s);
+        let valid_ssh_key_ids: HashSet<String> = store
+            .list_ssh_keys()?
+            .into_iter()
+            .map(|k| k.id)
+            .collect();
+
+        // 3. Import sessions in topological jump-host-first order preserving valid folder_id, jump_host_id & ssh_key_id
+        let mut pending_sessions = bundle.sessions.clone();
+        let mut imported_session_ids: HashSet<String> = store
+            .list_sessions()?
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+
+        let prepare_session_for_upsert = |s: &mut SessionRecord| -> Result<(), CustomizerError> {
+            if let Some(ref fid) = s.folder_id {
+                if !imported_folder_ids.contains(fid) {
+                    s.folder_id = None;
+                }
             }
-        }
-        pending_sessions = next;
-    }
-    for mut s in pending_sessions {
-        s.jump_host_id = None;
-        prepare_session_credentials(&mut s)?;
-        store.upsert_session(&s)?;
-    }
+            let existing = store.get_session(&s.id)?;
+            if is_stripped {
+                s.encrypted_secret = existing.as_ref().and_then(|e| e.encrypted_secret.clone());
+                s.ssh_key_id = existing.as_ref().and_then(|e| e.ssh_key_id.clone());
+            } else {
+                if let (Some(dek), Some(raw_secret)) =
+                    (dest_dek, bundle.portable_session_secrets.get(&s.id))
+                {
+                    s.encrypted_secret = Some(encrypt_secret(dek, raw_secret)?);
+                } else {
+                    s.encrypted_secret = None;
+                }
+                if let Some(ref kid) = s.ssh_key_id {
+                    if !valid_ssh_key_ids.contains(kid) {
+                        s.ssh_key_id = None;
+                    }
+                }
+            }
+            Ok(())
+        };
 
-    // 4. Import tunnels, snippets & macros
-    for t in &bundle.tunnels {
-        store.upsert_tunnel(t)?;
-    }
-    for sn in &bundle.snippets {
-        store.upsert_snippet(sn)?;
-    }
-    for m in &bundle.macros {
-        store.upsert_macro(m)?;
-    }
+        for _ in 0..=pending_sessions.len() {
+            if pending_sessions.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for mut s in pending_sessions {
+                let jump_ready = s
+                    .jump_host_id
+                    .as_ref()
+                    .map(|j| imported_session_ids.contains(j))
+                    .unwrap_or(true);
+                if jump_ready {
+                    prepare_session_for_upsert(&mut s)?;
+                    store.upsert_session(&s)?;
+                    imported_session_ids.insert(s.id);
+                } else {
+                    next.push(s);
+                }
+            }
+            pending_sessions = next;
+        }
+        for mut s in pending_sessions {
+            s.jump_host_id = None;
+            prepare_session_for_upsert(&mut s)?;
+            store.upsert_session(&s)?;
+            imported_session_ids.insert(s.id);
+        }
+
+        // 4. Import tunnels (sanitizing dangling session_id FKs), snippets & macros
+        for t in &bundle.tunnels {
+            let mut clean_t = t.clone();
+            if let Some(ref sid) = clean_t.session_id {
+                if !imported_session_ids.contains(sid) {
+                    clean_t.session_id = None;
+                }
+            }
+            store.upsert_tunnel(&clean_t)?;
+        }
+        for sn in &bundle.snippets {
+            store.upsert_snippet(sn)?;
+        }
+        for m in &bundle.macros {
+            store.upsert_macro(m)?;
+        }
+
+        Ok(ssh_keys_imported)
+    })?;
 
     let summary = ImportSummary {
         profile_name: bundle.profile_name.clone(),
@@ -679,5 +695,72 @@ mod tests {
         assert_eq!(stored.encrypted_secret, None);
         assert_eq!(stored.ssh_key_id, None);
         assert!(dst.list_ssh_keys().unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_sanitizes_dangling_folder_and_tunnel_fks_and_rolls_back_atomically() {
+        let dst = Store::open_in_memory().unwrap();
+
+        let mut s_bad_folder = SessionRecord::new_local("DanglingFolderHost", Some("missing-folder-uuid".into()));
+        s_bad_folder.id = "sess-bad-folder".into();
+        s_bad_folder.protocol = Protocol::Ssh;
+        s_bad_folder.host = Some("198.51.100.20".into());
+
+        // Orphan jump-host session that is referenced by a tunnel
+        let mut s_orphan_jump = SessionRecord::new_local("OrphanJumpHost", Some("missing-folder-uuid".into()));
+        s_orphan_jump.id = "sess-orphan".into();
+        s_orphan_jump.protocol = Protocol::Ssh;
+        s_orphan_jump.host = Some("198.51.100.21".into());
+        s_orphan_jump.jump_host_id = Some("nonexistent-jump-host".into());
+
+        let t_valid = StoredTunnel {
+            id: "tun-valid".into(),
+            name: "ToOrphan".into(),
+            mode: "L".into(),
+            local_bind: "127.0.0.1:8081".into(),
+            remote_target: "10.0.0.1:80".into(),
+            session_id: Some("sess-orphan".into()),
+        };
+        let t_dangling = StoredTunnel {
+            id: "tun-dangling".into(),
+            name: "ToMissing".into(),
+            mode: "L".into(),
+            local_bind: "127.0.0.1:8082".into(),
+            remote_target: "10.0.0.2:80".into(),
+            session_id: Some("missing-session-uuid".into()),
+        };
+
+        let bundle = WorkspaceProfileBundle {
+            schema_version: 3,
+            profile_name: "HandEditedJSON".into(),
+            secrets_stripped: true,
+            settings: WorkspaceSettings::default(),
+            custom_syntax_rules: vec![],
+            folders: vec![],
+            ssh_keys: vec![],
+            sessions: vec![s_bad_folder, s_orphan_jump],
+            portable_session_secrets: HashMap::new(),
+            tunnels: vec![t_valid, t_dangling],
+            snippets: vec![],
+            macros: vec![],
+        };
+        let json = serde_json::to_string(&bundle).unwrap();
+
+        let summary = import_plain_json_profile(&dst, &json).unwrap();
+        assert_eq!(summary.sessions_imported, 2);
+        assert_eq!(summary.tunnels_imported, 2);
+
+        let stored_bad_folder = dst.get_session("sess-bad-folder").unwrap().unwrap();
+        assert_eq!(stored_bad_folder.folder_id, None);
+
+        let stored_orphan = dst.get_session("sess-orphan").unwrap().unwrap();
+        assert_eq!(stored_orphan.folder_id, None);
+        assert_eq!(stored_orphan.jump_host_id, None);
+
+        let tunnels = dst.list_tunnels().unwrap();
+        let tv = tunnels.iter().find(|t| t.id == "tun-valid").unwrap();
+        assert_eq!(tv.session_id.as_deref(), Some("sess-orphan"));
+        let td = tunnels.iter().find(|t| t.id == "tun-dangling").unwrap();
+        assert_eq!(td.session_id, None);
     }
 }

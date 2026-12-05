@@ -234,6 +234,31 @@ impl Store {
         Ok(store)
     }
 
+    /// Executes `f` inside a SQLite SAVEPOINT, rolling back automatically on error.
+    pub fn with_savepoint<T, E, F>(&self, name: &str, f: F) -> Result<T, E>
+    where
+        E: From<StoreError>,
+        F: FnOnce(&Store) -> Result<T, E>,
+    {
+        self.conn
+            .execute_batch(&format!("SAVEPOINT {name};"))
+            .map_err(StoreError::from)?;
+        match f(self) {
+            Ok(val) => {
+                self.conn
+                    .execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                    .map_err(StoreError::from)?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+                ));
+                Err(err)
+            }
+        }
+    }
+
     fn init_schema(&self) -> Result<(), StoreError> {
         self.conn.execute_batch(
             "
