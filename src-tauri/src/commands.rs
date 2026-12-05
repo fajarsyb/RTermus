@@ -23,8 +23,8 @@ use rustterm_core::customizer::{
     import_plain_json_profile, ImportSummary, WorkspaceSettings,
 };
 use rustterm_core::daemons::{
-    start_ftp_server_with_root, start_http_server, start_syslog_receiver, start_tftp_server,
-    DaemonLogEvent, RunningDaemon,
+    generate_ephemeral_ftp_password, start_ftp_server_with_root, start_http_server,
+    start_syslog_receiver, start_tftp_server, DaemonLogEvent, RunningDaemon,
 };
 use rustterm_core::ftp::{FtpClient, FtpConnectParams, FtpError};
 use rustterm_core::highlighter::highlight_line;
@@ -2961,6 +2961,26 @@ pub fn cancel_macro_run(state: State<'_, AppState>, run_id: String) -> Result<bo
 // 6. Phase 4: Daemons, KeyGen, Subnet/Scanner, Diff, X11, Packages & Customizer
 // =========================================================================
 
+#[derive(Clone, Serialize)]
+pub struct DaemonStartDto {
+    pub bind_addr: String,
+    pub username: Option<String>,
+    pub one_time_password: Option<String>,
+}
+
+impl std::fmt::Debug for DaemonStartDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonStartDto")
+            .field("bind_addr", &self.bind_addr)
+            .field("username", &self.username)
+            .field(
+                "one_time_password",
+                &self.one_time_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 #[tauri::command]
 pub async fn start_daemon(
     app: AppHandle,
@@ -2968,7 +2988,9 @@ pub async fn start_daemon(
     kind: String,
     bind: String,
     root_dir: Option<String>,
-) -> Result<String, String> {
+    username: Option<String>,
+    mut password: Option<String>,
+) -> Result<DaemonStartDto, String> {
     let key = kind.to_lowercase();
     // Stop any previous daemon of this kind before rebinding to prevent AddrInUse (I4)
     state
@@ -2977,7 +2999,7 @@ pub async fn start_daemon(
         .map_err(|e| e.to_string())?
         .remove(&key);
 
-    let (log_tx, mut log_rx) = mpsc::unbounded_channel::<DaemonLogEvent>();
+    let (log_tx, mut log_rx) = mpsc::channel::<DaemonLogEvent>(256);
     let app_logs = app.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = log_rx.recv().await {
@@ -2990,6 +3012,9 @@ pub async fn start_daemon(
         .unwrap_or_else(|| state.data_dir.join("daemon-root"));
     let _ = std::fs::create_dir_all(&root);
 
+    let mut ftp_user_out: Option<String> = None;
+    let mut ftp_pass_out: Option<String> = None;
+
     let daemon = match key.as_str() {
         "tftp" => start_tftp_server(&bind, root, log_tx)
             .await
@@ -3000,11 +3025,31 @@ pub async fn start_daemon(
         "syslog" => start_syslog_receiver(&bind, log_tx)
             .await
             .map_err(|e| e.to_string())?,
-        "ftp" => start_ftp_server_with_root(&bind, root, "rustterm".into(), "rustterm".into(), log_tx)
-            .await
-            .map_err(|e| e.to_string())?,
-        other => return Err(format!("Unsupported daemon kind: {other}")),
+        "ftp" => {
+            let ftp_user = username
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| "rtermus".to_string());
+            let ftp_pass = password
+                .take()
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(generate_ephemeral_ftp_password);
+            ftp_user_out = Some(ftp_user.clone());
+            ftp_pass_out = Some(ftp_pass.clone());
+            start_ftp_server_with_root(&bind, root, ftp_user, ftp_pass, log_tx)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        other => {
+            if let Some(ref mut pw) = password {
+                pw.zeroize();
+            }
+            return Err(format!("Unsupported daemon kind: {other}"));
+        }
     };
+    if let Some(ref mut pw) = password {
+        pw.zeroize();
+    }
 
     let bound = daemon.bind_addr.to_string();
     state
@@ -3012,7 +3057,11 @@ pub async fn start_daemon(
         .lock()
         .map_err(|e| e.to_string())?
         .insert(key, daemon);
-    Ok(bound)
+    Ok(DaemonStartDto {
+        bind_addr: bound,
+        username: ftp_user_out,
+        one_time_password: ftp_pass_out,
+    })
 }
 
 #[tauri::command]

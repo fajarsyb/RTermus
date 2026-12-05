@@ -253,7 +253,7 @@ async fn main() {
         .starts_with("230"));
 
     // Verify all 4 daemons bind cleanly on ephemeral loopback ports and stop cleanly
-    let (ltx, _lrx) = mpsc::unbounded_channel();
+    let (ltx, _lrx) = mpsc::channel(64);
     let d_tftp = start_tftp_server("127.0.0.1:0", droot.path().to_path_buf(), ltx.clone())
         .await
         .expect("bind tftp");
@@ -475,7 +475,7 @@ async fn main() {
 
         // 9a. Live Built-in FTP Daemon <-> RustTerm FTP Client over real TCP 127.0.0.1
         let ftp_root = tempfile::tempdir().unwrap();
-        let (fltx, _flrx) = mpsc::unbounded_channel();
+        let (fltx, _flrx) = mpsc::channel(64);
         let ftp_srv = start_ftp_server_with_root(
             "127.0.0.1:0",
             ftp_root.path().to_path_buf(),
@@ -688,7 +688,7 @@ async fn main() {
         pass("LIVE TCP: Telnet RFC 854 & RSH RFC 1282 Real Socket Clients");
 
         // 9f. Live HTTP Daemon, Syslog UDP Receiver, & TCP Port Scanner
-        let (hltx, _hlrx) = mpsc::unbounded_channel();
+        let (hltx, _hlrx) = mpsc::channel(64);
         let http_srv = start_http_server("127.0.0.1:0", droot.path().to_path_buf(), hltx.clone())
             .await
             .expect("live http");
@@ -705,7 +705,7 @@ async fn main() {
         assert_eq!(scanned.len(), 1);
         assert!(scanned[0].open_ports.contains(&http_port));
 
-        let (sltx, mut slrx) = mpsc::unbounded_channel();
+        let (sltx, mut slrx) = mpsc::channel(64);
         let sys_srv = start_syslog_receiver("127.0.0.1:0", sltx).await.expect("live syslog");
         let cs = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         cs.send_to(b"<134>LiveSyslogOK", sys_srv.bind_addr).await.unwrap();
