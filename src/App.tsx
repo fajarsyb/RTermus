@@ -29,7 +29,7 @@ import {
 import { RemoteDesktopView } from "./components/RemoteDesktopView";
 import { SettingsModal, ToolsSuiteModal } from "./components/SettingsAndToolsModals";
 import { TerminalView } from "./components/TerminalView";
-import { isTauriRuntime, rusttermIpc, type SessionSummaryDto } from "./lib/ipc";
+import { isTauriRuntime, rusttermIpc, type AppSettingsDto, type SessionSummaryDto } from "./lib/ipc";
 import type {
   AuthType,
   ClipboardHistoryItem,
@@ -195,7 +195,7 @@ function mapSummaryToConfig(dto: SessionSummaryDto): SessionConfig {
     rdpResolution: str("rdpResolution"),
     rdpFullscreen: bool("rdpFullscreen"),
     vncViewOnly: bool("vncViewOnly"),
-    clipboardSync: bool("clipboardSync") ?? true,
+    clipboardSync: bool("clipboardSync") ?? false,
     xdmcpMode: proto === "xdmcp" ? xdmcpMode : undefined,
     xdmcpDisplay: str("xdmcpDisplay"),
     xdmcpResolution: str("xdmcpResolution"),
@@ -262,6 +262,13 @@ export function App() {
   const [editingSession, setEditingSession] = useState<SessionConfig | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState("terminal");
+  const [appSettings, setAppSettings] = useState<AppSettingsDto>({
+    strict_tofu: false,
+    vault_autolock_minutes: 15,
+    font_size: 13,
+    scrollback_lines: 10000,
+    copy_on_select: true,
+  });
   const [showToolsSuite, setShowToolsSuite] = useState(false);
   const [hostKeyQueue, setHostKeyQueue] = useState<Exclude<HostKeyModalState, null>[]>([]);
   const [editingFile, setEditingFile] = useState<{
@@ -409,6 +416,14 @@ export function App() {
       })
       .catch(() => {});
 
+    rusttermIpc
+      .getAppSettings()
+      .then((s) => {
+        if (cancelled) return;
+        setAppSettings(s);
+      })
+      .catch(() => {});
+
     // Open one real local shell PTY tab on startup
     const bootSession: SessionConfig = {
       id: "local-boot",
@@ -430,6 +445,18 @@ export function App() {
         if (cancelled) return;
         setVaultUnlocked(false);
         setVaultModalDismissed(false);
+        setClipboardHistory([]);
+        setEditingSession((prev) => (prev ? { ...prev, password: undefined } : null));
+        setSessions((prev) =>
+          prev.map((s) => (s.password ? { ...s, password: undefined } : s))
+        );
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.sessionConfig?.password
+              ? { ...t, sessionConfig: { ...t.sessionConfig, password: undefined } }
+              : t
+          )
+        );
         showToast("Vault auto-locked · active sessions continue in background");
       })
       .then((u) => (cancelled ? u() : cleanups.push(u)))
@@ -442,6 +469,7 @@ export function App() {
           ...prev,
           {
             kind: "tofu",
+            challengeId: ev.challenge_id,
             tabId: ev.tab_id,
             hostPort: ev.host_port,
             keyType: ev.key_type,
@@ -546,7 +574,8 @@ export function App() {
   const executeMacroRun = async (
     macro: MacroDefinition,
     targetTabIds: string[],
-    vars: Record<string, string>
+    vars: Record<string, string>,
+    perTabBuiltins = false
   ) => {
     if (!native) {
       showToast("Native Tauri runtime required to run macros");
@@ -559,12 +588,38 @@ export function App() {
     const runId = `mrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setActiveMacroRun({ runId, macroId: macro.id, progressByTab: {} });
     try {
-      const results = await rusttermIpc.runMacroOnTabs({
-        runId,
-        macroId: macro.id,
-        tabIds: targetTabIds,
-        vars,
-      });
+      let results;
+      if (perTabBuiltins && targetTabIds.length > 1) {
+        const perTabRuns = await Promise.all(
+          targetTabIds.map((tid) => {
+            const targetTab = tabs.find((t) => t.id === tid);
+            const tabVars: Record<string, string> = { ...vars };
+            if (!tabVars.HOST && targetTab?.sessionConfig?.host) {
+              tabVars.HOST = targetTab.sessionConfig.host;
+            }
+            if (!tabVars.HOSTNAME && targetTab?.sessionConfig?.name) {
+              tabVars.HOSTNAME = targetTab.sessionConfig.name;
+            }
+            if (!tabVars.USER && targetTab?.sessionConfig?.username) {
+              tabVars.USER = targetTab.sessionConfig.username;
+            }
+            return rusttermIpc.runMacroOnTabs({
+              runId,
+              macroId: macro.id,
+              tabIds: [tid],
+              vars: tabVars,
+            });
+          })
+        );
+        results = perTabRuns.flat();
+      } else {
+        results = await rusttermIpc.runMacroOnTabs({
+          runId,
+          macroId: macro.id,
+          tabIds: targetTabIds,
+          vars,
+        });
+      }
       setMultiExecStatus((prev) => {
         const next = { ...prev };
         for (const r of results) {
@@ -607,16 +662,30 @@ export function App() {
     }
     const varNames = extractMacroVariables(macro);
     if (varNames.length > 0) {
+      const BUILTIN_VARS = new Set(["HOST", "HOSTNAME", "USER"]);
+      const customVars = varNames.filter((v) => !BUILTIN_VARS.has(v));
+      if (eligible.length > 1 && customVars.length === 0) {
+        // Multi-tab macro referencing only built-in host variables: resolve per tab automatically
+        void executeMacroRun(macro, eligible, {}, true);
+        return;
+      }
       const primary = tabs.find((t) => t.id === eligible[0]) ?? activeTab;
       const defaults: Record<string, string> = { ...lastMacroVars };
-      if (!defaults.HOST && primary?.sessionConfig?.host) {
-        defaults.HOST = primary.sessionConfig.host;
-      }
-      if (!defaults.HOSTNAME && primary?.sessionConfig?.name) {
-        defaults.HOSTNAME = primary.sessionConfig.name;
-      }
-      if (!defaults.USER && primary?.sessionConfig?.username) {
-        defaults.USER = primary.sessionConfig.username;
+      if (eligible.length > 1) {
+        // Leave built-in host variables blank by default in MultiExec so empty values resolve per tab
+        delete defaults.HOST;
+        delete defaults.HOSTNAME;
+        delete defaults.USER;
+      } else {
+        if (!defaults.HOST && primary?.sessionConfig?.host) {
+          defaults.HOST = primary.sessionConfig.host;
+        }
+        if (!defaults.HOSTNAME && primary?.sessionConfig?.name) {
+          defaults.HOSTNAME = primary.sessionConfig.name;
+        }
+        if (!defaults.USER && primary?.sessionConfig?.username) {
+          defaults.USER = primary.sessionConfig.username;
+        }
       }
       setMacroVarPrompt({ macro, targetTabIds: eligible, defaults });
       return;
@@ -755,7 +824,10 @@ export function App() {
       macroVarPrompt !== null ||
       showSettings ||
       showNewSession ||
-      showToolsSuite,
+      showToolsSuite ||
+      hostKeyModal !== null ||
+      editingFile !== null ||
+      (!vaultUnlocked && !vaultModalDismissed),
     activeMacroRun,
   };
 
@@ -764,10 +836,15 @@ export function App() {
       const ctx = hotkeyCtxRef.current;
       if (ctx.modalOpen || ctx.activeMacroRun || ctx.macros.length === 0) return;
 
+      // Never intercept shortcuts while interacting with an embedded remote desktop viewer
+      const activeProto = ctx.activeTab?.protocol;
+      if (activeProto === "rdp" || activeProto === "vnc" || activeProto === "xdmcp") return;
+
       const combo = normalizeKeyboardCombo(e);
       if (!combo) return;
 
       const target = e.target as HTMLElement | null;
+      if (target?.tagName === "CANVAS") return;
       const isXtermHelper = !!target?.classList?.contains("xterm-helper-textarea");
       const isEditable =
         !!target &&
@@ -857,13 +934,24 @@ export function App() {
           showToast(`RSH error: ${String(e)}`);
         });
     } else if (sess.protocol === "ssh" && sess.host) {
+      const transientPw = sess.password;
+      // Immediately scrub plaintext password from tab state once connect IPC is invoked
+      if (transientPw) {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tabId && t.sessionConfig?.password
+              ? { ...t, sessionConfig: { ...t.sessionConfig, password: undefined } }
+              : t
+          )
+        );
+      }
       rusttermIpc
         .openSshTab({
           tab_id: tabId,
           host: sess.host,
           port: sess.port ?? 22,
           username: sess.username ?? "root",
-          password: sess.password,
+          password: transientPw,
           private_key_path: sess.authType === "private_key" ? sess.keyPath : undefined,
           use_agent: sess.authType === "agent",
           saved_session_id: sess.id,
@@ -1442,25 +1530,44 @@ export function App() {
               try {
                 if (target.running) {
                   await rusttermIpc.stopDaemon(target.kind);
+                  setDaemons((prev) =>
+                    prev.map((d) =>
+                      d.id === id
+                        ? {
+                            ...d,
+                            running: false,
+                            ftpCredentials: null,
+                            logs: [...d.logs, "[stopped] Daemon stopped"],
+                          }
+                        : d
+                    )
+                  );
                 } else {
-                  await rusttermIpc.startDaemon(target.kind, `127.0.0.1:${target.port}`, target.rootDir);
+                  const started = await rusttermIpc.startDaemon(
+                    target.kind,
+                    `127.0.0.1:${target.port}`,
+                    target.rootDir
+                  );
+                  const ftpCredentials =
+                    started.username && started.one_time_password
+                      ? { username: started.username, password: started.one_time_password }
+                      : null;
+                  setDaemons((prev) =>
+                    prev.map((d) =>
+                      d.id === id
+                        ? {
+                            ...d,
+                            running: true,
+                            ftpCredentials,
+                            logs: [
+                              ...d.logs,
+                              `[started] Listening on ${started.bind_addr}`,
+                            ],
+                          }
+                        : d
+                    )
+                  );
                 }
-                setDaemons((prev) =>
-                  prev.map((d) =>
-                    d.id === id
-                      ? {
-                          ...d,
-                          running: !d.running,
-                          logs: [
-                            ...d.logs,
-                            !d.running
-                              ? `[started] Listening on 127.0.0.1:${d.port}`
-                              : "[stopped] Daemon stopped",
-                          ],
-                        }
-                      : d
-                  )
-                );
               } catch (err) {
                 showToast(`Daemon error: ${String(err)}`);
               }
@@ -1583,6 +1690,7 @@ export function App() {
                           ? { ...saved, password: paneTab.sessionConfig.password }
                           : saved;
                       })()}
+                      vaultUnlocked={vaultUnlocked}
                       clipboardHistory={clipboardHistory}
                       openRemoteCount={
                         tabs.filter((t) => t.protocol === "rdp" || t.protocol === "vnc").length
@@ -1604,6 +1712,9 @@ export function App() {
                       tab={paneTab}
                       multiExec={multiExec && multiExecLiveSync && multiExecTargetIds.has(paneTab.id)}
                       multiExecTargetIds={activeMultiExecTargets}
+                      fontSize={appSettings.font_size}
+                      scrollback={appSettings.scrollback_lines}
+                      copyOnSelect={appSettings.copy_on_select}
                       externalCommand={injectedByTab[paneTab.id] ?? null}
                       onReady={(tabId, cols, rows) => {
                         const pending = pendingBackendOpenRef.current.get(tabId);
@@ -1754,14 +1865,18 @@ export function App() {
         state={hostKeyModal}
         onTrust={() => {
           if (hostKeyModal?.kind === "tofu") {
-            rusttermIpc.respondHostKey(hostKeyModal.tabId, true).catch(() => {});
+            rusttermIpc
+              .respondHostKey(hostKeyModal.challengeId, hostKeyModal.tabId, true)
+              .catch(() => {});
             showToast(`Trusted ${hostKeyModal.hostPort} and saved to known_hosts`);
           }
           popHostKeyModal();
         }}
         onClose={() => {
           if (hostKeyModal?.kind === "tofu") {
-            rusttermIpc.respondHostKey(hostKeyModal.tabId, false).catch(() => {});
+            rusttermIpc
+              .respondHostKey(hostKeyModal.challengeId, hostKeyModal.tabId, false)
+              .catch(() => {});
           }
           popHostKeyModal();
         }}
@@ -1822,7 +1937,7 @@ export function App() {
             const { macro, targetTabIds } = macroVarPrompt;
             setLastMacroVars((prev) => ({ ...prev, ...vars }));
             setMacroVarPrompt(null);
-            executeMacroRun(macro, targetTabIds, vars);
+            executeMacroRun(macro, targetTabIds, vars, targetTabIds.length > 1);
           }}
         />
       )}
@@ -1833,6 +1948,8 @@ export function App() {
           loggingEnabled={loggingEnabled}
           initialSection={settingsInitialSection}
           vaultUnlocked={vaultUnlocked}
+          appSettings={appSettings}
+          onSettingsUpdated={setAppSettings}
           onToggleHighlight={() => setSyntaxHighlight((v) => !v)}
           onToggleLogging={() => setLoggingEnabled((v) => !v)}
           onWorkspaceImported={refreshWorkspaceFromStore}
@@ -1843,6 +1960,7 @@ export function App() {
 
       {showToolsSuite && (
         <ToolsSuiteModal
+          vaultUnlocked={vaultUnlocked}
           onClose={() => setShowToolsSuite(false)}
           onAddDiscoveredHost={async (ip, hostname) => {
             const added: SessionConfig = {

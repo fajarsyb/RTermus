@@ -43,6 +43,7 @@ import {
   type GeneratedKeyPairDto,
   type TransferProgressEvent,
 } from "../lib/ipc";
+import { isValidEntryName } from "../lib/validation";
 
 type RemoteFileProtocol = "sftp" | "ftp";
 
@@ -1139,8 +1140,8 @@ export function LeftSidebar({
       }
 
       const val = inlineValue.trim();
-      if (!val || val === "." || val === "..") {
-        onSftpAction("Enter a valid file or folder name.");
+      if (!isValidEntryName(val)) {
+        onSftpAction("Enter a valid file or folder name (no slashes, '..', or control chars).");
         return;
       }
 
@@ -2175,6 +2176,38 @@ export function LeftSidebar({
               <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
                 Root: {d.rootDir}
               </div>
+              {d.running && d.ftpCredentials && (
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 10,
+                    padding: "5px 7px",
+                    borderRadius: 4,
+                    background: "rgba(249, 115, 22, 0.1)",
+                    border: "1px solid rgba(249, 115, 22, 0.35)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                  }}
+                >
+                  <div style={{ color: "var(--text-secondary)" }}>
+                    User: <strong>{d.ftpCredentials.username}</strong>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    <span style={{ color: "var(--status-yellow)", wordBreak: "break-all" }}>
+                      Pass: {d.ftpCredentials.password}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: "2px 6px", fontSize: 9, flexShrink: 0 }}
+                      onClick={() => onCopyText("One-time FTP password", d.ftpCredentials!.password)}
+                    >
+                      <Copy size={9} /> Copy
+                    </button>
+                  </div>
+                </div>
+              )}
               <div
                 className="mono"
                 style={{

@@ -27,6 +27,7 @@ import {
   type TransferProgressEvent,
   type TransferResultDto,
 } from "../lib/ipc";
+import { hasCrlf, isValidEntryName } from "../lib/validation";
 import type {
   ConnectionStatus,
   LocalEntry,
@@ -78,7 +79,7 @@ type DeleteConfirmState =
       recursive: boolean;
     };
 
-const MAX_INLINE_UPLOAD_BYTES = 32 * 1024 * 1024;
+const MAX_INLINE_UPLOAD_BYTES = 16 * 1024 * 1024;
 const BASE64_CHUNK_BYTES = 8192;
 
 const CHMOD_GROUPS = [
@@ -833,8 +834,12 @@ export function FileBrowserView({
     for (const file of files) {
       if (file.size > MAX_INLINE_UPLOAD_BYTES) {
         errors.push(
-          `${file.name} (${formatBytes(file.size)}) exceeds the 32 MiB inline limit — use Dual-Pane streaming upload for larger files`
+          `${file.name} (${formatBytes(file.size)}) exceeds the 16 MiB inline limit — use Dual-Pane streaming upload for larger files`
         );
+        continue;
+      }
+      if (!isValidEntryName(file.name)) {
+        errors.push(`Rejected unsafe filename "${file.name}"`);
         continue;
       }
 
@@ -1095,6 +1100,10 @@ export function FileBrowserView({
   const runRawFtp = async (e: FormEvent) => {
     e.preventDefault();
     if (!rawCmd.trim() || protocol !== "ftp") return;
+    if (hasCrlf(rawCmd)) {
+      setRawOutput("Error: FTP command must not contain CR/LF control characters");
+      return;
+    }
     try {
       const res = await rusttermIpc.ftpRawCommand(tab.id, rawCmd.trim());
       setRawOutput(`${res.code} ${res.message}`);

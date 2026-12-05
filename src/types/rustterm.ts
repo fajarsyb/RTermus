@@ -168,6 +168,14 @@ export interface ImportSummary {
   included_secrets: boolean;
 }
 
+export interface AppSettings {
+  strict_tofu: boolean;
+  vault_autolock_minutes: number;
+  font_size: number;
+  scrollback_lines: number;
+  copy_on_select: boolean;
+}
+
 export interface LocalDaemon {
   id: string;
   kind: "tftp" | "http" | "syslog" | "ftp";
@@ -177,6 +185,7 @@ export interface LocalDaemon {
   rootDir: string;
   running: boolean;
   logs: string[];
+  ftpCredentials?: { username: string; password: string } | null;
 }
 
 export interface ClipboardHistoryItem {
@@ -190,6 +199,7 @@ export type HostKeyModalState =
   | null
   | {
       kind: "tofu";
+      challengeId: string;
       tabId: string;
       hostPort: string;
       keyType: string;

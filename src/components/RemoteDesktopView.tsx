@@ -44,6 +44,7 @@ import type {
 interface RemoteDesktopViewProps {
   tab: TerminalTab;
   session?: SessionConfig;
+  vaultUnlocked?: boolean;
   clipboardHistory: ClipboardHistoryItem[];
   openRemoteCount: number;
   onRecordClipboard: (source: string, text: string) => void;
@@ -112,6 +113,7 @@ function mapMouseButton(btn: number): "left" | "middle" | "right" {
 export function RemoteDesktopView({
   tab,
   session,
+  vaultUnlocked = false,
   clipboardHistory,
   openRemoteCount,
   onRecordClipboard,
@@ -134,7 +136,7 @@ export function RemoteDesktopView({
   const [password, setPassword] = useState(cfg?.password ?? "");
   const [showPassword, setShowPassword] = useState(false);
   const [resolution, setResolution] = useState(cfg?.rdpResolution ?? "dynamic");
-  const [autoSync, setAutoSync] = useState(cfg?.clipboardSync ?? true);
+  const [autoSync, setAutoSync] = useState(cfg?.clipboardSync ?? false);
   const [viewOnly, setViewOnly] = useState(cfg?.vncViewOnly ?? false);
 
   // Embedded viewer lifecycle state
@@ -200,13 +202,21 @@ export function RemoteDesktopView({
     autoSyncRef.current = autoSync;
   }, [autoSync]);
 
+  // Clear any transient plaintext password whenever the Vault locks
+  useEffect(() => {
+    if (!vaultUnlocked) {
+      setPassword("");
+      setShowPassword(false);
+    }
+  }, [vaultUnlocked]);
+
   // Sync login defaults when edited from Edit Session modal
   useEffect(() => {
     setUsername(cfg?.username ?? "");
     setDomain(cfg?.rdpDomain ?? "");
     if (cfg?.password) setPassword(cfg.password);
     setResolution(cfg?.rdpResolution ?? "dynamic");
-    setAutoSync(cfg?.clipboardSync ?? true);
+    setAutoSync(cfg?.clipboardSync ?? false);
     setViewOnly(cfg?.vncViewOnly ?? false);
   }, [
     cfg?.id,
@@ -398,6 +408,8 @@ export function RemoteDesktopView({
       rusttermIpc.onRemoteDisconnected((ev) => {
         if (cancelled || ev.tab_id !== tab.id) return;
         setPhase("login");
+        setPassword("");
+        setShowPassword(false);
         setActiveMenu(null);
         setStatusMessage("");
         onStatusChange(tab.id, "disconnected");
@@ -466,6 +478,9 @@ export function RemoteDesktopView({
           auto_sync_clipboard: autoSync,
         });
       }
+      // Scrub transient plaintext password from React state once dispatched to native backend
+      setPassword("");
+      setShowPassword(false);
     } catch (err) {
       setPhase("login");
       setStatusMessage("");
@@ -480,6 +495,8 @@ export function RemoteDesktopView({
       await rusttermIpc.remoteViewerDisconnect(tab.id).catch(() => {});
     }
     setPhase("login");
+    setPassword("");
+    setShowPassword(false);
     setStatusMessage("");
     onStatusChange(tab.id, "disconnected");
   };
@@ -1067,7 +1084,6 @@ export function RemoteDesktopView({
             onContextMenu={(e) => e.preventDefault()}
             onKeyDown={handleCanvasKeyDown}
             onKeyUp={handleCanvasKeyUp}
-            onFocus={() => void syncLocalClipboardIfChanged()}
             onBlur={() => {
               if (phaseRef.current === "connected") {
                 rusttermIpc.remoteViewerReleaseModifiers(tab.id).catch(() => {});

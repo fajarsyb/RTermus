@@ -16,6 +16,7 @@ import {
 import {
   isTauriRuntime,
   rusttermIpc,
+  type AppSettingsDto,
   type DiffLineDto,
   type GeneratedKeyPairDto,
   type HostScanDto,
@@ -86,6 +87,8 @@ interface SettingsModalProps {
   loggingEnabled: boolean;
   initialSection?: string;
   vaultUnlocked?: boolean;
+  appSettings?: AppSettingsDto;
+  onSettingsUpdated?: (settings: AppSettingsDto) => void;
   onToggleHighlight: () => void;
   onToggleLogging: () => void;
   onWorkspaceImported?: () => Promise<void> | void;
@@ -98,6 +101,8 @@ export function SettingsModal({
   loggingEnabled,
   initialSection = "terminal",
   vaultUnlocked = false,
+  appSettings,
+  onSettingsUpdated,
   onToggleHighlight,
   onToggleLogging,
   onWorkspaceImported,
@@ -105,11 +110,11 @@ export function SettingsModal({
   onSaved,
 }: SettingsModalProps) {
   const [section, setSection] = useState(initialSection);
-  const [fontSize, setFontSize] = useState("13");
-  const [scrollback, setScrollback] = useState("10000");
-  const [vaultTimeout, setVaultTimeout] = useState("15");
-  const [copyOnSelect, setCopyOnSelect] = useState(true);
-  const [strictTofu, setStrictTofu] = useState(true);
+  const [fontSize, setFontSize] = useState(String(appSettings?.font_size ?? 13));
+  const [scrollback, setScrollback] = useState(String(appSettings?.scrollback_lines ?? 10000));
+  const [vaultTimeout, setVaultTimeout] = useState(String(appSettings?.vault_autolock_minutes ?? 15));
+  const [copyOnSelect, setCopyOnSelect] = useState(appSettings?.copy_on_select ?? true);
+  const [strictTofu, setStrictTofu] = useState(appSettings?.strict_tofu ?? false);
   const [x11Bridge, setX11Bridge] = useState(false);
   const [knownHosts, setKnownHosts] = useState<KnownHostDto[]>([]);
   const [newMasterPw, setNewMasterPw] = useState("");
@@ -137,6 +142,40 @@ export function SettingsModal({
   useEffect(() => {
     setSection(initialSection);
   }, [initialSection]);
+
+  // Scrub secret inputs whenever Vault locks
+  useEffect(() => {
+    if (!vaultUnlocked) {
+      setNewMasterPw("");
+      setBundlePass("");
+      setImportPass("");
+      setImportContent("");
+      setIncludeSecrets(false);
+    }
+  }, [vaultUnlocked]);
+
+  // Load persisted backend settings on mount
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    rusttermIpc
+      .getAppSettings()
+      .then((s) => {
+        setStrictTofu(s.strict_tofu);
+        setVaultTimeout(String(s.vault_autolock_minutes));
+        setFontSize(String(s.font_size));
+        setScrollback(String(s.scrollback_lines));
+        setCopyOnSelect(s.copy_on_select);
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleCloseClean = () => {
+    setNewMasterPw("");
+    setBundlePass("");
+    setImportPass("");
+    setImportContent("");
+    onClose();
+  };
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -208,7 +247,7 @@ export function SettingsModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={handleCloseClean}>
       <div
         className="modal-card"
         style={{ maxWidth: 840, padding: 0, overflow: "hidden" }}
@@ -226,7 +265,7 @@ export function SettingsModal({
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 15 }}>
             <Settings2 size={16} color="#f97316" /> RTermus Settings
           </span>
-          <button className="tab-close" onClick={onClose}>
+          <button className="tab-close" onClick={handleCloseClean}>
             <X size={16} />
           </button>
         </div>
@@ -334,9 +373,11 @@ export function SettingsModal({
                   }}
                 >
                   <div>
-                    <div style={{ fontSize: 12, fontWeight: 600 }}>Strict Host Key Verification (TOFU + MITM Block)</div>
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>
+                      Reject Unknown SSH Host Keys Automatically (Strict TOFU)
+                    </div>
                     <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
-                      Verify SHA-256 fingerprint on every hop and block changed keys automatically.
+                      Mismatched host keys (MITM) are always blocked. Enable this to also reject unrecognized new hosts without prompting.
                     </div>
                   </div>
                   <input
@@ -528,7 +569,7 @@ export function SettingsModal({
                     <>
                       <div className="form-field">
                         <label className="form-label" htmlFor="export-passphrase">
-                          Encryption Passphrase
+                          Encryption Passphrase (min 12 characters)
                         </label>
                         <input
                           id="export-passphrase"
@@ -585,8 +626,8 @@ export function SettingsModal({
                       onClick={async () => {
                         setExportError(null);
                         setExportResult(null);
-                        if (exportFormat === "enc" && !bundlePass) {
-                          setExportError("Enter an encryption passphrase for .rustterm.enc export.");
+                        if (exportFormat === "enc" && bundlePass.length < 12) {
+                          setExportError("Encryption passphrase must be at least 12 characters for .rustterm.enc export.");
                           return;
                         }
                         if (!isTauriRuntime()) {
@@ -604,6 +645,7 @@ export function SettingsModal({
                             destinationDir: exportDir.trim() || undefined,
                           });
                           setExportResult(res);
+                          setBundlePass("");
                           onSaved(`Exported ${res.sessions_count} sessions to ${res.file_path}`);
                         } catch (e) {
                           setExportError(String(e));
@@ -622,8 +664,8 @@ export function SettingsModal({
                         disabled={exportBusy}
                         onClick={async () => {
                           setExportError(null);
-                          if (!bundlePass) {
-                            setExportError("Enter an encryption passphrase first.");
+                          if (bundlePass.length < 12) {
+                            setExportError("Encryption passphrase must be at least 12 characters.");
                             return;
                           }
                           setExportBusy(true);
@@ -635,6 +677,7 @@ export function SettingsModal({
                               strip
                             );
                             await navigator.clipboard?.writeText(b64).catch(() => {});
+                            setBundlePass("");
                             onSaved(`Copied encrypted Base64 bundle (${b64.length} chars) to clipboard`);
                           } catch (e) {
                             setExportError(String(e));
@@ -799,6 +842,9 @@ export function SettingsModal({
                         });
                         setImportSummary(summary);
                         setImportPass("");
+                        setImportContent("");
+                        setImportFileName(null);
+                        setImportFileBytes(0);
                         await onWorkspaceImported?.();
                         onSaved(
                           `Imported "${summary.profile_name}": ${summary.sessions_imported} sessions, ${summary.macros_imported} macros`
@@ -833,19 +879,32 @@ export function SettingsModal({
             )}
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: "auto" }}>
-              <button className="btn btn-secondary" onClick={onClose}>
+              <button className="btn btn-secondary" onClick={handleCloseClean}>
                 Cancel
               </button>
               <button
                 className="btn btn-primary"
-                onClick={() => {
+                onClick={async () => {
+                  const nextSettings: AppSettingsDto = {
+                    strict_tofu: strictTofu,
+                    vault_autolock_minutes: Math.max(0, Math.min(1440, Number(vaultTimeout) || 15)),
+                    font_size: Math.max(9, Math.min(28, Number(fontSize) || 13)),
+                    scrollback_lines: Math.max(500, Math.min(100000, Number(scrollback) || 10000)),
+                    copy_on_select: copyOnSelect,
+                  };
                   if (isTauriRuntime()) {
-                    rusttermIpc
-                      .setVaultTimeoutMinutes(Number(vaultTimeout) || 15)
-                      .catch(() => {});
+                    try {
+                      const saved = await rusttermIpc.saveAppSettings(nextSettings);
+                      onSettingsUpdated?.(saved);
+                    } catch (err) {
+                      onSaved(`Failed to save settings: ${String(err)}`);
+                      return;
+                    }
+                  } else {
+                    onSettingsUpdated?.(nextSettings);
                   }
                   onSaved("Settings saved and applied");
-                  onClose();
+                  handleCloseClean();
                 }}
               >
                 Save Settings
@@ -860,12 +919,14 @@ export function SettingsModal({
 
 /* --- TOOLS SUITE MODAL (100% Live Backend Powered — Zero Dummy Data) --- */
 interface ToolsSuiteModalProps {
+  vaultUnlocked?: boolean;
   onClose: () => void;
   onAddDiscoveredHost: (ip: string, hostname: string) => void;
   onNotify: (msg: string) => void;
 }
 
 export function ToolsSuiteModal({
+  vaultUnlocked = true,
   onClose,
   onAddDiscoveredHost,
   onNotify,
@@ -892,6 +953,19 @@ export function ToolsSuiteModal({
       rusttermIpc.listPackages().then(setPackages).catch(() => {});
     }
   }, [tab]);
+
+  useEffect(() => {
+    if (!vaultUnlocked) {
+      setKeyPassphrase("");
+      setGeneratedKey(null);
+    }
+  }, [vaultUnlocked]);
+
+  const handleCloseTools = () => {
+    setKeyPassphrase("");
+    setGeneratedKey(null);
+    onClose();
+  };
 
   const handleRunScan = async () => {
     if (!scanCidr.trim()) {
@@ -922,6 +996,7 @@ export function ToolsSuiteModal({
         keyPassphrase || undefined
       );
       setGeneratedKey(kp);
+      setKeyPassphrase("");
       onNotify(`Generated ${keyAlgo.toUpperCase()} SSH keypair`);
     } catch (e) {
       onNotify(`KeyGen error: ${String(e)}`);
@@ -938,7 +1013,7 @@ export function ToolsSuiteModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={handleCloseTools}>
       <div
         className="modal-card"
         style={{ maxWidth: 880, padding: 0, overflow: "hidden" }}
@@ -975,7 +1050,7 @@ export function ToolsSuiteModal({
                 <Icon size={12} /> {label}
               </button>
             ))}
-            <button className="tab-close" onClick={onClose} style={{ marginLeft: 6 }}>
+            <button className="tab-close" onClick={handleCloseTools} style={{ marginLeft: 6 }}>
               <X size={16} />
             </button>
           </div>
@@ -1160,8 +1235,19 @@ export function ToolsSuiteModal({
                       className="btn btn-secondary"
                       style={{ padding: "4px 10px", fontSize: 11 }}
                       onClick={() => {
-                        navigator.clipboard?.writeText(generatedKey.private_key_pem).catch(() => {});
-                        onNotify("Private key PEM copied");
+                        const pem = generatedKey.private_key_pem;
+                        navigator.clipboard?.writeText(pem).catch(() => {});
+                        onNotify("Private key PEM copied (auto-clears clipboard in 30s)");
+                        window.setTimeout(() => {
+                          navigator.clipboard
+                            ?.readText()
+                            .then((cur) => {
+                              if (cur === pem) {
+                                return navigator.clipboard.writeText("");
+                              }
+                            })
+                            .catch(() => {});
+                        }, 30_000);
                       }}
                     >
                       <Copy size={11} /> Copy Private PEM

@@ -37,11 +37,26 @@ export interface TerminalClosedEvent {
 }
 
 export interface HostKeyPromptEvent {
+  challenge_id: string;
   tab_id: string;
   jump_chain_hash: string;
   host_port: string;
   key_type: string;
   fingerprint: string;
+}
+
+export interface AppSettingsDto {
+  strict_tofu: boolean;
+  vault_autolock_minutes: number;
+  font_size: number;
+  scrollback_lines: number;
+  copy_on_select: boolean;
+}
+
+export interface DaemonStartDto {
+  bind_addr: string;
+  username: string | null;
+  one_time_password: string | null;
 }
 
 export interface HostKeyMismatchEvent {
@@ -288,6 +303,9 @@ export const rusttermIpc = {
     invoke<boolean>("vault_rotate_password", { newPassword }),
   setVaultTimeoutMinutes: (minutes: number) =>
     invoke<number>("set_vault_timeout_minutes", { minutes }),
+  getAppSettings: () => invoke<AppSettingsDto>("get_app_settings"),
+  saveAppSettings: (settings: AppSettingsDto) =>
+    invoke<AppSettingsDto>("save_app_settings", { settings }),
 
   // Folders, Sessions & Known Hosts
   listFolders: () => invoke<FolderDto[]>("list_folders"),
@@ -385,8 +403,8 @@ export const rusttermIpc = {
     syntax_highlight?: boolean;
     logging_enabled?: boolean;
   }) => invoke<string>("open_rsh_tab", { input }),
-  respondHostKey: (tabId: string, trust: boolean) =>
-    invoke<boolean>("respond_host_key", { tabId, trust }),
+  respondHostKey: (challengeId: string, tabId: string, trust: boolean) =>
+    invoke<boolean>("respond_host_key", { challengeId, tabId, trust }),
   listSerialPorts: () => invoke<SerialPortInfoDto[]>("list_serial_ports"),
   openSerialTab: (opts: {
     tabId?: string;
@@ -556,8 +574,20 @@ export const rusttermIpc = {
   cancelMacroRun: (runId: string) => invoke<boolean>("cancel_macro_run", { runId }),
 
   // Daemons, Tools, Packages & Customizer
-  startDaemon: (kind: string, bind: string, rootDir?: string) =>
-    invoke<string>("start_daemon", { kind, bind, rootDir }),
+  startDaemon: (
+    kind: string,
+    bind: string,
+    rootDir?: string,
+    username?: string,
+    password?: string
+  ) =>
+    invoke<DaemonStartDto>("start_daemon", {
+      kind,
+      bind,
+      rootDir,
+      username: username ?? null,
+      password: password ?? null,
+    }),
   stopDaemon: (kind: string) => invoke<boolean>("stop_daemon", { kind }),
   generateSshKey: (
     algorithm: "ed25519" | "rsa2048" | "rsa4096",
@@ -734,3 +764,65 @@ export const rusttermIpc = {
   ): Promise<UnlistenFn> =>
     listen<TransferProgressEvent>("transfer:progress", (e) => cb(e.payload)),
 };
+
+/**
+ * Singleton event multiplexers for `terminal:output` and `terminal:closed` so N open terminal tabs
+ * share ONE Tauri IPC listener and dispatch in O(1) by `tab_id` instead of O(N) fan-out.
+ */
+function createTabEventMultiplexer<T extends { tab_id: string }>(eventName: string) {
+  const listeners = new Map<string, Set<(payload: T) => void>>();
+  let unlistenPromise: Promise<UnlistenFn> | null = null;
+  let activeUnlisten: UnlistenFn | null = null;
+  let generation = 0;
+
+  const ensureListening = (): Promise<void> => {
+    if (unlistenPromise) return unlistenPromise.then(() => undefined);
+    const myGen = ++generation;
+    unlistenPromise = listen<T>(eventName, (ev) => {
+      const subs = listeners.get(ev.payload.tab_id);
+      if (!subs) return;
+      for (const cb of subs) cb(ev.payload);
+    }).then((unlisten) => {
+      if (myGen !== generation || listeners.size === 0) {
+        unlisten();
+      } else {
+        activeUnlisten = unlisten;
+      }
+      return unlisten;
+    });
+    return unlistenPromise.then(() => undefined);
+  };
+
+  return {
+    subscribe: async (tabId: string, cb: (payload: T) => void): Promise<() => void> => {
+      let bucket = listeners.get(tabId);
+      if (!bucket) {
+        bucket = new Set();
+        listeners.set(tabId, bucket);
+      }
+      bucket.add(cb);
+      await ensureListening();
+      return () => {
+        const cur = listeners.get(tabId);
+        if (cur) {
+          cur.delete(cb);
+          if (cur.size === 0) listeners.delete(tabId);
+        }
+        if (listeners.size === 0) {
+          generation += 1;
+          if (activeUnlisten) {
+            activeUnlisten();
+            activeUnlisten = null;
+          }
+          unlistenPromise = null;
+        }
+      };
+    },
+  };
+}
+
+const terminalOutputMux = createTabEventMultiplexer<TerminalOutputEvent>("terminal:output");
+const terminalClosedMux = createTabEventMultiplexer<TerminalClosedEvent>("terminal:closed");
+
+export const subscribeTerminalOutput = terminalOutputMux.subscribe;
+export const subscribeTerminalClosed = terminalClosedMux.subscribe;

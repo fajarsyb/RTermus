@@ -86,7 +86,7 @@ export function NewSessionModal({
   const [rdpResolution, setRdpResolution] = useState(editingSession?.rdpResolution ?? "dynamic");
   const [rdpFullscreen, setRdpFullscreen] = useState(editingSession?.rdpFullscreen ?? false);
   const [vncViewOnly, setVncViewOnly] = useState(editingSession?.vncViewOnly ?? false);
-  const [clipboardSync, setClipboardSync] = useState(editingSession?.clipboardSync ?? true);
+  const [clipboardSync, setClipboardSync] = useState(editingSession?.clipboardSync ?? false);
   const [xdmcpMode, setXdmcpMode] = useState<XdmcpMode>(editingSession?.xdmcpMode ?? "query");
   const [xdmcpDisplay, setXdmcpDisplay] = useState(editingSession?.xdmcpDisplay ?? ":1");
   const [xdmcpResolution, setXdmcpResolution] = useState(editingSession?.xdmcpResolution ?? "1280x800");

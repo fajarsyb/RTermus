@@ -3,13 +3,22 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { TerminalTab } from "../types/rustterm";
-import { isTauriRuntime, rusttermIpc } from "../lib/ipc";
+import {
+  isTauriRuntime,
+  rusttermIpc,
+  subscribeTerminalClosed,
+  subscribeTerminalOutput,
+} from "../lib/ipc";
+import { stripControlChars } from "../lib/validation";
 import { expandSnippetTokens } from "./MacroEditorModal";
 
 interface TerminalViewProps {
   tab: TerminalTab;
   multiExec?: boolean;
   multiExecTargetIds?: string[];
+  fontSize?: number;
+  scrollback?: number;
+  copyOnSelect?: boolean;
   externalCommand?: { seq: number; command: string } | null;
   onReady?: (tabId: string, cols: number, rows: number) => void;
   onCwdChange?: (tabId: string, newCwd: string) => void;
@@ -22,6 +31,9 @@ export function TerminalView({
   tab,
   multiExec = false,
   multiExecTargetIds = [],
+  fontSize = 13,
+  scrollback = 10000,
+  copyOnSelect = true,
   externalCommand,
   onReady,
   onCwdChange,
@@ -31,9 +43,12 @@ export function TerminalView({
 }: TerminalViewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
   const tabRef = useRef(tab);
   const multiExecRef = useRef(multiExec);
   const multiTargetsRef = useRef(multiExecTargetIds);
+  const copyOnSelectRef = useRef(copyOnSelect);
+  const onCwdChangeRef = useRef(onCwdChange);
   const onClosedRef = useRef(onClosed);
   const onRecordInputRef = useRef(onRecordInput);
   const onBroadcastResultRef = useRef(onBroadcastResult);
@@ -41,6 +56,8 @@ export function TerminalView({
   tabRef.current = tab;
   multiExecRef.current = multiExec;
   multiTargetsRef.current = multiExecTargetIds;
+  copyOnSelectRef.current = copyOnSelect;
+  onCwdChangeRef.current = onCwdChange;
   onClosedRef.current = onClosed;
   onRecordInputRef.current = onRecordInput;
   onBroadcastResultRef.current = onBroadcastResult;
@@ -57,7 +74,8 @@ export function TerminalView({
     const term = new Terminal({
       cursorBlink: true,
       fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
-      fontSize: 13,
+      fontSize,
+      scrollback,
       lineHeight: 1.38,
       theme: {
         background: "#0a0e14",
@@ -86,16 +104,24 @@ export function TerminalView({
       // ignore hidden pane fit
     }
     termRef.current = term;
+    fitRef.current = fit;
+
+    const disposeSelection = term.onSelectionChange(() => {
+      if (!copyOnSelectRef.current) return;
+      const sel = term.getSelection();
+      if (sel) {
+        navigator.clipboard?.writeText(sel).catch(() => {});
+      }
+    });
 
     if (native) {
-      rusttermIpc
-        .onTerminalOutput((ev) => {
-          if (cancelled || ev.tab_id !== tabRef.current.id) return;
-          term.write(ev.data);
-          if (ev.cwd && onCwdChange) {
-            onCwdChange(tabRef.current.id, ev.cwd);
-          }
-        })
+      subscribeTerminalOutput(tabRef.current.id, (ev) => {
+        if (cancelled) return;
+        term.write(ev.data);
+        if (ev.cwd && onCwdChangeRef.current) {
+          onCwdChangeRef.current(tabRef.current.id, ev.cwd);
+        }
+      })
         .then((fn) => {
           if (cancelled) {
             fn();
@@ -106,12 +132,12 @@ export function TerminalView({
         })
         .catch(() => {});
 
-      rusttermIpc
-        .onTerminalClosed((ev) => {
-          if (cancelled || ev.tab_id !== tabRef.current.id) return;
-          term.writeln(`\r\n\x1b[1;33m[Session closed: ${ev.reason}]\x1b[0m`);
-          onClosedRef.current?.(tabRef.current.id, ev.reason);
-        })
+      subscribeTerminalClosed(tabRef.current.id, (ev) => {
+        if (cancelled) return;
+        const safeReason = stripControlChars(ev.reason || "disconnected");
+        term.writeln(`\r\n\x1b[1;33m[Session closed: ${safeReason}]\x1b[0m`);
+        onClosedRef.current?.(tabRef.current.id, safeReason);
+      })
         .then((fn) => {
           if (cancelled) fn();
           else unlistenClosed = fn;
@@ -136,31 +162,56 @@ export function TerminalView({
       }
     });
 
+    let resizeTimer: number | null = null;
     const ro = new ResizeObserver(() => {
-      try {
-        if (el.offsetWidth > 0 && el.offsetHeight > 0) {
-          fit.fit();
-          if (native && term.cols > 1 && term.rows > 0) {
-            rusttermIpc.tabResize(tabRef.current.id, term.cols, term.rows).catch(() => {});
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        try {
+          if (el.offsetWidth > 0 && el.offsetHeight > 0) {
+            fit.fit();
+            if (native && term.cols > 1 && term.rows > 0) {
+              rusttermIpc.tabResize(tabRef.current.id, term.cols, term.rows).catch(() => {});
+            }
           }
+        } catch {
+          // ignore hidden container fit
         }
-      } catch {
-        // ignore hidden container fit
-      }
+      }, 60);
     });
     ro.observe(el);
 
     return () => {
       cancelled = true;
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       ro.disconnect();
+      disposeSelection.dispose();
       disposeData.dispose();
       if (unlistenOutput) unlistenOutput();
       if (unlistenClosed) unlistenClosed();
       term.dispose();
       termRef.current = null;
+      fitRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.id]);
+
+  // Apply live terminal appearance settings changes without re-creating the PTY session
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    if (term.options.fontSize !== fontSize) {
+      term.options.fontSize = fontSize;
+      try {
+        fitRef.current?.fit();
+      } catch {
+        // ignore hidden container fit
+      }
+    }
+    if (term.options.scrollback !== scrollback) {
+      term.options.scrollback = scrollback;
+    }
+  }, [fontSize, scrollback]);
 
   // Execute injected snippet/macro command
   useEffect(() => {
