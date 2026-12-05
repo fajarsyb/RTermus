@@ -267,3 +267,9 @@ SSH_HOST=<ip-server> SSH_PORT=22 SSH_USER=<user> SSH_PASS='<password>' \
   Itu adalah proteksi **TOFU** (*Trust On First Use*). Cocokkan fingerprint SHA-256 server lalu klik **Trust Certificate & Connect**; koneksi berikutnya ke host tersebut tidak akan meminta konfirmasi lagi kecuali sertifikat server berubah.
 - **Browser Preview (`npm run dev`) tidak bisa menjalankan SSH/RDP/Serial nyata:**
   `npm run dev` hanya menjalankan tampilan Vite di browser biasa. Untuk menjalankan koneksi SSH/SFTP/FTP/RDP/VNC/Serial/PTY asli, gunakan **`npm run desktop`** atau **`npm run desktop:release`**.
+
+---
+
+## 7. Lisensi
+
+Proyek ini dirilis di bawah **MIT License** — lihat [LICENSE](LICENSE) untuk detail lengkap.

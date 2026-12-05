@@ -358,7 +358,7 @@ fn validate_recursive_delete_path(path: &str) -> Result<(), SftpError> {
         ));
     }
     let segments: Vec<&str> = trimmed.split('/').filter(|seg| !seg.is_empty()).collect();
-    if segments.iter().any(|&seg| seg == "..") {
+    if segments.contains(&"..") {
         return Err(SftpError::Protocol(
             "refusing to recursively delete path containing '..'".into(),
         ));
