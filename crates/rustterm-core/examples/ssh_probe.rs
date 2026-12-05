@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustterm_core::ssh::{connect_ssh, SshAuth, SshConnectParams, SshEvent};
+use rustterm_core::ssh::{connect_ssh, HostKeyChallenge, SshAuth, SshConnectParams, SshEvent};
 use rustterm_core::store::Store;
 use tokio::sync::mpsc;
 
@@ -20,24 +20,25 @@ async fn main() {
     let password = std::env::var("SSH_PASS").expect("set SSH_PASS");
 
     let store = Arc::new(Mutex::new(Store::open_in_memory().expect("in-memory store")));
-    let (trust_tx, trust_rx) = mpsc::unbounded_channel();
+    let (ch_tx, mut ch_rx) = mpsc::unbounded_channel::<HostKeyChallenge>();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
     // Auto-approve first-connect TOFU for this diagnostic probe while printing real SHA-256 fingerprint
-    let trust_responder = trust_tx.clone();
+    tokio::spawn(async move {
+        while let Some(ch) = ch_rx.recv().await {
+            println!(
+                "[TOFU] Challenge={} Host={} KeyType={} Fingerprint={}",
+                ch.challenge_id, ch.host_port, ch.key_type, ch.fingerprint
+            );
+            let _ = ch.responder.send(true);
+        }
+    });
+
     let collector = tokio::spawn(async move {
         let mut output = Vec::new();
         while let Some(ev) = ev_rx.recv().await {
             match ev {
-                SshEvent::HostKeyPrompt {
-                    host_port,
-                    key_type,
-                    fingerprint,
-                    ..
-                } => {
-                    println!("[TOFU] Host={host_port} KeyType={key_type} Fingerprint={fingerprint}");
-                    let _ = trust_responder.send(true);
-                }
+                SshEvent::HostKeyPrompt { .. } => {}
                 SshEvent::HostKeyMismatch {
                     host_port,
                     expected,
@@ -75,13 +76,14 @@ async fn main() {
         rows: 30,
         keepalive_secs: 15,
         legacy_compat,
+        strict_tofu: false,
         jump_hosts: vec![],
     };
 
     println!("[PROBE] Connecting to {username}@{host}:{port}...");
     let handle = match tokio::time::timeout(
         Duration::from_secs(15),
-        connect_ssh(params, Arc::clone(&store), trust_rx, ev_tx),
+        connect_ssh(params, Arc::clone(&store), ch_tx, ev_tx),
     )
     .await
     {

@@ -33,6 +33,71 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+
+pub const MAX_VIEWER_WIDTH: u16 = 7680;
+pub const MAX_VIEWER_HEIGHT: u16 = 4320;
+pub const MAX_VIEWER_PIXELS: usize = (MAX_VIEWER_WIDTH as usize) * (MAX_VIEWER_HEIGHT as usize);
+
+/// Validates server-reported RDP/VNC framebuffer dimensions against strict bounds to prevent OOM allocations.
+pub fn validate_framebuffer_dims(width: u16, height: u16) -> Result<(u16, u16), String> {
+    if width == 0 || height == 0 {
+        return Err(format!("invalid remote desktop dimensions: {width}x{height}"));
+    }
+    if width > MAX_VIEWER_WIDTH || height > MAX_VIEWER_HEIGHT {
+        return Err(format!(
+            "remote desktop dimensions {width}x{height} exceed safety limit {MAX_VIEWER_WIDTH}x{MAX_VIEWER_HEIGHT}"
+        ));
+    }
+    let pixels = usize::from(width)
+        .checked_mul(usize::from(height))
+        .ok_or_else(|| "remote desktop pixel count overflow".to_string())?;
+    let bytes = pixels
+        .checked_mul(4)
+        .ok_or_else(|| "remote desktop framebuffer byte size overflow".to_string())?;
+    if pixels > MAX_VIEWER_PIXELS || bytes > MAX_VIEWER_PIXELS * 4 {
+        return Err(format!(
+            "remote desktop pixel area {width}x{height} exceeds safety limit"
+        ));
+    }
+    Ok((width, height))
+}
+
+/// Validates a server-supplied dirty-rect RGBA frame update against the active framebuffer dimensions.
+pub fn validate_frame_update(
+    fb_w: u16,
+    fb_h: u16,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    rgba_len: usize,
+) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("empty frame update rectangle".into());
+    }
+    let right = x
+        .checked_add(w)
+        .ok_or_else(|| "frame update x+width overflow".to_string())?;
+    let bottom = y
+        .checked_add(h)
+        .ok_or_else(|| "frame update y+height overflow".to_string())?;
+    if right > u32::from(fb_w) || bottom > u32::from(fb_h) {
+        return Err(format!(
+            "frame update rect ({x},{y} {w}x{h}) exceeds framebuffer {fb_w}x{fb_h}"
+        ));
+    }
+    let expected = usize::try_from(w)
+        .ok()
+        .and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "frame update byte size overflow".to_string())?;
+    if rgba_len != expected {
+        return Err(format!(
+            "frame update RGBA byte length {rgba_len} does not match expected {expected}"
+        ));
+    }
+    Ok(())
+}
 use tokio_rustls::TlsConnector;
 use vnc::{PixelFormat, VncConnector, VncEncoding, VncEvent, X11Event};
 use zeroize::Zeroize;
@@ -1208,8 +1273,17 @@ pub async fn run_rdp_viewer(
 
     let io_channel_id = conn_result.io_channel_id;
     let user_channel_id = conn_result.user_channel_id;
-    let width = conn_result.desktop_size.width;
-    let height = conn_result.desktop_size.height;
+    let (width, height) = match validate_framebuffer_dims(
+        conn_result.desktop_size.width,
+        conn_result.desktop_size.height,
+    ) {
+        Ok(dims) => dims,
+        Err(msg) => {
+            let _ = event_tx.send(ViewerEvent::Error(msg)).await;
+            let _ = event_tx.send(ViewerEvent::Disconnected).await;
+            return;
+        }
+    };
     let _ = event_tx
         .send(ViewerEvent::Connected {
             width: u32::from(width),
@@ -1322,15 +1396,25 @@ pub async fn run_rdp_viewer(
                             if desktop_size.width != image.width()
                                 || desktop_size.height != image.height()
                             {
-                                image = DecodedImage::new(
-                                    ironrdp::graphics::image_processing::PixelFormat::RgbA32,
+                                let (new_w, new_h) = match validate_framebuffer_dims(
                                     desktop_size.width,
                                     desktop_size.height,
+                                ) {
+                                    Ok(dims) => dims,
+                                    Err(msg) => {
+                                        let _ = event_tx.send(ViewerEvent::Error(msg)).await;
+                                        break 'session;
+                                    }
+                                };
+                                image = DecodedImage::new(
+                                    ironrdp::graphics::image_processing::PixelFormat::RgbA32,
+                                    new_w,
+                                    new_h,
                                 );
                                 let _ = event_tx
                                     .send(ViewerEvent::Resized {
-                                        width: u32::from(desktop_size.width),
-                                        height: u32::from(desktop_size.height),
+                                        width: u32::from(new_w),
+                                        height: u32::from(new_h),
                                     })
                                     .await;
                             }
@@ -1541,9 +1625,12 @@ pub async fn run_vnc_viewer(
     };
 
     let mut sent_connected = false;
+    let mut fb_width: u16 = 0;
+    let mut fb_height: u16 = 0;
     let mut button_mask: u8 = 0;
     let mut shift_down = false;
     let mut refresh = tokio::time::interval(Duration::from_millis(33));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -1556,28 +1643,47 @@ pub async fn run_vnc_viewer(
                 match ev_res {
                     Ok(ev) => match ev {
                         VncEvent::SetResolution(screen) => {
+                            let (w, h) = match validate_framebuffer_dims(screen.width, screen.height) {
+                                Ok(dims) => dims,
+                                Err(msg) => {
+                                    let _ = event_tx.send(ViewerEvent::Error(msg)).await;
+                                    break;
+                                }
+                            };
+                            fb_width = w;
+                            fb_height = h;
                             let msg = if !sent_connected {
                                 sent_connected = true;
                                 ViewerEvent::Connected {
-                                    width: u32::from(screen.width),
-                                    height: u32::from(screen.height),
+                                    width: u32::from(w),
+                                    height: u32::from(h),
                                 }
                             } else {
                                 ViewerEvent::Resized {
-                                    width: u32::from(screen.width),
-                                    height: u32::from(screen.height),
+                                    width: u32::from(w),
+                                    height: u32::from(h),
                                 }
                             };
                             let _ = event_tx.send(msg).await;
                         }
                         VncEvent::RawImage(rect, rgba) => {
-                            let _ = event_tx.send(ViewerEvent::FrameUpdate {
-                                x: u32::from(rect.x),
-                                y: u32::from(rect.y),
-                                width: u32::from(rect.width),
-                                height: u32::from(rect.height),
-                                rgba,
-                            }).await;
+                            let x = u32::from(rect.x);
+                            let y = u32::from(rect.y);
+                            let w = u32::from(rect.width);
+                            let h = u32::from(rect.height);
+                            if fb_width > 0
+                                && fb_height > 0
+                                && validate_frame_update(fb_width, fb_height, x, y, w, h, rgba.len())
+                                    .is_ok()
+                            {
+                                let _ = event_tx.send(ViewerEvent::FrameUpdate {
+                                    x,
+                                    y,
+                                    width: w,
+                                    height: h,
+                                    rgba,
+                                }).await;
+                            }
                         }
                         VncEvent::Copy(dst, src) => {
                             let _ = event_tx.send(ViewerEvent::FrameCopy {
@@ -1757,5 +1863,19 @@ mod tests {
         assert!(take_next_rdp_pdu(&mut buf).is_none());
 
         assert!(extract_tls_server_public_key(b"not-a-der-cert").is_err());
+    }
+
+    #[test]
+    fn rejects_zero_oversized_and_mismatched_framebuffer_dimensions() {
+        assert!(validate_framebuffer_dims(0, 1080).is_err());
+        assert!(validate_framebuffer_dims(1920, 0).is_err());
+        assert!(validate_framebuffer_dims(65535, 65535).is_err());
+        assert!(validate_framebuffer_dims(MAX_VIEWER_WIDTH + 1, 100).is_err());
+        assert!(validate_framebuffer_dims(100, MAX_VIEWER_HEIGHT + 1).is_err());
+        assert_eq!(validate_framebuffer_dims(3840, 2160).unwrap(), (3840, 2160));
+
+        assert!(validate_frame_update(1920, 1080, 0, 0, 100, 10, 100 * 10 * 4).is_ok());
+        assert!(validate_frame_update(1920, 1080, 1900, 0, 100, 10, 100 * 10 * 4).is_err());
+        assert!(validate_frame_update(1920, 1080, 0, 0, 100, 10, 100 * 10 * 4 - 1).is_err());
     }
 }

@@ -58,7 +58,8 @@ use rustterm_core::sftp::{
     parse_osc7_cwd, RemoteEntry, SftpClient, SftpError, TransferProgress,
 };
 use rustterm_core::ssh::{
-    connect_ssh, connect_ssh_sftp_only, expand_tilde, SshAuth, SshConnectParams, SshEvent,
+    connect_ssh, connect_ssh_sftp_only, expand_tilde, HostKeyChallenge, SshAuth, SshConnectParams,
+    SshEvent,
 };
 use rustterm_core::store::{
     AuthType, Folder, KnownHostRecord, Protocol, SessionRecord, Store, StoredSnippet, StoredTunnel,
@@ -73,13 +74,20 @@ use rustterm_core::tunnels::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
 pub struct TrackedTunnel {
     pub ssh_tab_id: String,
     pub _handle: RunningTunnel,
+}
+
+pub struct PendingHostKeyChallenge {
+    pub tab_id: String,
+    pub host_port: String,
+    pub fingerprint: String,
+    pub responder: oneshot::Sender<bool>,
 }
 
 pub type ViewerSessionMap = Arc<Mutex<HashMap<String, mpsc::Sender<ViewerInputEvent>>>>;
@@ -97,7 +105,7 @@ pub struct AppState {
     pub ftp_clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<FtpClient>>>>,
     pub active_transfers: TransferRegistry,
     pub active_macros: TransferRegistry,
-    pub pending_trust: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<bool>>>>,
+    pub pending_trust: Arc<Mutex<HashMap<String, PendingHostKeyChallenge>>>,
     pub running_tunnels: Arc<Mutex<HashMap<String, TrackedTunnel>>>,
     pub running_daemons: Arc<Mutex<HashMap<String, RunningDaemon>>>,
     pub viewer_sessions: ViewerSessionMap,
@@ -438,6 +446,7 @@ pub struct TerminalClosedPayload {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HostKeyPromptPayload {
+    pub challenge_id: String,
     pub tab_id: String,
     pub jump_chain_hash: String,
     pub host_port: String,
@@ -1036,6 +1045,7 @@ pub fn resolve_jump_host_chain(
             rows,
             keepalive_secs: 30,
             legacy_compat: hop_rec.legacy_compat,
+            strict_tofu: false,
             jump_hosts: vec![],
         });
         cur = hop_rec.jump_host_id;
@@ -1110,6 +1120,12 @@ fn resolve_ssh_params(
         .or_else(|| saved_rec.as_ref().map(|r| r.legacy_compat))
         .unwrap_or(false);
 
+    let strict_tofu = store_guard
+        .get_setting("strict_tofu")
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+
     Ok(SshConnectParams {
         host: input.host.clone(),
         port: input.port,
@@ -1119,6 +1135,7 @@ fn resolve_ssh_params(
         rows,
         keepalive_secs: 30,
         legacy_compat: legacy,
+        strict_tofu,
         jump_hosts: resolved_jumps,
     })
 }
@@ -1138,12 +1155,34 @@ pub async fn open_ssh_tab(
     let rows = input.rows.unwrap_or(30);
     let params = resolve_ssh_params(&state, &input, cols, rows)?;
 
-    let (trust_tx, trust_rx) = mpsc::unbounded_channel();
-    state
-        .pending_trust
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(tid.clone(), trust_tx);
+    let (ch_tx, mut ch_rx) = mpsc::unbounded_channel::<HostKeyChallenge>();
+    let pending_trust_bg = Arc::clone(&state.pending_trust);
+    let app_trust = app.clone();
+    let tid_trust = tid.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ch) = ch_rx.recv().await {
+            let payload = HostKeyPromptPayload {
+                challenge_id: ch.challenge_id.clone(),
+                tab_id: tid_trust.clone(),
+                jump_chain_hash: ch.jump_chain_hash,
+                host_port: ch.host_port.clone(),
+                key_type: ch.key_type,
+                fingerprint: ch.fingerprint.clone(),
+            };
+            if let Ok(mut guard) = pending_trust_bg.lock() {
+                guard.insert(
+                    ch.challenge_id,
+                    PendingHostKeyChallenge {
+                        tab_id: tid_trust.clone(),
+                        host_port: ch.host_port,
+                        fingerprint: ch.fingerprint,
+                        responder: ch.responder,
+                    },
+                );
+            }
+            let _ = app_trust.emit("ssh:host_key_prompt", payload);
+        }
+    });
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let app_events = app.clone();
@@ -1199,22 +1238,8 @@ pub async fn open_ssh_tab(
                             sessions_bg.publish_output(&tab_events, &bytes);
                             batch.extend_from_slice(&bytes);
                         }
-                        SshEvent::HostKeyPrompt {
-                            jump_chain_hash,
-                            host_port,
-                            key_type,
-                            fingerprint,
-                        } => {
-                            let _ = app_events.emit(
-                                "ssh:host_key_prompt",
-                                HostKeyPromptPayload {
-                                    tab_id: tab_events.clone(),
-                                    jump_chain_hash,
-                                    host_port,
-                                    key_type,
-                                    fingerprint,
-                                },
-                            );
+                        SshEvent::HostKeyPrompt { .. } => {
+                            // Emitted by the challenge forwarder after registering `challenge_id` in `pending_trust`.
                         }
                         SshEvent::HostKeyMismatch {
                             jump_chain_hash,
@@ -1261,8 +1286,11 @@ pub async fn open_ssh_tab(
         }
     });
 
-    let res = connect_ssh(params, Arc::clone(&state.store), trust_rx, ev_tx).await;
-    let _ = state.pending_trust.lock().map(|mut m| m.remove(&tid));
+    let res = connect_ssh(params, Arc::clone(&state.store), ch_tx, ev_tx).await;
+    let _ = state
+        .pending_trust
+        .lock()
+        .map(|mut m| m.retain(|_, ch| ch.tab_id != tid));
 
     let handle = res.map_err(|e| e.to_string())?;
     state
@@ -1274,12 +1302,17 @@ pub async fn open_ssh_tab(
 #[tauri::command]
 pub fn respond_host_key(
     state: State<'_, AppState>,
+    challenge_id: String,
     tab_id: String,
     trust: bool,
 ) -> Result<bool, String> {
-    let guard = state.pending_trust.lock().map_err(|e| e.to_string())?;
-    if let Some(tx) = guard.get(&tab_id) {
-        tx.send(trust).map_err(|e| e.to_string())?;
+    let mut guard = state.pending_trust.lock().map_err(|e| e.to_string())?;
+    if let Some(entry) = guard.remove(&challenge_id) {
+        if entry.tab_id != tab_id {
+            guard.insert(challenge_id, entry);
+            return Err("Host key challenge does not match tab_id".into());
+        }
+        let _ = entry.responder.send(trust);
         Ok(true)
     } else {
         Ok(false)
@@ -1329,12 +1362,34 @@ pub async fn open_sftp_tab(
         .unwrap_or_else(|| format!("sftp-{}", Uuid::new_v4()));
     let params = resolve_ssh_params(&state, &input, 80, 24)?;
 
-    let (trust_tx, trust_rx) = mpsc::unbounded_channel();
-    state
-        .pending_trust
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(tid.clone(), trust_tx);
+    let (ch_tx, mut ch_rx) = mpsc::unbounded_channel::<HostKeyChallenge>();
+    let pending_trust_bg = Arc::clone(&state.pending_trust);
+    let app_trust = app.clone();
+    let tid_trust = tid.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ch) = ch_rx.recv().await {
+            let payload = HostKeyPromptPayload {
+                challenge_id: ch.challenge_id.clone(),
+                tab_id: tid_trust.clone(),
+                jump_chain_hash: ch.jump_chain_hash,
+                host_port: ch.host_port.clone(),
+                key_type: ch.key_type,
+                fingerprint: ch.fingerprint.clone(),
+            };
+            if let Ok(mut guard) = pending_trust_bg.lock() {
+                guard.insert(
+                    ch.challenge_id,
+                    PendingHostKeyChallenge {
+                        tab_id: tid_trust.clone(),
+                        host_port: ch.host_port,
+                        fingerprint: ch.fingerprint,
+                        responder: ch.responder,
+                    },
+                );
+            }
+            let _ = app_trust.emit("ssh:host_key_prompt", payload);
+        }
+    });
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let app_events = app.clone();
@@ -1342,23 +1397,7 @@ pub async fn open_sftp_tab(
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = ev_rx.recv().await {
             match ev {
-                SshEvent::HostKeyPrompt {
-                    jump_chain_hash,
-                    host_port,
-                    key_type,
-                    fingerprint,
-                } => {
-                    let _ = app_events.emit(
-                        "ssh:host_key_prompt",
-                        HostKeyPromptPayload {
-                            tab_id: tab_events.clone(),
-                            jump_chain_hash,
-                            host_port,
-                            key_type,
-                            fingerprint,
-                        },
-                    );
-                }
+                SshEvent::HostKeyPrompt { .. } => {}
                 SshEvent::HostKeyMismatch {
                     jump_chain_hash,
                     host_port,
@@ -1382,8 +1421,11 @@ pub async fn open_sftp_tab(
         }
     });
 
-    let res = connect_ssh_sftp_only(params, Arc::clone(&state.store), trust_rx, ev_tx).await;
-    let _ = state.pending_trust.lock().map(|mut m| m.remove(&tid));
+    let res = connect_ssh_sftp_only(params, Arc::clone(&state.store), ch_tx, ev_tx).await;
+    let _ = state
+        .pending_trust
+        .lock()
+        .map(|mut m| m.retain(|_, ch| ch.tab_id != tid));
     let handle = res.map_err(|e| e.to_string())?;
 
     let client = Arc::new(

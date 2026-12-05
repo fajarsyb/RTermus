@@ -1,15 +1,18 @@
 //! X11 Forwarding Bridge, RDP / VNC / XDMCP Protocol Probes & Safe Launchers,
 //! and safe OS CLI wrapper builders for Mosh (FR-404, FR-405, FR-407).
 
+use std::io::Write;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
-use crate::platform::{current_os, HostOs};
+use crate::platform::{current_os, set_private_dir_perms, set_private_file_perms, HostOs};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RemoteDesktopError {
@@ -397,18 +400,55 @@ pub fn generate_rdp_file_content(opts: &RdpLaunchOptions) -> Result<String, Remo
     Ok(lines.join("\r\n") + "\r\n")
 }
 
-/// Writes a temporary `.rdp` file for OS-native RDP launchers (`Windows App`, `Microsoft Remote Desktop`, `mstsc.exe`).
+/// Writes a temporary `.rdp` file inside a private (`0700`) directory using a CSPRNG filename
+/// and `0600` owner-only permissions for OS-native RDP launchers (`Windows App`, `mstsc.exe`).
 pub fn write_temp_rdp_file(opts: &RdpLaunchOptions) -> Result<std::path::PathBuf, RemoteDesktopError> {
     let content = generate_rdp_file_content(opts)?;
-    let safe_host: String = opts
-        .host
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
-        .collect();
-    let path = std::env::temp_dir().join(format!("rustterm-{safe_host}-{}.rdp", opts.port));
-    std::fs::write(&path, content).map_err(|e| {
+    let rdp_dir = std::env::temp_dir().join("rtermus-rdp");
+    std::fs::create_dir_all(&rdp_dir).map_err(|e| {
+        RemoteDesktopError::LaunchFailed(format!("failed creating private .rdp directory: {e}"))
+    })?;
+    let _ = set_private_dir_perms(&rdp_dir);
+
+    // Best-effort cleanup of stale .rdp profiles older than 5 minutes
+    if let Ok(entries) = std::fs::read_dir(&rdp_dir) {
+        let now = SystemTime::now();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("rdp") {
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(modified) = meta.modified() {
+                        if now.duration_since(modified).unwrap_or_default() > Duration::from_secs(300)
+                        {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rand_bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut rand_bytes);
+    let mut hex = String::with_capacity(32);
+    for b in rand_bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    let path = rdp_dir.join(format!("rtermus-{hex}.rdp"));
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts.open(&path).map_err(|e| {
+        RemoteDesktopError::LaunchFailed(format!("failed creating .rdp profile: {e}"))
+    })?;
+    file.write_all(content.as_bytes()).map_err(|e| {
         RemoteDesktopError::LaunchFailed(format!("failed writing .rdp profile: {e}"))
     })?;
+    let _ = set_private_file_perms(&path);
     Ok(path)
 }
 
@@ -1361,5 +1401,33 @@ mod tests {
                 reason: "Too many sessions".into(),
             }
         );
+    }
+
+    #[test]
+    fn writes_random_private_temp_rdp_file() {
+        let opts = RdpLaunchOptions {
+            host: "192.0.2.20".into(),
+            port: 3389,
+            username: Some("netops".into()),
+            domain: None,
+            resolution: Some("1280x800".into()),
+            fullscreen: false,
+        };
+        let p1 = write_temp_rdp_file(&opts).unwrap();
+        let p2 = write_temp_rdp_file(&opts).unwrap();
+        assert_ne!(p1, p2, "temp .rdp filenames must be randomized");
+        assert_eq!(p1.parent().unwrap().file_name().unwrap(), "rtermus-rdp");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(p1.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
     }
 }

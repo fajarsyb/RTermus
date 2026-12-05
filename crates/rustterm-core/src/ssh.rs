@@ -16,7 +16,8 @@ use russh::keys::{decode_secret_key, load_secret_key, ssh_key, PrivateKeyWithHas
 use russh::{Channel, ChannelMsg};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
+use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::known_hosts::{trust_host_key, verify_host_key, HostKeyDecision};
@@ -130,6 +131,8 @@ pub struct SshConnectParams {
     pub rows: u16,
     pub keepalive_secs: u64,
     pub legacy_compat: bool,
+    /// When true, unrecognized SSH host keys are rejected automatically without prompting.
+    pub strict_tofu: bool,
     /// Ordered list of intermediate SSH gateways (bastion hop 1 -> hop N) for FR-109.
     pub jump_hosts: Vec<SshConnectParams>,
 }
@@ -175,11 +178,22 @@ impl SshConnectParams {
     }
 }
 
+/// Correlated per-hop host-key verification challenge carrying a single-use `oneshot` responder.
+pub struct HostKeyChallenge {
+    pub challenge_id: String,
+    pub jump_chain_hash: String,
+    pub host_port: String,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub responder: oneshot::Sender<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum SshEvent {
     Output(Vec<u8>),
     HostKeyPrompt {
+        challenge_id: String,
         jump_chain_hash: String,
         host_port: String,
         key_type: String,
@@ -245,9 +259,10 @@ pub struct RustTermSshHandler {
     store: Arc<Mutex<Store>>,
     jump_chain: Vec<String>,
     host_port: String,
-    trust_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<bool>>>,
+    challenge_tx: mpsc::UnboundedSender<HostKeyChallenge>,
     events: mpsc::UnboundedSender<SshEvent>,
     remote_forwards: RemoteForwardTable,
+    strict_tofu: bool,
 }
 
 impl Handler for RustTermSshHandler {
@@ -275,21 +290,44 @@ impl Handler for RustTermSshHandler {
                 key_type,
                 fingerprint_sha256,
             }) => {
+                if self.strict_tofu {
+                    let _ = self.events.send(SshEvent::HostKeyMismatch {
+                        jump_chain_hash,
+                        host_port,
+                        expected: "Strict TOFU enabled (pre-trusted host key required)".into(),
+                        actual: fingerprint_sha256,
+                    });
+                    return Ok(false);
+                }
+                let challenge_id = Uuid::new_v4().to_string();
+                let (resp_tx, resp_rx) = oneshot::channel();
+                if self
+                    .challenge_tx
+                    .send(HostKeyChallenge {
+                        challenge_id: challenge_id.clone(),
+                        jump_chain_hash: jump_chain_hash.clone(),
+                        host_port: host_port.clone(),
+                        key_type: key_type.clone(),
+                        fingerprint: fingerprint_sha256.clone(),
+                        responder: resp_tx,
+                    })
+                    .is_err()
+                {
+                    return Ok(false);
+                }
                 let _ = self.events.send(SshEvent::HostKeyPrompt {
+                    challenge_id,
                     jump_chain_hash,
                     host_port: host_port.clone(),
                     key_type: key_type.clone(),
                     fingerprint: fingerprint_sha256,
                 });
                 // Bound user prompt wait so abandoned prompts never hang tasks indefinitely
-                let trusted = {
-                    let mut rx = self.trust_rx.lock().await;
-                    tokio::time::timeout(Duration::from_secs(120), rx.recv())
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or(false)
-                };
+                let trusted = tokio::time::timeout(Duration::from_secs(120), resp_rx)
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .unwrap_or(false);
                 if trusted {
                     let guard = self.store.lock().expect("store mutex poisoned");
                     let _ = trust_host_key(&guard, &self.jump_chain, &host_port, &key_type, &raw_bytes);
@@ -492,7 +530,7 @@ async fn authenticate_session(
 async fn establish_ssh_transport(
     params: &SshConnectParams,
     store: Arc<Mutex<Store>>,
-    trust_rx: mpsc::UnboundedReceiver<bool>,
+    challenge_tx: mpsc::UnboundedSender<HostKeyChallenge>,
     events: mpsc::UnboundedSender<SshEvent>,
 ) -> Result<
     (
@@ -504,7 +542,6 @@ async fn establish_ssh_transport(
 > {
     params.validate()?;
 
-    let shared_trust_rx = Arc::new(tokio::sync::Mutex::new(trust_rx));
     let remote_forwards: RemoteForwardTable = Arc::new(Mutex::new(HashMap::new()));
     let jump_chain: Vec<String> = params.jump_hosts.iter().map(|h| h.host_port()).collect();
     let cfg = build_russh_config(params.keepalive_secs, params.legacy_compat);
@@ -515,9 +552,10 @@ async fn establish_ssh_transport(
             store: Arc::clone(&store),
             jump_chain: vec![],
             host_port: params.host_port(),
-            trust_rx: Arc::clone(&shared_trust_rx),
+            challenge_tx: challenge_tx.clone(),
             events: events.clone(),
             remote_forwards: Arc::clone(&remote_forwards),
+            strict_tofu: params.strict_tofu,
         };
         client::connect(cfg, (params.host.as_str(), params.port), handler)
             .await
@@ -529,9 +567,10 @@ async fn establish_ssh_transport(
                 store: Arc::clone(&store),
                 jump_chain: vec![],
                 host_port: first_hop.host_port(),
-                trust_rx: Arc::clone(&shared_trust_rx),
+                challenge_tx: challenge_tx.clone(),
                 events: events.clone(),
                 remote_forwards: Arc::new(Mutex::new(HashMap::new())),
+                strict_tofu: first_hop.strict_tofu || params.strict_tofu,
             };
             let hop_cfg = build_russh_config(first_hop.keepalive_secs, first_hop.legacy_compat);
             let mut s = client::connect(hop_cfg, (first_hop.host.as_str(), first_hop.port), hop_handler)
@@ -551,9 +590,10 @@ async fn establish_ssh_transport(
                 store: Arc::clone(&store),
                 jump_chain: traversed.clone(),
                 host_port: hop.host_port(),
-                trust_rx: Arc::clone(&shared_trust_rx),
+                challenge_tx: challenge_tx.clone(),
                 events: events.clone(),
                 remote_forwards: Arc::new(Mutex::new(HashMap::new())),
+                strict_tofu: hop.strict_tofu || params.strict_tofu,
             };
             let hop_cfg = build_russh_config(hop.keepalive_secs, hop.legacy_compat);
             let mut next_s = client::connect_stream(hop_cfg, channel.into_stream(), next_handler)
@@ -575,9 +615,10 @@ async fn establish_ssh_transport(
             store: Arc::clone(&store),
             jump_chain,
             host_port: params.host_port(),
-            trust_rx: Arc::clone(&shared_trust_rx),
+            challenge_tx,
             events: events.clone(),
             remote_forwards: Arc::clone(&remote_forwards),
+            strict_tofu: params.strict_tofu,
         };
         client::connect_stream(cfg, target_channel.into_stream(), target_handler)
             .await
@@ -593,11 +634,11 @@ async fn establish_ssh_transport(
 pub async fn connect_ssh_sftp_only(
     params: SshConnectParams,
     store: Arc<Mutex<Store>>,
-    trust_rx: mpsc::UnboundedReceiver<bool>,
+    challenge_tx: mpsc::UnboundedSender<HostKeyChallenge>,
     events: mpsc::UnboundedSender<SshEvent>,
 ) -> Result<SshHandle, SshError> {
     let (session, jump_handles, remote_forwards) =
-        establish_ssh_transport(&params, store, trust_rx, events.clone()).await?;
+        establish_ssh_transport(&params, store, challenge_tx, events.clone()).await?;
 
     let _ = events.send(SshEvent::Connected {
         host_port: params.host_port(),
@@ -633,11 +674,11 @@ pub async fn connect_ssh_sftp_only(
 pub async fn connect_ssh(
     params: SshConnectParams,
     store: Arc<Mutex<Store>>,
-    trust_rx: mpsc::UnboundedReceiver<bool>,
+    challenge_tx: mpsc::UnboundedSender<HostKeyChallenge>,
     events: mpsc::UnboundedSender<SshEvent>,
 ) -> Result<SshHandle, SshError> {
     let (session, jump_handles, remote_forwards) =
-        establish_ssh_transport(&params, store, trust_rx, events.clone()).await?;
+        establish_ssh_transport(&params, store, challenge_tx, events.clone()).await?;
 
     let mut channel = session
         .channel_open_session()
@@ -750,6 +791,7 @@ mod tests {
             rows: 24,
             keepalive_secs: 30,
             legacy_compat: false,
+            strict_tofu: false,
             jump_hosts: vec![],
         };
         assert!(matches!(bad.validate(), Err(SshError::InvalidParams(_))));
@@ -763,6 +805,7 @@ mod tests {
             rows: 24,
             keepalive_secs: 30,
             legacy_compat: false,
+            strict_tofu: false,
             jump_hosts: vec![],
         };
         let cyclic = SshConnectParams {
@@ -776,7 +819,7 @@ mod tests {
     async fn connecting_to_closed_local_port_fails_cleanly_without_panic() {
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let (tx_ev, _rx_ev) = mpsc::unbounded_channel();
-        let (_tx_trust, rx_trust) = mpsc::unbounded_channel();
+        let (tx_challenge, _rx_challenge) = mpsc::unbounded_channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unused_port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -790,9 +833,62 @@ mod tests {
             rows: 24,
             keepalive_secs: 10,
             legacy_compat: false,
+            strict_tofu: false,
             jump_hosts: vec![],
         };
-        let res = connect_ssh(params, store, rx_trust, tx_ev).await;
+        let res = connect_ssh(params, store, tx_challenge, tx_ev).await;
         assert!(matches!(res, Err(SshError::ConnectFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn host_key_challenge_uses_correlated_oneshot_and_strict_tofu_rejects_unknown() {
+        use russh::keys::ssh_key::{Algorithm, PrivateKey};
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let key1 = PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).unwrap();
+        let pub1 = key1.public_key().clone();
+
+        // 1. Strict TOFU rejects unknown host keys immediately without sending a prompt challenge
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let (ch_tx, mut ch_rx) = mpsc::unbounded_channel::<HostKeyChallenge>();
+        let mut strict_handler = RustTermSshHandler {
+            store: Arc::clone(&store),
+            jump_chain: vec![],
+            host_port: "192.0.2.50:22".into(),
+            challenge_tx: ch_tx.clone(),
+            events: ev_tx.clone(),
+            remote_forwards: Arc::new(Mutex::new(HashMap::new())),
+            strict_tofu: true,
+        };
+        assert!(!strict_handler.check_server_key(&pub1).await.unwrap());
+        assert!(ch_rx.try_recv().is_err(), "strict TOFU must not emit interactive challenge");
+
+        // 2. Non-strict TOFU issues correlated challenge_id oneshot responder
+        let mut interactive_handler = RustTermSshHandler {
+            store: Arc::clone(&store),
+            jump_chain: vec![],
+            host_port: "192.0.2.50:22".into(),
+            challenge_tx: ch_tx,
+            events: ev_tx,
+            remote_forwards: Arc::new(Mutex::new(HashMap::new())),
+            strict_tofu: false,
+        };
+        let check_task = tokio::spawn(async move { interactive_handler.check_server_key(&pub1).await.unwrap() });
+        let challenge = ch_rx.recv().await.unwrap();
+        assert!(!challenge.challenge_id.is_empty());
+        assert_eq!(challenge.host_port, "192.0.2.50:22");
+        let _ = challenge.responder.send(true);
+        assert!(check_task.await.unwrap());
+
+        // Event stream carried the matching challenge_id
+        let mut saw_matching_id = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let SshEvent::HostKeyPrompt { challenge_id, .. } = ev {
+                if challenge_id == challenge.challenge_id {
+                    saw_matching_id = true;
+                }
+            }
+        }
+        assert!(saw_matching_id);
     }
 }
