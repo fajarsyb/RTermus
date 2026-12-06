@@ -30,6 +30,7 @@ import {
   type RemoteCertMismatchEvent,
   type RemoteCertPromptEvent,
   type RemoteClientStatusDto,
+  type RemoteFrameCopyEvent,
   type RemoteFrameEvent,
   type RemoteProbeResultDto,
   type X11EnvDto,
@@ -111,6 +112,12 @@ function mapMouseButton(btn: number): "left" | "middle" | "right" {
   return "left";
 }
 
+type PendingCanvasOp =
+  | { kind: "frame"; ev: RemoteFrameEvent }
+  | { kind: "copy"; ev: RemoteFrameCopyEvent };
+
+const MAX_PENDING_CANVAS_OPS = 2048;
+
 function RemoteDesktopViewImpl({
   tab,
   session,
@@ -171,7 +178,8 @@ function RemoteDesktopViewImpl({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
-  const pendingFramesRef = useRef<RemoteFrameEvent[]>([]);
+  const pendingOpsRef = useRef<PendingCanvasOp[]>([]);
+  const remoteDimsRef = useRef<{ width: number; height: number }>({ width: 1280, height: 800 });
   const rafIdRef = useRef<number | null>(null);
   const lastMoveSentRef = useRef<number>(0);
   const lastSyncedLocalClipRef = useRef<string>("");
@@ -201,13 +209,41 @@ function RemoteDesktopViewImpl({
     }
   };
 
+  const paintCopy = (canvas: HTMLCanvasElement, ev: RemoteFrameCopyEvent) => {
+    if (ev.width === 0 || ev.height === 0) return;
+    const ctx = getCanvasCtx(canvas);
+    if (!ctx) return;
+    ctx.drawImage(
+      canvas,
+      ev.src_x,
+      ev.src_y,
+      ev.width,
+      ev.height,
+      ev.dst_x,
+      ev.dst_y,
+      ev.width,
+      ev.height
+    );
+  };
+
   const flushQueuedFrames = () => {
     rafIdRef.current = null;
     const canvas = canvasRef.current;
-    if (!canvas || pendingFramesRef.current.length === 0) return;
-    const queued = pendingFramesRef.current.splice(0);
-    for (const frame of queued) {
-      paintFrame(canvas, frame);
+    if (!canvas || pendingOpsRef.current.length === 0) return;
+    // Wait until React commits the negotiated canvas dimensions so frames aren't wiped by resize
+    if (
+      canvas.width !== remoteDimsRef.current.width ||
+      canvas.height !== remoteDimsRef.current.height
+    ) {
+      return;
+    }
+    const queued = pendingOpsRef.current.splice(0);
+    for (const op of queued) {
+      if (op.kind === "frame") {
+        paintFrame(canvas, op.ev);
+      } else {
+        paintCopy(canvas, op.ev);
+      }
     }
   };
 
@@ -218,8 +254,9 @@ function RemoteDesktopViewImpl({
 
   useEffect(() => {
     phaseRef.current = phase;
+    remoteDimsRef.current = remoteDims;
     ctxRef.current = null;
-    if (phase === "connected" && canvasRef.current && pendingFramesRef.current.length > 0) {
+    if (phase === "connected" && canvasRef.current && pendingOpsRef.current.length > 0) {
       flushQueuedFrames();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -373,6 +410,7 @@ function RemoteDesktopViewImpl({
     sub(
       rusttermIpc.onRemoteConnected((ev) => {
         if (cancelled || ev.tab_id !== tab.id) return;
+        remoteDimsRef.current = { width: ev.width, height: ev.height };
         setRemoteDims({ width: ev.width, height: ev.height });
         setCertPrompt(null);
         setCertMismatch(null);
@@ -388,6 +426,7 @@ function RemoteDesktopViewImpl({
     sub(
       rusttermIpc.onRemoteResized((ev) => {
         if (cancelled || ev.tab_id !== tab.id) return;
+        remoteDimsRef.current = { width: ev.width, height: ev.height };
         setRemoteDims({ width: ev.width, height: ev.height });
       })
     );
@@ -395,10 +434,23 @@ function RemoteDesktopViewImpl({
     sub(
       rusttermIpc.onRemoteFrame((ev) => {
         if (cancelled || ev.tab_id !== tab.id) return;
-        if (pendingFramesRef.current.length >= 32) {
-          pendingFramesRef.current.shift();
+        const dims = remoteDimsRef.current;
+        const isFullFrame =
+          ev.x === 0 &&
+          ev.y === 0 &&
+          dims.width > 0 &&
+          dims.height > 0 &&
+          ev.width >= dims.width &&
+          ev.height >= dims.height;
+        if (isFullFrame) {
+          // A full-screen frame cleanly supersedes all older pending dirty rects
+          pendingOpsRef.current = [{ kind: "frame", ev }];
+        } else {
+          if (pendingOpsRef.current.length >= MAX_PENDING_CANVAS_OPS) {
+            pendingOpsRef.current.shift();
+          }
+          pendingOpsRef.current.push({ kind: "frame", ev });
         }
-        pendingFramesRef.current.push(ev);
         if (canvasRef.current) {
           scheduleFrameFlush();
         }
@@ -408,24 +460,14 @@ function RemoteDesktopViewImpl({
     sub(
       rusttermIpc.onRemoteFrameCopy((ev) => {
         if (cancelled || ev.tab_id !== tab.id) return;
-        const canvas = canvasRef.current;
-        if (!canvas || ev.width === 0 || ev.height === 0) return;
-        if (pendingFramesRef.current.length > 0) {
-          flushQueuedFrames();
+        if (ev.width === 0 || ev.height === 0) return;
+        if (pendingOpsRef.current.length >= MAX_PENDING_CANVAS_OPS) {
+          pendingOpsRef.current.shift();
         }
-        const ctx = getCanvasCtx(canvas);
-        if (!ctx) return;
-        ctx.drawImage(
-          canvas,
-          ev.src_x,
-          ev.src_y,
-          ev.width,
-          ev.height,
-          ev.dst_x,
-          ev.dst_y,
-          ev.width,
-          ev.height
-        );
+        pendingOpsRef.current.push({ kind: "copy", ev });
+        if (canvasRef.current) {
+          scheduleFrameFlush();
+        }
       })
     );
 
@@ -441,6 +483,11 @@ function RemoteDesktopViewImpl({
     sub(
       rusttermIpc.onRemoteDisconnected((ev) => {
         if (cancelled || ev.tab_id !== tab.id) return;
+        pendingOpsRef.current = [];
+        if (rafIdRef.current !== null) {
+          window.cancelAnimationFrame(rafIdRef.current);
+          rafIdRef.current = null;
+        }
         setPhase("login");
         setPassword("");
         setShowPassword(false);
@@ -484,6 +531,7 @@ function RemoteDesktopViewImpl({
     setCertPrompt(null);
     setCertMismatch(null);
     setLaunchFeedback(null);
+    pendingOpsRef.current = [];
     setPhase("connecting");
     setStatusMessage(`Connecting to ${cfg.host}:${port}...`);
     onStatusChange(tab.id, "connecting");

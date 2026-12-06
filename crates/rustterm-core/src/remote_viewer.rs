@@ -140,6 +140,130 @@ pub fn validate_frame_copy(
     }
     Ok(())
 }
+
+/// Authoritative RGBA backing framebuffer for VNC sessions.
+///
+/// Composites incoming ZRLE 64x64 tiles, Raw rectangles (forcing opaque alpha=255),
+/// and overlapping CopyRect operations in Rust, tracking a single dirty bounding box
+/// so bursts of hundreds of tiles coalesce into one clean `ViewerEvent::FrameUpdate`.
+#[derive(Default)]
+struct VncFramebuffer {
+    width: u16,
+    height: u16,
+    pixels: Vec<u8>,
+    dirty: Option<(u32, u32, u32, u32)>,
+}
+
+impl VncFramebuffer {
+    fn resize(&mut self, width: u16, height: u16) -> Result<(u16, u16), String> {
+        let (w, h) = validate_framebuffer_dims(width, height)?;
+        let len = usize::from(w) * usize::from(h) * 4;
+        self.width = w;
+        self.height = h;
+        self.pixels.clear();
+        self.pixels.resize(len, 0);
+        for px in self.pixels.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        self.dirty = None;
+        Ok((w, h))
+    }
+
+    fn mark_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        let x2 = x + w;
+        let y2 = y + h;
+        self.dirty = Some(match self.dirty {
+            Some((min_x, min_y, max_x, max_y)) => {
+                (min_x.min(x), min_y.min(y), max_x.max(x2), max_y.max(y2))
+            }
+            None => (x, y, x2, y2),
+        });
+    }
+
+    fn apply_raw_image(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Err(
+                "VNC frame update received before framebuffer resolution was negotiated".into(),
+            );
+        }
+        validate_frame_update(self.width, self.height, x, y, w, h, rgba.len())?;
+
+        let fb_stride = usize::from(self.width) * 4;
+        let row_bytes = w as usize * 4;
+        for row in 0..(h as usize) {
+            let src_off = row * row_bytes;
+            let dst_off = (y as usize + row) * fb_stride + x as usize * 4;
+            let dst_row = &mut self.pixels[dst_off..dst_off + row_bytes];
+            dst_row.copy_from_slice(&rgba[src_off..src_off + row_bytes]);
+            // RFC 6143 32bpp/depth-24 padding byte may be 0 on Raw frames; force opaque alpha=255.
+            for px in dst_row.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+        self.mark_dirty(x, y, w, h);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_copy_rect(
+        &mut self,
+        src_x: u32,
+        src_y: u32,
+        dst_x: u32,
+        dst_y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<(), String> {
+        validate_frame_copy(self.width, self.height, src_x, src_y, dst_x, dst_y, w, h)?;
+
+        let fb_stride = usize::from(self.width) * 4;
+        let row_bytes = w as usize * 4;
+        let copy_row = |pixels: &mut [u8], row: usize| {
+            let src_start = (src_y as usize + row) * fb_stride + src_x as usize * 4;
+            let dst_start = (dst_y as usize + row) * fb_stride + dst_x as usize * 4;
+            pixels.copy_within(src_start..src_start + row_bytes, dst_start);
+        };
+        if dst_y > src_y {
+            for row in (0..(h as usize)).rev() {
+                copy_row(&mut self.pixels, row);
+            }
+        } else {
+            for row in 0..(h as usize) {
+                copy_row(&mut self.pixels, row);
+            }
+        }
+        self.mark_dirty(dst_x, dst_y, w, h);
+        Ok(())
+    }
+
+    fn has_dirty(&self) -> bool {
+        self.dirty.is_some()
+    }
+
+    fn take_dirty_update(&mut self) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
+        let (x, y, x2, y2) = self.dirty.take()?;
+        let w = x2.saturating_sub(x);
+        let h = y2.saturating_sub(y);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let fb_stride = usize::from(self.width) * 4;
+        let row_bytes = w as usize * 4;
+        let mut out = Vec::with_capacity(row_bytes * h as usize);
+        for row in 0..(h as usize) {
+            let off = (y as usize + row) * fb_stride + x as usize * 4;
+            out.extend_from_slice(&self.pixels[off..off + row_bytes]);
+        }
+        Some((x, y, w, h, out))
+    }
+}
 use tokio_rustls::TlsConnector;
 use vnc::{PixelFormat, VncConnector, VncEncoding, VncEvent, X11Event};
 use zeroize::Zeroize;
@@ -1667,15 +1791,100 @@ pub async fn run_vnc_viewer(
     };
 
     let mut sent_connected = false;
-    let mut fb_width: u16 = 0;
-    let mut fb_height: u16 = 0;
+    let mut fb = VncFramebuffer::default();
     let mut button_mask: u8 = 0;
     let mut shift_down = false;
     let mut refresh = tokio::time::interval(Duration::from_millis(33));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut flush_tick = tokio::time::interval(Duration::from_millis(16));
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    async fn apply_vnc_event(
+        ev: VncEvent,
+        fb: &mut VncFramebuffer,
+        sent_connected: &mut bool,
+        event_tx: &mpsc::Sender<ViewerEvent>,
+    ) -> bool {
+        match ev {
+            VncEvent::SetResolution(screen) => {
+                let (w, h) = match fb.resize(screen.width, screen.height) {
+                    Ok(dims) => dims,
+                    Err(msg) => {
+                        let _ = event_tx.send(ViewerEvent::Error(msg)).await;
+                        return false;
+                    }
+                };
+                let msg = if !*sent_connected {
+                    *sent_connected = true;
+                    ViewerEvent::Connected {
+                        width: u32::from(w),
+                        height: u32::from(h),
+                    }
+                } else {
+                    ViewerEvent::Resized {
+                        width: u32::from(w),
+                        height: u32::from(h),
+                    }
+                };
+                let _ = event_tx.send(msg).await;
+                true
+            }
+            VncEvent::RawImage(rect, rgba) => {
+                if let Err(msg) = fb.apply_raw_image(
+                    u32::from(rect.x),
+                    u32::from(rect.y),
+                    u32::from(rect.width),
+                    u32::from(rect.height),
+                    &rgba,
+                ) {
+                    let _ = event_tx.send(ViewerEvent::Error(msg)).await;
+                    return false;
+                }
+                true
+            }
+            VncEvent::Copy(dst, src) => {
+                if let Err(msg) = fb.apply_copy_rect(
+                    u32::from(src.x),
+                    u32::from(src.y),
+                    u32::from(dst.x),
+                    u32::from(dst.y),
+                    u32::from(dst.width),
+                    u32::from(dst.height),
+                ) {
+                    let _ = event_tx.send(ViewerEvent::Error(msg)).await;
+                    return false;
+                }
+                true
+            }
+            VncEvent::Text(text) => {
+                if !text.is_empty() {
+                    let _ = event_tx.send(ViewerEvent::ClipboardText(text)).await;
+                }
+                true
+            }
+            VncEvent::Error(msg) => {
+                let _ = event_tx.send(ViewerEvent::Error(msg)).await;
+                false
+            }
+            _ => true,
+        }
+    }
 
     loop {
         tokio::select! {
+            _ = flush_tick.tick(), if fb.has_dirty() => {
+                if let Some((x, y, width, height, rgba)) = fb.take_dirty_update() {
+                    let _ = event_tx
+                        .send(ViewerEvent::FrameUpdate {
+                            x,
+                            y,
+                            width,
+                            height,
+                            rgba,
+                        })
+                        .await;
+                }
+            }
             _ = refresh.tick() => {
                 if client.input(X11Event::Refresh).await.is_err() {
                     break;
@@ -1683,96 +1892,33 @@ pub async fn run_vnc_viewer(
             }
             ev_res = client.recv_event() => {
                 match ev_res {
-                    Ok(ev) => match ev {
-                        VncEvent::SetResolution(screen) => {
-                            let (w, h) = match validate_framebuffer_dims(screen.width, screen.height) {
-                                Ok(dims) => dims,
-                                Err(msg) => {
-                                    let _ = event_tx.send(ViewerEvent::Error(msg)).await;
-                                    break;
-                                }
-                            };
-                            fb_width = w;
-                            fb_height = h;
-                            let msg = if !sent_connected {
-                                sent_connected = true;
-                                ViewerEvent::Connected {
-                                    width: u32::from(w),
-                                    height: u32::from(h),
-                                }
-                            } else {
-                                ViewerEvent::Resized {
-                                    width: u32::from(w),
-                                    height: u32::from(h),
-                                }
-                            };
-                            let _ = event_tx.send(msg).await;
-                        }
-                        VncEvent::RawImage(rect, rgba) => {
-                            let x = u32::from(rect.x);
-                            let y = u32::from(rect.y);
-                            let w = u32::from(rect.width);
-                            let h = u32::from(rect.height);
-                            if fb_width == 0 || fb_height == 0 {
-                                let _ = event_tx
-                                    .send(ViewerEvent::Error(
-                                        "VNC frame update received before framebuffer resolution was negotiated"
-                                            .into(),
-                                    ))
-                                    .await;
-                                break;
-                            }
-                            if let Err(msg) =
-                                validate_frame_update(fb_width, fb_height, x, y, w, h, rgba.len())
-                            {
-                                let _ = event_tx.send(ViewerEvent::Error(msg)).await;
-                                break;
-                            }
-                            let _ = event_tx
-                                .send(ViewerEvent::FrameUpdate {
-                                    x,
-                                    y,
-                                    width: w,
-                                    height: h,
-                                    rgba,
-                                })
-                                .await;
-                        }
-                        VncEvent::Copy(dst, src) => {
-                            let src_x = u32::from(src.x);
-                            let src_y = u32::from(src.y);
-                            let dst_x = u32::from(dst.x);
-                            let dst_y = u32::from(dst.y);
-                            let w = u32::from(dst.width);
-                            let h = u32::from(dst.height);
-                            if let Err(msg) = validate_frame_copy(
-                                fb_width, fb_height, src_x, src_y, dst_x, dst_y, w, h,
-                            ) {
-                                let _ = event_tx.send(ViewerEvent::Error(msg)).await;
-                                break;
-                            }
-                            let _ = event_tx
-                                .send(ViewerEvent::FrameCopy {
-                                    src_x,
-                                    src_y,
-                                    dst_x,
-                                    dst_y,
-                                    width: w,
-                                    height: h,
-                                })
-                                .await;
-                        }
-                        VncEvent::Text(text) => {
-                            if !text.is_empty() {
-                                let _ = event_tx.send(ViewerEvent::ClipboardText(text)).await;
-                            }
-                        }
-                        VncEvent::Error(msg) => {
-                            let _ = event_tx.send(ViewerEvent::Error(msg)).await;
+                    Ok(ev) => {
+                        if !apply_vnc_event(ev, &mut fb, &mut sent_connected, &event_tx).await {
                             break;
                         }
-                        _ => {}
-                    },
+                        // Drain immediately-available tiles in the same burst so all 64x64 ZRLE
+                        // tiles composite into `fb` before the next 16ms flush.
+                        let mut session_ok = true;
+                        for _ in 0..512 {
+                            match client.poll_event().await {
+                                Ok(Some(next_ev)) => {
+                                    if !apply_vnc_event(next_ev, &mut fb, &mut sent_connected, &event_tx).await {
+                                        session_ok = false;
+                                        break;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    let _ = event_tx.send(ViewerEvent::Error(e.to_string())).await;
+                                    session_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !session_ok {
+                            break;
+                        }
+                    }
                     Err(e) => {
                         let _ = event_tx.send(ViewerEvent::Error(e.to_string())).await;
                         break;
@@ -1954,5 +2100,78 @@ mod tests {
         assert!(validate_frame_copy(1920, 1080, 1900, 0, 0, 0, 100, 10).is_err());
         assert!(validate_frame_copy(1920, 1080, 0, 0, 1900, 0, 100, 10).is_err());
         assert!(validate_frame_copy(1920, 1080, u32::MAX, 0, 0, 0, 10, 10).is_err());
+    }
+
+    #[test]
+    fn vnc_framebuffer_coalesces_zrle_tiles_forces_opaque_alpha_and_copies_overlapping_rects() {
+        let mut fb = VncFramebuffer::default();
+        fb.resize(1920, 1080).unwrap();
+
+        // Simulate a full 1920x1080 ZRLE/Raw initial frame split into 510 64x64 tiles
+        // with alpha=0 on the wire (as sent by many Raw-encoding VNC servers).
+        let mut tile_count = 0usize;
+        let mut y = 0u32;
+        while y < 1080 {
+            let h = (1080 - y).min(64);
+            let mut x = 0u32;
+            while x < 1920 {
+                let w = (1920 - x).min(64);
+                let mut tile = vec![0u8; (w * h * 4) as usize];
+                let r = ((x / 64) as u8).wrapping_mul(7);
+                let g = ((y / 64) as u8).wrapping_mul(13);
+                let b = 0x5A;
+                for px in tile.as_chunks_mut::<4>().0 {
+                    px[0] = r;
+                    px[1] = g;
+                    px[2] = b;
+                    px[3] = 0; // transparent wire padding byte must be forced to 255
+                }
+                fb.apply_raw_image(x, y, w, h, &tile).unwrap();
+                tile_count += 1;
+                x += 64;
+            }
+            y += 64;
+        }
+        assert_eq!(tile_count, 510);
+        assert!(fb.has_dirty());
+
+        // All 510 tiles coalesce into ONE single full-screen update with opaque alpha=255
+        let (dx, dy, dw, dh, rgba) = fb.take_dirty_update().expect("expected coalesced update");
+        assert_eq!((dx, dy, dw, dh), (0, 0, 1920, 1080));
+        assert_eq!(rgba.len(), 1920 * 1080 * 4);
+        assert!(!fb.has_dirty());
+        assert!(fb.take_dirty_update().is_none());
+
+        // Verify top-left, center, and bottom-right pixels have exact RGB + alpha=255
+        let sample = |px_x: usize, px_y: usize| {
+            let off = (px_y * 1920 + px_x) * 4;
+            [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        };
+        assert_eq!(sample(0, 0), [0, 0, 0x5A, 255]);
+        assert_eq!(sample(64 * 10 + 5, 64 * 8 + 3), [70, 104, 0x5A, 255]);
+        assert_eq!(sample(1919, 1079), [29 * 7, 16 * 13, 0x5A, 255]);
+
+        // Verify overlapping CopyRect (downward & rightward scroll overlap) preserves source pixels
+        let mut small = VncFramebuffer::default();
+        small.resize(4, 4).unwrap();
+        let mut init = Vec::with_capacity(4 * 4 * 4);
+        for row in 0..4u8 {
+            for col in 0..4u8 {
+                init.extend_from_slice(&[row * 10 + col, 1, 2, 0]);
+            }
+        }
+        small.apply_raw_image(0, 0, 4, 4, &init).unwrap();
+        let _ = small.take_dirty_update();
+
+        // Copy 3x3 from (0,0) to (1,1) (overlapping both right and down)
+        small.apply_copy_rect(0, 0, 1, 1, 3, 3).unwrap();
+        let (cx, cy, cw, ch, copied) = small.take_dirty_update().unwrap();
+        assert_eq!((cx, cy, cw, ch), (1, 1, 3, 3));
+        // Row 0 of copied rect == original row 0 cols 0..3 -> [0, 1, 2]
+        assert_eq!([copied[0], copied[4], copied[8]], [0, 1, 2]);
+        // Row 2 of copied rect == original row 2 cols 0..3 -> [20, 21, 22]
+        let row2 = 2 * 3 * 4;
+        assert_eq!([copied[row2], copied[row2 + 4], copied[row2 + 8]], [20, 21, 22]);
+        assert_eq!(copied[row2 + 3], 255);
     }
 }
